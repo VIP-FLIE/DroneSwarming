@@ -405,6 +405,41 @@ TEST_F(CommandAuthority, StaleAndNonfiniteStateCannotDispatch)
   EXPECT_TRUE(std::isnan(navigation_result.result->final_yaw_error_rad));
 }
 
+TEST_F(CommandAuthority, InvalidActiveStatusCancelsAndDrainsBeforeLanding)
+{
+  set_airborne();
+  const rclcpp_action::Client<NavigateTo>::SharedPtr action_client = client<NavigateTo>("navigate_to");
+  const rclcpp_action::ClientGoalHandle<NavigateTo>::SharedPtr handle =
+    send<NavigateTo>(action_client, navigation_goal());
+  ASSERT_NE(handle, nullptr);
+  ASSERT_TRUE(wait_until([this]() {return navigation_->count() == 1U;}));
+  const std::shared_future<rclcpp_action::ClientGoalHandle<NavigateTo>::WrappedResult> outcome =
+    action_client->async_get_result(handle);
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    state_.status_valid = false;
+  }
+  ASSERT_TRUE(wait_until([this]() {return navigation_->cancellations.load() == 1U;}));
+  const rclcpp_action::Client<Land>::SharedPtr land_client = client<Land>("land");
+  const rclcpp_action::ClientGoalHandle<Land>::SharedPtr landing =
+    send<Land>(land_client, Land::Goal());
+  ASSERT_NE(landing, nullptr);
+  EXPECT_EQ(outcome.wait_for(std::chrono::milliseconds(150)), std::future_status::timeout);
+  EXPECT_EQ(land_->count(), 0U);
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    state_.status_valid = true;
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  navigation_->finish_canceled();
+  ASSERT_EQ(outcome.wait_for(test_timeout), std::future_status::ready);
+  EXPECT_EQ(outcome.get().code, rclcpp_action::ResultCode::ABORTED);
+  EXPECT_NE(outcome.get().result->message.find("state became unknown"), std::string::npos);
+  ASSERT_TRUE(wait_until([this]() {return land_->count() == 1U;}));
+  land_->succeed();
+  EXPECT_TRUE(land_client->async_get_result(landing).get().result->success);
+}
+
 TEST_F(CommandAuthority, UnavailableAndRejectedChildServersReturnFailure)
 {
   takeoff_->server.reset();

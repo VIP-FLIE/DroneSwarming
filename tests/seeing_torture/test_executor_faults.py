@@ -8,8 +8,6 @@ import unittest
 
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import Point
-from harness import ControlledAction, Harness, navigation_goal, resolve, resolve_batch, wait_for
-
 from swarm_interfaces.action import (
     ExecuteFlightPlan,
     ExecuteWaypointMission,
@@ -21,6 +19,8 @@ from swarm_interfaces.action import (
 )
 from swarm_interfaces.msg import GeographicPosition
 from swarm_interfaces.srv import PlanFlight
+
+from harness import ControlledAction, Harness, navigation_goal, resolve, resolve_batch, wait_for
 
 
 def waypoint_goal() -> ExecuteWaypointMission.Goal:
@@ -153,20 +153,52 @@ class ExecutorFaults(unittest.TestCase):
         self.assertGreaterEqual(backend.cancellations, 1)
 
     def test_telemetry_loss_during_child_prevents_success(self) -> None:
-        """The execution boundary must not report success with expired vehicle state."""
+        """A child cannot report public success after losing telemetry and refusing cancellation."""
         backend = ControlledAction(self.harness, NavigateTo, 'navigate_to')
         backend.hold = True
+        backend.ignore_cancel = True
         source = self.harness.mission_execution(airborne=True)
         client = self.harness.client(NavigateTo, 'mission_execution/navigate_to')
         handle = self.harness.send(client, navigation_goal())
         wait_for(backend.started.is_set)
+        result_future = handle.get_result_async()
         source.enabled = False
-        time.sleep(0.5)
+        wait_for(lambda: backend.cancellations == 1)
+        self.assertFalse(result_future.done(), 'Parent must wait for a child terminal result')
+        source.enabled = True
+        publications = source.publications
+        wait_for(lambda: source.publications > publications)
         backend.release.set()
         result = self.harness.result(handle)
-        self.assertFalse(
-            result.result.success, 'run_child_action checked state only before dispatch'
-        )
+        self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assertFalse(result.result.success)
+        self.assertIn('telemetry became stale', result.result.message)
+        self.assertEqual(backend.cancellations, 1)
+        recovered = self.harness.send(client, navigation_goal())
+        self.assertTrue(recovered.accepted)
+        self.assertTrue(self.harness.result(recovered).result.success)
+
+    def test_native_child_keeps_global_route_across_local_reset(self) -> None:
+        """A local estimator reset leaves an active geographic route valid."""
+        backend = ControlledAction(self.harness, FlyMission, 'fly_mission')
+        backend.hold = True
+        source = self.harness.mission_execution()
+        client = self.harness.client(ExecuteWaypointMission, 'execute_waypoint_mission')
+        handle = self.harness.send(client, waypoint_goal())
+        wait_for(backend.started.is_set)
+        with self.harness.lock:
+            source.state.position_valid = False
+            source.state.local_frame_revision += 1
+            source.state.armed = True
+            source.state.landed = False
+            source.state.holding = True
+            publications = source.publications
+        wait_for(lambda: source.publications > publications)
+        backend.release.set()
+        result = self.harness.result(handle)
+        self.assertEqual(result.status, GoalStatus.STATUS_SUCCEEDED)
+        self.assertTrue(result.result.success, result.result.message)
+        self.assertEqual(backend.cancellations, 0)
 
     def test_invalid_orbit_is_rejected_before_takeoff_dispatch(self) -> None:
         """A downstream-invalid orbit must fail preflight before uploading a takeoff route."""

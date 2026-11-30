@@ -2,6 +2,8 @@
 
 `mission_planner` compiles high-level JSON flight intent into bounded geographic destinations for one vehicle. It creates no flight-action clients. `mission_execution` accepts JSON through `mission_execution/execute_flight_plan`, captures fresh vehicle state, calls `mission_planner/plan_flight`, validates the response, and dispatches an uploaded takeoff/waypoint/landing route through `vehicle_control`. Circle plans retain a finite-orbit child after uploaded takeoff.
 
+The standalone planner handles SIGINT and SIGTERM on the main thread. It exits the executor loop before removing the node, shutting down the executor, and invalidating its ROS context. Startup and executor errors propagate as process failures.
+
 ## Submit a file
 
 Build and source the workspace. Start the [controlled simulation](../../README.md#simulation-flight-procedure), including the flight-enabled application. Submit the file through mission execution:

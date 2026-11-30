@@ -1,10 +1,17 @@
 # Copyright 2026 DroneSwarming maintainers.
 """Expose pure mission translation without creating flight command clients."""
 
+import signal
+from contextlib import ExitStack
+from types import FrameType
+
 import rclpy
 from rcl_interfaces.msg import ParameterDescriptor
+from rclpy.context import Context
+from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
-from rclpy.executors import ExternalShutdownException
+from rclpy.signals import SignalHandlerOptions
+
 from swarm_interfaces.msg import GeographicPosition
 from swarm_interfaces.srv import PlanFlight
 
@@ -15,9 +22,9 @@ from .geography import GeographicOrigin
 class MissionPlanner(Node):
     """Compile a vehicle's selected fleet assignment from a supplied start snapshot."""
 
-    def __init__(self, namespace: str | None = None) -> None:
+    def __init__(self, namespace: str | None = None, *, context: Context | None = None) -> None:
         """Create a planning service with immutable geometry and flight bounds."""
-        super().__init__('mission_planner', namespace=namespace)
+        super().__init__('mission_planner', namespace=namespace, context=context)
         vehicle_namespace: str = self.get_namespace().strip('/')
         self.local_frame_id: str = (
             f'{vehicle_namespace}/local_enu' if vehicle_namespace else 'local_enu'
@@ -102,16 +109,29 @@ class MissionPlanner(Node):
 
 
 def main() -> None:
-    """Run the planning-only service in its ROS namespace."""
-    rclpy.init()
-    node: MissionPlanner | None = None
-    try:
-        node = MissionPlanner()
-        rclpy.spin(node)
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
-    finally:
-        if node is not None:
-            node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+    """Stop spinning before destroying the planner and invalidating its ROS context."""
+    context = Context()
+    stop_requested = False
+
+    def request_stop(_signum: int, _frame: FrameType | None) -> None:
+        """Record shutdown on the main thread without changing ROS state."""
+        nonlocal stop_requested
+        stop_requested = True
+
+    with ExitStack() as cleanup:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous_handler = signal.signal(signum, request_stop)
+            cleanup.callback(signal.signal, signum, previous_handler)
+
+        cleanup.callback(context.try_shutdown)
+        rclpy.init(context=context, signal_handler_options=SignalHandlerOptions.NO)
+        if stop_requested:
+            return
+        executor = SingleThreadedExecutor(context=context)
+        cleanup.callback(executor.shutdown)
+        node = MissionPlanner(context=context)
+        cleanup.callback(node.destroy_node)
+        executor.add_node(node)
+        cleanup.callback(executor.remove_node, node)
+        while not stop_requested:
+            executor.spin_once(timeout_sec=0.1)
