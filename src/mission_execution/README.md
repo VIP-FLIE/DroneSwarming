@@ -65,6 +65,12 @@ Waypoint and JSON missions dispatch one internal `vehicle_control/fly_mission` a
 
 Launch applies `max_orbit_radius_m`, `max_orbit_speed_mps`, and `max_orbit_center_distance_m` to the planner, executor, and controller. Their defaults are 20 meters, 3 meters per second, and 100 meters from the estimator origin. The executor checks that last bound again in the current estimator frame at the orbit handoff. A mission preflight error identifies the failing stage and bound.
 
+`maximum_mission_duration_sec` is a startup cap on normal mission stages. Its simulation default and
+hard ceiling are 3600 seconds. The executor sums preparation, native route, requested orbit and
+landing, and handoff allowances before native dispatch. One steady-clock deadline bounds preparation,
+planning, child dispatch, results and normal handoff observations. Cancellation and shutdown use
+their separately bounded recovery paths.
+
 Cancellation ends the ROS mission after vehicle control confirms native Hold, or disarming if still landed. It does not preserve a resumable ROS action. Explicit landing waits for this child result before dispatching Land. A failed hold confirmation aborts the parent. PX4 failsafes and externally selected flight modes retain control.
 
 The executor checks child progress against the dispatched geographic waypoint count. Feedback counts must stay within the route and may advance or repeat. A nonzero current waypoint identifies the next waypoint. A successful result requires the exact count, including zero for takeoff-only. An invalid count or conflicting ROS result status aborts the mission and preserves the last validated count. Invalid active feedback triggers child cancellation.
