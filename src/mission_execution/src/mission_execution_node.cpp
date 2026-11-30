@@ -481,10 +481,11 @@ std::chrono::steady_clock::time_point deadline_after(const double duration_sec)
 MissionExecutionNode::MissionExecutionNode(const rclcpp::NodeOptions & options)
 : Node("mission_execution", options)
 {
-  const std::string supervisor_socket =
-    declare_parameter<std::string>(supervision::socket_parameter, "");
   rcl_interfaces::msg::ParameterDescriptor startup_setting;
   startup_setting.read_only = true;
+  startup_setting.description = "Absolute path to the authenticated local Offboard supervisor";
+  const std::string supervisor_socket =
+    declare_parameter<std::string>(supervision::socket_parameter, "", startup_setting);
   startup_setting.description = "Master switch for public flight commands";
   const bool enable_flight_commands =
     declare_parameter<bool>("enable_flight_commands", false, startup_setting);
@@ -492,11 +493,16 @@ MissionExecutionNode::MissionExecutionNode(const rclcpp::NodeOptions & options)
   startup_setting.additional_constraints = "native or offboard_simulation";
   const std::string capability_profile = declare_parameter<std::string>(
     "flight_capability_profile", swarm_interfaces::native_flight_profile, startup_setting);
+  startup_setting.description = "Commissioned PX4 native takeoff height in meters";
+  startup_setting.additional_constraints = "Zero disables standalone native takeoff";
+  const double native_takeoff_altitude_m = declare_parameter<double>(
+    swarm_interfaces::native_takeoff_height_parameter, 0.0, startup_setting);
   flight_capabilities_ = swarm_interfaces::FlightCapabilities::from_profile(
-    enable_flight_commands, capability_profile);
+    enable_flight_commands, capability_profile, native_takeoff_altitude_m);
   RCLCPP_INFO(
-    get_logger(), "Flight commands %s with profile %s",
-    flight_capabilities_.enabled ? "enabled" : "disabled", capability_profile.c_str());
+    get_logger(), "Flight commands %s with profile %s and configured native takeoff height %.2f m",
+    flight_capabilities_.enabled ? "enabled" : "disabled", capability_profile.c_str(),
+    native_takeoff_altitude_m);
 
   telemetry_timeout_sec_ = declare_parameter<double>("telemetry_timeout_sec", 1.0);
   starting_position_timeout_sec_ = declare_parameter<double>("starting_position_timeout_sec", 10.0);
@@ -820,7 +826,14 @@ typename rclcpp_action::Server<ActionT>::SharedPtr MissionExecutionNode::create_
     this, name,
     [this, is_landing](const rclcpp_action::GoalUUID &,
     std::shared_ptr<const typename ActionT::Goal> goal) {
-      return reserve_command(is_valid_goal(*goal), is_landing, !is_landing) ?
+      bool requires_simulation_profile = !is_landing;
+      bool is_goal_valid = is_valid_goal(*goal);
+      if constexpr (std::is_same_v<ActionT, swarm_interfaces::action::Takeoff>) {
+        requires_simulation_profile = !flight_capabilities_.uses_native_takeoff();
+        is_goal_valid = is_goal_valid &&
+          flight_capabilities_.allows_takeoff(static_cast<double>(goal->altitude_m));
+      }
+      return reserve_command(is_goal_valid, is_landing, requires_simulation_profile) ?
         rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE : rclcpp_action::GoalResponse::REJECT;
     },
     [is_landing](const std::shared_ptr<Handle>) {
@@ -853,6 +866,9 @@ void MissionExecutionNode::execute_operation(
   const std::shared_ptr<const typename ActionT::Goal> goal = goal_handle->get_goal();
   ChildDispatch dispatch = ChildDispatch::NotAttempted;
   std::optional<rclcpp_action::GoalUUID> supervised_goal;
+  const bool needs_supervision = !is_landing &&
+    !(std::is_same_v<ActionT, swarm_interfaces::action::Takeoff> &&
+    flight_capabilities_.uses_native_takeoff());
   try {
     const std::function<bool()> is_interrupted = [this, goal_handle, is_landing]() {
         return goal_handle->is_canceling() || stopping_.load() || !rclcpp::ok() ||
@@ -899,13 +915,13 @@ void MissionExecutionNode::execute_operation(
       deadline_after(action_server_timeout_sec_), deadline_after(result_timeout_sec),
       is_interrupted,
       [this]() {return stopping_.load();},
-      [this, is_landing, requires_yaw]() {
+      [this, is_landing, requires_yaw, needs_supervision]() {
         const std::string failure = state_error(
           std::is_same_v<ActionT, swarm_interfaces::action::Takeoff>, is_landing, requires_yaw);
         if (!failure.empty()) {
           return failure;
         }
-        return is_landing || local_supervisor_->prepare() ?
+        return !needs_supervision || local_supervisor_->prepare() ?
           std::string{} : "Local supervisor is unavailable before Offboard dispatch";
       },
       [this, operation, connection_epoch = snapshot.connection_epoch, requires_active_yaw,
@@ -939,9 +955,9 @@ void MissionExecutionNode::execute_operation(
           }
         }
       },
-      [this, is_landing, &supervised_goal, &is_interrupted,
+      [this, needs_supervision, &supervised_goal, &is_interrupted,
       epoch = snapshot.connection_epoch](const rclcpp_action::GoalUUID & child_id) {
-        if (is_landing) {
+        if (!needs_supervision) {
           return std::string{};
         }
         const std::string failure = claim_supervision(child_id, epoch, is_interrupted);

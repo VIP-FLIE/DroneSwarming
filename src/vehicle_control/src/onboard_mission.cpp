@@ -9,8 +9,10 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 #include <mavsdk/mavlink_include.hpp>
+#include <mavsdk/plugins/param/param.hpp>
 #include <mavsdk/system.hpp>
 
 namespace vehicle_control
@@ -129,23 +131,48 @@ OnboardMission::~OnboardMission()
   }
 }
 
-void OnboardMission::upload(const OnboardPlan & plan, const std::function<bool()> & is_cancelled)
+void OnboardMission::discover(const std::function<bool()> & is_cancelled)
 {
-  const std::chrono::steady_clock::time_point discovery_deadline =
+  const std::chrono::steady_clock::time_point deadline =
     std::chrono::steady_clock::now() + protocol_deadline;
-  while (!system_) {
+  while (!is_cancelled() && std::chrono::steady_clock::now() < deadline) {
+    if (system_ && system_->is_connected()) {
+      return;
+    }
     for (const std::shared_ptr<mavsdk::System> & candidate : sdk_.systems()) {
-      if (candidate->get_system_id() == system_id_ && candidate->has_autopilot() && candidate->is_connected()) {
+      if (candidate->get_system_id() == system_id_ && candidate->has_autopilot() &&
+        candidate->is_connected())
+      {
+        if (mission_ && progress_handle_.valid()) {
+          mission_->unsubscribe_mission_progress(progress_handle_);
+          progress_handle_ = {};
+        }
         system_ = candidate;
         mission_ = std::make_unique<mavsdk::MissionRaw>(system_);
-        break;
+        return;
       }
-    }
-    if (is_cancelled() || std::chrono::steady_clock::now() >= discovery_deadline) {
-      throw std::runtime_error("Mission MAVLink discovery interrupted or timed out for configured system ID");
     }
     std::this_thread::sleep_for(protocol_poll_interval);
   }
+  throw std::runtime_error("Mission MAVLink discovery interrupted or timed out for configured system ID");
+}
+
+float OnboardMission::read_takeoff_height(const std::function<bool()> & is_cancelled)
+{
+  discover(is_cancelled);
+  const mavsdk::Param parameters(system_);
+  const std::pair<mavsdk::Param::Result, float> height = parameters.get_param_float("MIS_TAKEOFF_ALT");
+  if (is_cancelled() || !system_->is_connected() || height.first != mavsdk::Param::Result::Success ||
+    !std::isfinite(height.second) || height.second <= 0.0F)
+  {
+    throw std::runtime_error("Cannot verify live PX4 MIS_TAKEOFF_ALT");
+  }
+  return height.second;
+}
+
+void OnboardMission::upload(const OnboardPlan & plan, const std::function<bool()> & is_cancelled)
+{
+  discover(is_cancelled);
   if (progress_handle_.valid()) {
     mission_->unsubscribe_mission_progress(progress_handle_);
     progress_handle_ = {};

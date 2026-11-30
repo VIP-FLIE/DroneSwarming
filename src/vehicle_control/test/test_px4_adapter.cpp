@@ -528,6 +528,12 @@ TEST(FlightCapabilities, StartupSettingsAreReadOnly)
   {
     const std::shared_ptr<VehicleControlNode> control = std::make_shared<VehicleControlNode>();
     EXPECT_FALSE(control->get_parameter("enable_flight_commands").as_bool());
+    EXPECT_DOUBLE_EQ(0.0, control->get_parameter("native_takeoff_altitude_m").as_double());
+    EXPECT_FALSE(control->set_parameter(
+      rclcpp::Parameter("native_takeoff_altitude_m", 3.0)).successful);
+    EXPECT_FALSE(control->set_parameter(rclcpp::Parameter("local_supervisor_socket", "/trial")).successful);
+    EXPECT_FALSE(control->set_parameter(rclcpp::Parameter("px4_system_id", 2)).successful);
+    EXPECT_FALSE(control->set_parameter(rclcpp::Parameter("setpoint_rate_hz", 10.0)).successful);
     EXPECT_EQ("native", control->get_parameter("flight_capability_profile").as_string());
     EXPECT_FALSE(control->set_parameter(
       rclcpp::Parameter("enable_flight_commands", true)).successful);

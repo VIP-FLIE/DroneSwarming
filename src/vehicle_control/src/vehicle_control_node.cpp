@@ -14,6 +14,7 @@
 #include <px4_msgs/msg/vehicle_command_ack.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
 
+#include "vehicle_control/native_takeoff.hpp"
 #include "vehicle_control/orbit_progress.hpp"
 
 namespace vehicle_control
@@ -79,7 +80,6 @@ constexpr std::chrono::milliseconds feedback_interval(200);
 constexpr double minimum_setpoint_rate_hz = 2.0;
 constexpr double maximum_setpoint_rate_hz = 100.0;
 constexpr double maximum_timeout_sec = 3600.0;
-constexpr float maximum_takeoff_height_m = 120.0F;
 // PX4 LandDetector republishes unchanged state once per second.
 constexpr double minimum_land_state_timeout_sec = 2.0;
 constexpr std::chrono::seconds prestream_duration(1);
@@ -107,7 +107,7 @@ constexpr std::uint8_t orbit_yaw_face_center =
 constexpr std::uint8_t orbit_yaw_uncontrolled =
   px4_msgs::msg::VehicleCommand::ORBIT_YAW_BEHAVIOUR_UNCONTROLLED;
 constexpr std::chrono::milliseconds orbit_mode_confirmation_duration(500);
-constexpr std::chrono::milliseconds orbit_hold_settle_duration(500);
+constexpr std::chrono::milliseconds hold_settle_duration(500);
 constexpr float offboard_custom_mode = 6.0F;
 constexpr float auto_custom_mode = 4.0F;
 constexpr float auto_loiter_sub_mode = 3.0F;
@@ -247,8 +247,12 @@ VehicleControlNode::VehicleControlNode()
   startup_setting.additional_constraints = "native or offboard_simulation";
   const std::string capability_profile = declare_parameter<std::string>(
     "flight_capability_profile", swarm_interfaces::native_flight_profile, startup_setting);
+  startup_setting.description = "Commissioned PX4 native takeoff height in meters";
+  startup_setting.additional_constraints = "Zero disables standalone native takeoff";
+  const double native_takeoff_altitude_m = declare_parameter<double>(
+    swarm_interfaces::native_takeoff_height_parameter, 0.0, startup_setting);
   flight_capabilities_ = swarm_interfaces::FlightCapabilities::from_profile(
-    enable_flight_commands, capability_profile);
+    enable_flight_commands, capability_profile, native_takeoff_altitude_m);
   startup_setting.description = "Absolute path to the authenticated local Offboard supervisor";
   startup_setting.additional_constraints = "Socket in a directory owned by the node UID with mode 0700";
   const std::string supervisor_path =
@@ -256,29 +260,51 @@ VehicleControlNode::VehicleControlNode()
   if (flight_capabilities_.allows(true)) {
     local_supervisor_ = std::make_unique<LocalSupervisor>(supervisor_path);
   }
-  const std::string topic_prefix = declare_parameter<std::string>("px4_topic_prefix", "/fmu");
-  const std::int64_t configured_system_id = declare_parameter<std::int64_t>("px4_system_id", 1);
-  setpoint_rate_hz_ = declare_parameter<double>("setpoint_rate_hz", 20.0);
-  telemetry_timeout_sec_ = declare_parameter<double>("telemetry_timeout_sec", 1.0);
+  rcl_interfaces::msg::ParameterDescriptor fixed_setting;
+  fixed_setting.read_only = true;
+  const std::string topic_prefix =
+    declare_parameter<std::string>("px4_topic_prefix", "/fmu", fixed_setting);
+  rcl_interfaces::msg::ParameterDescriptor system_id_setting = fixed_setting;
+  rcl_interfaces::msg::IntegerRange system_id_range;
+  system_id_range.from_value = 1;
+  system_id_range.to_value = 255;
+  system_id_setting.integer_range.push_back(system_id_range);
+  const std::int64_t configured_system_id =
+    declare_parameter<std::int64_t>("px4_system_id", 1, system_id_setting);
+  rcl_interfaces::msg::ParameterDescriptor rate_setting = fixed_setting;
+  rcl_interfaces::msg::FloatingPointRange rate_range;
+  rate_range.from_value = minimum_setpoint_rate_hz;
+  rate_range.to_value = maximum_setpoint_rate_hz;
+  rate_setting.floating_point_range.push_back(rate_range);
+  rate_setting.additional_constraints = "PX4 requires a heartbeat above 2 Hz";
+  setpoint_rate_hz_ = declare_parameter<double>("setpoint_rate_hz", 20.0, rate_setting);
+  rcl_interfaces::msg::ParameterDescriptor timeout_setting = fixed_setting;
+  rcl_interfaces::msg::FloatingPointRange timeout_range;
+  timeout_range.from_value = 0.0;
+  timeout_range.to_value = maximum_timeout_sec;
+  timeout_setting.floating_point_range.push_back(timeout_range);
+  timeout_setting.additional_constraints = "Time bounds are strictly positive";
+  telemetry_timeout_sec_ = declare_parameter<double>("telemetry_timeout_sec", 1.0, timeout_setting);
   default_navigation_timeout_sec_ = declare_parameter<double>(
-    "default_navigation_timeout_sec", 30.0);
-  default_position_tolerance_m_ = declare_parameter<double>("default_position_tolerance_m", 0.5);
-  max_orbit_radius_m_ = declare_parameter<double>("max_orbit_radius_m", 20.0);
-  max_orbit_speed_mps_ = declare_parameter<double>("max_orbit_speed_mps", 3.0);
-  max_orbit_center_distance_m_ = declare_parameter<double>(
-    "max_orbit_center_distance_m", 100.0);
-  command_ack_timeout_sec_ = declare_parameter<double>("command_ack_timeout_sec", 2.0);
-  transition_timeout_sec_ = declare_parameter<double>("transition_timeout_sec", 5.0);
-  takeoff_timeout_sec_ = declare_parameter<double>("takeoff_timeout_sec", 30.0);
+    "default_navigation_timeout_sec", 30.0, timeout_setting);
+  default_position_tolerance_m_ =
+    declare_parameter<double>("default_position_tolerance_m", 0.5, fixed_setting);
+  max_orbit_radius_m_ = declare_parameter<double>("max_orbit_radius_m", 20.0, fixed_setting);
+  max_orbit_speed_mps_ = declare_parameter<double>("max_orbit_speed_mps", 3.0, fixed_setting);
+  max_orbit_center_distance_m_ =
+    declare_parameter<double>("max_orbit_center_distance_m", 100.0, fixed_setting);
+  command_ack_timeout_sec_ = declare_parameter<double>("command_ack_timeout_sec", 2.0, timeout_setting);
+  transition_timeout_sec_ = declare_parameter<double>("transition_timeout_sec", 5.0, timeout_setting);
+  takeoff_timeout_sec_ = declare_parameter<double>("takeoff_timeout_sec", 30.0, timeout_setting);
 
   if (configured_system_id < 1 || configured_system_id > 255) {
     throw std::invalid_argument("px4_system_id must be between 1 and 255");
   }
   px4_system_id_ = static_cast<std::uint8_t>(configured_system_id);
-  if (!std::isfinite(setpoint_rate_hz_) || setpoint_rate_hz_ < minimum_setpoint_rate_hz ||
+  if (!std::isfinite(setpoint_rate_hz_) || setpoint_rate_hz_ <= minimum_setpoint_rate_hz ||
     setpoint_rate_hz_ > maximum_setpoint_rate_hz)
   {
-    throw std::invalid_argument("setpoint_rate_hz must be between 2 and 100");
+    throw std::invalid_argument("setpoint_rate_hz must be greater than 2 and at most 100");
   }
   if (!std::isfinite(telemetry_timeout_sec_) || telemetry_timeout_sec_ <= 0.0 ||
     telemetry_timeout_sec_ > maximum_timeout_sec ||
@@ -300,7 +326,7 @@ VehicleControlNode::VehicleControlNode()
   }
 
   const std::string mission_connection_url = declare_parameter<std::string>(
-    "mission_connection_url", "udpin://0.0.0.0:14540");
+    "mission_connection_url", "udpin://0.0.0.0:14540", fixed_setting);
   if (flight_capabilities_.enabled) {
     onboard_mission_ = std::make_unique<OnboardMission>(mission_connection_url, px4_system_id_);
   }
@@ -324,12 +350,9 @@ VehicleControlNode::VehicleControlNode()
   takeoff_server_ = rclcpp_action::create_server<Takeoff>(
     this, "vehicle_control/takeoff",
     [this](const rclcpp_action::GoalUUID & goal_id, std::shared_ptr<const Takeoff::Goal> goal) {
-      if (!std::isfinite(goal->altitude_m) || goal->altitude_m <= 0.0F ||
-        goal->altitude_m > maximum_takeoff_height_m)
-      {
+      if (!flight_capabilities_.allows_takeoff(static_cast<double>(goal->altitude_m))) {
         RCLCPP_WARN(
-          get_logger(), "Rejecting takeoff: altitude must be finite and between 0 and %.0f m "
-          "(requested_altitude=%.2f m)", static_cast<double>(maximum_takeoff_height_m),
+          get_logger(), "Rejecting takeoff: %.2f m is unavailable under the effective flight settings",
           static_cast<double>(goal->altitude_m));
         return rclcpp_action::GoalResponse::REJECT;
       }
@@ -338,7 +361,13 @@ VehicleControlNode::VehicleControlNode()
     },
     [](const std::shared_ptr<TakeoffHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
     [this](const std::shared_ptr<TakeoffHandle> handle) {
-      enqueue([this, handle]() {execute_takeoff(handle);});
+      enqueue([this, handle]() {
+          if (flight_capabilities_.uses_native_takeoff()) {
+            execute_native_takeoff(handle);
+          } else {
+            execute_takeoff(handle);
+          }
+        });
     });
 
   navigation_server_ = rclcpp_action::create_server<NavigateTo>(
@@ -532,7 +561,9 @@ VehicleControlNode::VehicleControlNode()
     get_logger(), "PX4 adapter uses %s; flight actions are %s.",
     normalize_px4_topic_prefix(topic_prefix).c_str(),
     flight_capabilities_.enabled ? "enabled" : "disabled");
-  RCLCPP_INFO(get_logger(), "Flight capability profile: %s", capability_profile.c_str());
+  RCLCPP_INFO(
+    get_logger(), "Flight capability profile: %s, configured native takeoff height: %.2f m",
+    capability_profile.c_str(), native_takeoff_altitude_m);
 }
 
 VehicleControlNode::~VehicleControlNode()
@@ -574,8 +605,10 @@ bool VehicleControlNode::reserve_goal(
       break;
   }
 
+  const bool is_native_takeoff =
+    kind == GoalKind::Takeoff && flight_capabilities_.uses_native_takeoff();
   const bool requires_local_control =
-    kind != GoalKind::Land && kind != GoalKind::OnboardMission;
+    kind != GoalKind::Land && kind != GoalKind::OnboardMission && !is_native_takeoff;
   if (!flight_capabilities_.allows(requires_local_control)) {
     RCLCPP_WARN(
       get_logger(), "Rejecting %s goal: %s", goal_name,
@@ -649,6 +682,8 @@ bool VehicleControlNode::reserve_goal(
     px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
   if (((kind == GoalKind::Takeoff || kind == GoalKind::OnboardMission) &&
     (telemetry.armed || !telemetry.landed)) || (kind == GoalKind::Takeoff && telemetry.offboard) ||
+    (is_native_takeoff && (!can_start_native_takeoff(telemetry) ||
+    telemetry.navigation_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_TAKEOFF)) ||
     (kind == GoalKind::OnboardMission && (telemetry.in_transition_mode ||
     telemetry.vehicle_type != px4_msgs::msg::VehicleStatus::VEHICLE_TYPE_ROTARY_WING)) ||
     (kind == GoalKind::Navigate && (!telemetry.armed || !can_enter_offboard || telemetry.landed)) ||
@@ -1366,6 +1401,124 @@ void VehicleControlNode::execute_takeoff(const std::shared_ptr<TakeoffHandle> & 
   }
 }
 
+void VehicleControlNode::execute_native_takeoff(const std::shared_ptr<TakeoffHandle> & goal_handle)
+{
+  using VehicleCommand = px4_msgs::msg::VehicleCommand;
+  using VehicleStatus = px4_msgs::msg::VehicleStatus;
+  const double requested_height_m = static_cast<double>(goal_handle->get_goal()->altitude_m);
+  const std::chrono::steady_clock::time_point deadline = deadline_after(takeoff_timeout_sec_);
+  const std::function<bool()> is_stopping =
+    [this]() {return command_worker_stopping() || !rclcpp::ok();};
+  const std::function<bool()> is_interrupted = [&]() {
+      return goal_handle->is_canceling() || is_stopping() ||
+             std::chrono::steady_clock::now() >= deadline;
+    };
+  std::shared_ptr<Takeoff::Result> result = std::make_shared<Takeoff::Result>();
+  std::string failure_message;
+  bool arm_may_have_applied = false;
+  try {
+    const VehicleTelemetry initial = px4_adapter_->telemetry();
+    if (is_interrupted() || !onboard_mission_ || !can_start_native_takeoff(initial) ||
+      initial.navigation_state == VehicleStatus::NAVIGATION_STATE_AUTO_TAKEOFF)
+    {
+      throw std::runtime_error("Native takeoff requires confirmed landed, disarmed PX4 preflight state");
+    }
+    const double px4_height_m = static_cast<double>(onboard_mission_->read_takeoff_height(is_interrupted));
+    if (!swarm_interfaces::takeoff_heights_match(px4_height_m, requested_height_m)) {
+      throw std::runtime_error("Requested takeoff height differs from the live PX4 MIS_TAKEOFF_ALT");
+    }
+    const VehicleTelemetry reference = px4_adapter_->telemetry();
+    if (!can_start_native_takeoff(reference) || initial.connection_epoch != reference.connection_epoch ||
+      initial.navigation_state != reference.navigation_state)
+    {
+      throw std::runtime_error("PX4 state changed during native takeoff preflight");
+    }
+    const double starting_altitude_amsl_m = reference.geographic_position->altitude_amsl_m;
+    const float unset = std::numeric_limits<float>::quiet_NaN();
+    const CommandOutcome mode = request_transition(
+      "native Takeoff mode",
+      {VehicleCommand::VEHICLE_CMD_NAV_TAKEOFF, 0.0F, 0.0F, 0.0F, unset,
+        std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN(), unset},
+      [](const VehicleTelemetry & telemetry) {
+        return telemetry.navigation_state == VehicleStatus::NAVIGATION_STATE_AUTO_TAKEOFF;
+      }, is_interrupted, failure_message, std::nullopt, deadline, std::nullopt, &reference);
+    if (!mode.succeeded()) {
+      throw std::runtime_error(failure_message);
+    }
+    const VehicleTelemetry before_arm = px4_adapter_->telemetry();
+    if (!can_start_native_takeoff(before_arm) ||
+      before_arm.navigation_state != VehicleStatus::NAVIGATION_STATE_AUTO_TAKEOFF ||
+      before_arm.connection_epoch != reference.connection_epoch)
+    {
+      throw std::runtime_error("PX4 left native Takeoff or lost preflight eligibility before arming");
+    }
+    const CommandOutcome arming = request_transition(
+      "native takeoff arming",
+      {VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM, arm_command_value},
+      [](const VehicleTelemetry & telemetry) {
+        return telemetry.armed && telemetry.navigation_state == VehicleStatus::NAVIGATION_STATE_AUTO_TAKEOFF;
+      }, is_interrupted, failure_message, std::nullopt, deadline, std::nullopt, &before_arm);
+    arm_may_have_applied = arming.succeeded() || arming.has_uncertain_effect();
+    if (!arm_may_have_applied) {
+      throw std::runtime_error(failure_message);
+    }
+
+    bool has_observed_arm = arming.succeeded();
+    bool has_observed_hold = false;
+    std::optional<std::chrono::steady_clock::time_point> settled_since;
+    std::chrono::steady_clock::time_point last_feedback{};
+    while (!is_stopping() && std::chrono::steady_clock::now() < deadline) {
+      const VehicleTelemetry telemetry = px4_adapter_->telemetry();
+      const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+      const NativeTakeoffState state = observe_native_takeoff(
+        telemetry, reference.connection_epoch, starting_altitude_amsl_m,
+        requested_height_m, default_position_tolerance_m_, has_observed_arm, has_observed_hold);
+      if (state == NativeTakeoffState::AuthorityLost) {
+        throw std::runtime_error("PX4 takeover or invalid telemetry interrupted native takeoff");
+      }
+      has_observed_hold = has_observed_hold ||
+        telemetry.navigation_state == VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
+      has_observed_arm = has_observed_arm || telemetry.armed;
+      if (state == NativeTakeoffState::SettledHold) {
+        if (!settled_since) {
+          settled_since = now;
+        } else if (now - *settled_since >= hold_settle_duration) {
+          if (goal_handle->is_canceling()) {
+            result->message = "Native takeoff canceled after arming. PX4 reached settled native Hold.";
+            goal_handle->canceled(result);
+          } else {
+            result->success = true;
+            result->message = "PX4 reached the requested height and settled in native Hold";
+            goal_handle->succeed(result);
+          }
+          finish_goal();
+          return;
+        }
+      } else {
+        settled_since.reset();
+      }
+      if (now - last_feedback >= feedback_interval) {
+        std::shared_ptr<Takeoff::Feedback> feedback = std::make_shared<Takeoff::Feedback>();
+        feedback->current_altitude_m = static_cast<float>(
+          telemetry.geographic_position->altitude_amsl_m - starting_altitude_amsl_m);
+        feedback->target_altitude_m = goal_handle->get_goal()->altitude_m;
+        goal_handle->publish_feedback(feedback);
+        last_feedback = now;
+      }
+      std::this_thread::sleep_for(worker_poll_interval);
+    }
+    throw std::runtime_error("Native takeoff did not confirm settled PX4 Hold before its deadline");
+  } catch (const std::exception & exception) {
+    result->message = exception.what();
+    if (!arm_may_have_applied && goal_handle->is_canceling()) {
+      goal_handle->canceled(result);
+    } else {
+      goal_handle->abort(result);
+    }
+    finish_goal();
+  }
+}
+
 void VehicleControlNode::execute_navigation(const std::shared_ptr<NavigateHandle> & goal_handle)
 {
   std::shared_ptr<NavigateTo::Result> result = std::make_shared<NavigateTo::Result>();
@@ -1970,7 +2123,7 @@ bool VehicleControlNode::establish_offboard_hold(
     if (is_stable) {
       if (stable_since == std::chrono::steady_clock::time_point{}) {
         stable_since = std::chrono::steady_clock::now();
-      } else if (std::chrono::steady_clock::now() - stable_since >= orbit_hold_settle_duration) {
+      } else if (std::chrono::steady_clock::now() - stable_since >= hold_settle_duration) {
         RCLCPP_INFO(
           get_logger(), "Offboard position hold confirmed (position_error=%.2f m)",
           position_error);

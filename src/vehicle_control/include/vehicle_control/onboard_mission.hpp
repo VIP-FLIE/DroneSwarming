@@ -38,12 +38,17 @@ public:
   ~OnboardMission();
   /// Uploads a replacement route before arming, with bounded discovery and cancellation.
   void upload(const OnboardPlan & plan, const std::function<bool()> & is_cancelled);
+  /// Reads the current configured PX4 native takeoff height through MAVLink.
+  float read_takeoff_height(const std::function<bool()> & is_cancelled);
   /// Returns the largest observed current item for this upload, or -1 before progress.
   std::int32_t current_item() const;
   /// Returns whether the selected autopilot still has a MAVLink connection.
   bool is_connected() const;
 
 private:
+  /// Selects a connected autopilot with the configured vehicle system ID.
+  void discover(const std::function<bool()> & is_cancelled);
+
   mavsdk::Mavsdk sdk_;
   std::uint8_t system_id_;
   std::shared_ptr<mavsdk::System> system_;
