@@ -19,10 +19,16 @@ sequenceDiagram
     Executor->>Control: FlyMission(fixed geographic route)
     Control->>PX4: Upload geographic Takeoff, waypoints, optional Land
     PX4-->>Control: Mission progress
+    Control-->>Executor: FlyMission terminal result
+    Executor->>Executor: Check waypoint count and native terminal phase
     opt Finite circle
-        Executor->>Control: OrbitPoint, then Land
+        Executor->>Control: OrbitPoint from native Hold
+        Control-->>Executor: OrbitPoint terminal result
+        Executor->>Executor: Confirm revolutions and Offboard state
+        Executor->>Control: Land
+        Control-->>Executor: Land terminal result
+        Executor->>Executor: Confirm touchdown and disarm
     end
-    Control-->>Executor: Terminal result
     Executor-->>Caller: Mission result
 ```
 
@@ -36,7 +42,7 @@ Relative ENU routes use the vehicle's captured geographic start. Relative body r
 
 `VehicleState.connection_epoch` identifies the captured connection. A changed epoch before dispatch invalidates the captured launch state. `VehicleState.local_frame_revision` identifies changes to the estimator's local reference. Geographic destinations remain fixed across local resets during planning and execution. A finite circle retains a geographic center until it is projected into the current local frame at handoff; subsequent local resets abort that orbit.
 
-Cancellation or explicit landing interrupts a pending planning request. A late planning response cannot start flight. Uploaded-route cancellation confirms native Hold and ends the ROS action. JSON missions start landed and disarmed and land after successful execution.
+Cancellation or explicit landing interrupts a pending planning request. A late planning response cannot start flight. Uploaded-route cancellation confirms native Hold and ends the ROS action. JSON missions start landed and disarmed. Successful completion requires the selected assignment's exact waypoint count and fresh landed and disarmed state in the original connection epoch.
 
 ## Fleet limits
 

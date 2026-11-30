@@ -96,7 +96,12 @@ type FeedbackMessage = (
     | Takeoff.Impl.FeedbackMessage
 )
 type EventMessage = (
-    VehicleState | TrajectorySetpoint | VehicleCommand | Goal | Result | FeedbackMessage
+    VehicleState
+    | TrajectorySetpoint
+    | VehicleCommand
+    | Goal
+    | Result
+    | FeedbackMessage
     | FlyMission.Feedback
 )
 type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
@@ -152,7 +157,7 @@ def resolve_batch[FutureValue](
 def starting_state(*, airborne: bool = False) -> VehicleState:
     """Supply one internally consistent geographic and local snapshot."""
     state = VehicleState()
-    state.header.frame_id = f"{NAMESPACE.strip('/')}/local_enu"
+    state.header.frame_id = f'{NAMESPACE.strip("/")}/local_enu'
     state.connection_epoch = 1
     state.status_valid = True
     state.land_state_valid = True
@@ -281,9 +286,7 @@ class Harness:
         wait_for(lambda: source.publications >= STARTUP_STATE_PUBLICATIONS)
         return source
 
-    def vehicle_control(
-        self, *, enabled: bool = True, use_sim_time: bool = False
-    ) -> Px4Source:
+    def vehicle_control(self, *, enabled: bool = True, use_sim_time: bool = False) -> Px4Source:
         """Enable commands only against synthetic PX4 inside the networkless container."""
         source = Px4Source(self)
         self.launch(
@@ -301,10 +304,12 @@ class Harness:
         )
         wait_for(lambda: bool(self.states), DISCOVERY_TIMEOUT_SEC)
         wait_for(
-            lambda: self.states[-1].position_valid
-            and self.states[-1].status_valid
-            and self.states[-1].land_state_valid
-            and self.states[-1].global_position_valid,
+            lambda: (
+                self.states[-1].position_valid
+                and self.states[-1].status_valid
+                and self.states[-1].land_state_valid
+                and self.states[-1].global_position_valid
+            ),
             DISCOVERY_TIMEOUT_SEC,
         )
         return source
@@ -620,7 +625,9 @@ class ControlledAction:
 
     def publish_mission_feedback(self, current_waypoint: int, completed_waypoints: int) -> None:
         """Send a chosen feedback count after the synthetic child has started."""
-        assert self.active_goal is not None
+        if self.active_goal is None:
+            message = 'Synthetic native child is unavailable for feedback'
+            raise RuntimeError(message)
         feedback = FlyMission.Feedback(
             current_waypoint=current_waypoint, completed_waypoints=completed_waypoints
         )
@@ -641,9 +648,7 @@ class ControlledAction:
                     result.completed_waypoints = self.completed_waypoints
                 return result
             time.sleep(POLL_INTERVAL_SEC)
-        result = self.action_type.Result(
-            success=self.success, message='Injected child result'
-        )
+        result = self.action_type.Result(success=self.success, message='Injected child result')
         if isinstance(result, FlyMission.Result):
             result.completed_waypoints = self.completed_waypoints
         if isinstance(result, OrbitPoint.Result):
