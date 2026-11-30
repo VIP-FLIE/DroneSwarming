@@ -1,14 +1,18 @@
 // Copyright 2026 DroneSwarming maintainers.
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <functional>
+#include <limits>
+#include <memory>
 #include <optional>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <px4_msgs/msg/offboard_control_mode.hpp>
 #include <px4_msgs/msg/vehicle_command.hpp>
 #include <px4_msgs/msg/vehicle_land_detected.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
@@ -379,6 +383,35 @@ TEST(Px4Adapter, RetainsOnlyAcknowledgementsForTheCurrentExchange)
   rclcpp::shutdown();
 }
 
+TEST(Px4Adapter, ChecksSetpointFloatBoundariesAndOptionalYaw)
+{
+  const double maximum = static_cast<double>(std::numeric_limits<float>::max());
+  const double beyond = std::nextafter(maximum, std::numeric_limits<double>::infinity());
+  EXPECT_TRUE(can_encode_position_setpoint({maximum, -maximum, 0.0}, 0.0));
+  EXPECT_TRUE(can_encode_position_setpoint({0.0, 0.0, 0.0}, std::nullopt));
+  EXPECT_FALSE(can_encode_position_setpoint({beyond, 0.0, 0.0}, std::nullopt));
+  EXPECT_FALSE(can_encode_position_setpoint({0.0, -beyond, 0.0}, std::nullopt));
+  EXPECT_FALSE(can_encode_position_setpoint(
+      {0.0, 0.0, 0.0}, std::numeric_limits<double>::quiet_NaN()));
+}
+
+TEST(Px4Adapter, RejectsUnencodableNativeOrbitBeforeDispatch)
+{
+  const GlobalPosition center{42.1, -71.2, 125.5};
+  EXPECT_THROW(
+    orbit_command(std::numeric_limits<double>::max(), 1.0F, 0, center), std::invalid_argument);
+  EXPECT_THROW(
+    orbit_command(std::numeric_limits<double>::denorm_min(), 1.0F, 0, center),
+    std::invalid_argument);
+  EXPECT_THROW(
+    orbit_command(1.0, 0.0F, 0, center), std::invalid_argument);
+  EXPECT_THROW(
+    orbit_command(1.0, 1.0F, 0, {42.1, -71.2, std::numeric_limits<double>::max()}),
+    std::invalid_argument);
+  EXPECT_THROW(
+    orbit_command(1.0, 1.0F, 0, {91.0, -71.2, 125.5}), std::invalid_argument);
+}
+
 TEST(Px4Adapter, ConvertsOptionalEnuYawToNedSetpointYaw)
 {
   rclcpp::init(0, nullptr);
@@ -387,6 +420,7 @@ TEST(Px4Adapter, ConvertsOptionalEnuYawToNedSetpointYaw)
       "px4_yaw_setpoint_test");
     Px4Adapter adapter(*node, "/fmu", 1);
     std::vector<px4_msgs::msg::TrajectorySetpoint> published_setpoints;
+    std::size_t heartbeat_count = 0U;
     const rclcpp::QoS setpoint_qos =
       rclcpp::QoS(rclcpp::KeepLast(1)).best_effort().durability_volatile();
     const rclcpp::Subscription<px4_msgs::msg::TrajectorySetpoint>::SharedPtr setpoint_subscription =
@@ -395,24 +429,35 @@ TEST(Px4Adapter, ConvertsOptionalEnuYawToNedSetpointYaw)
       [&published_setpoints](const px4_msgs::msg::TrajectorySetpoint & message) {
         published_setpoints.push_back(message);
       });
+    const auto heartbeat_subscription = node->create_subscription<px4_msgs::msg::OffboardControlMode>(
+      "/fmu/in/offboard_control_mode", setpoint_qos,
+      [&heartbeat_count](const px4_msgs::msg::OffboardControlMode &) {++heartbeat_count;});
     rclcpp::executors::SingleThreadedExecutor executor;
     executor.add_node(node);
 
     const std::chrono::steady_clock::time_point connection_deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (setpoint_subscription->get_publisher_count() == 0U &&
+    while ((setpoint_subscription->get_publisher_count() == 0U ||
+      heartbeat_subscription->get_publisher_count() == 0U) &&
       std::chrono::steady_clock::now() < connection_deadline)
     {
       executor.spin_some();
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     ASSERT_EQ(1U, setpoint_subscription->get_publisher_count());
+    ASSERT_EQ(1U, heartbeat_subscription->get_publisher_count());
     const std::vector<rclcpp::TopicEndpointInfo> publishers =
       node->get_publishers_info_by_topic("/fmu/in/trajectory_setpoint");
     ASSERT_EQ(1U, publishers.size());
     EXPECT_EQ(rclcpp::DurabilityPolicy::Volatile, publishers.front().qos_profile().durability());
 
-    adapter.publish_position_setpoint({2.0, 3.0, 4.0}, 1000, 0.0);
+    EXPECT_FALSE(adapter.publish_position_setpoint({2.0, 3.0, 4.0}, -1, 0.0));
+    EXPECT_FALSE(adapter.publish_position_setpoint(
+        {std::numeric_limits<double>::max(), 0.0, 0.0}, 1000));
+    executor.spin_some(std::chrono::milliseconds(30));
+    EXPECT_EQ(heartbeat_count, 0U);
+    EXPECT_TRUE(published_setpoints.empty());
+    EXPECT_TRUE(adapter.publish_position_setpoint({2.0, 3.0, 4.0}, 1000, 0.0));
     const std::chrono::steady_clock::time_point message_deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (published_setpoints.empty() && std::chrono::steady_clock::now() < message_deadline) {
@@ -426,7 +471,7 @@ TEST(Px4Adapter, ConvertsOptionalEnuYawToNedSetpointYaw)
     EXPECT_FLOAT_EQ(-4.0F, published_setpoints.front().position[2]);
     EXPECT_NEAR(1.57079632679, published_setpoints.front().yaw, 1.0e-6);
 
-    adapter.publish_position_setpoint({2.0, 3.0, 4.0}, 2000, std::nullopt);
+    EXPECT_TRUE(adapter.publish_position_setpoint({2.0, 3.0, 4.0}, 2000, std::nullopt));
     const std::chrono::steady_clock::time_point uncontrolled_deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (published_setpoints.size() < 2U &&

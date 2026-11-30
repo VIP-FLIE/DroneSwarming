@@ -123,6 +123,9 @@ CommandRequest orbit_command(
   double signed_radius_m, float tangential_speed_mps, std::uint8_t yaw_behavior,
   const GlobalPosition & center);
 
+/// Checks an ENU target before encoding position control or prestreaming its heartbeat.
+bool can_encode_position_setpoint(const Position & position_enu, std::optional<double> yaw_enu_rad);
+
 /// Owns PX4 topic translation, telemetry decoding, and command publishing.
 class Px4Adapter
 {
@@ -136,8 +139,8 @@ public:
   VehicleTelemetry telemetry() const;
   /// Announces support for position control before entering Offboard.
   void publish_offboard_heartbeat(std::int64_t timestamp_us);
-  /// Publishes the heartbeat and ENU position target after Offboard authority is confirmed.
-  void publish_position_setpoint(
+  /// Publishes heartbeat and target after validating their numeric representation.
+  bool publish_position_setpoint(
     const Position & position_enu, std::int64_t timestamp_us,
     std::optional<double> yaw_enu_rad = std::nullopt);
   /// Publishes only if the expected status and epoch still hold and the exchange slot is free.

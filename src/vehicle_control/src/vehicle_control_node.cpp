@@ -1200,15 +1200,6 @@ void VehicleControlNode::publish_control_setpoint()
   {
     return;
   }
-  constexpr double maximum_wire_coordinate_m = static_cast<double>(std::numeric_limits<float>::max());
-  if (std::any_of(
-      control.target_position->begin(), control.target_position->end(), [](const double coordinate) {
-        return !std::isfinite(coordinate) || std::abs(coordinate) > maximum_wire_coordinate_m;
-      }))
-  {
-    revoke_local_lease();
-    return;
-  }
   if (control.look_at_position && control.target_yaw_rad) {
     const std::optional<double> look_at_yaw_rad = yaw_toward_position(
       telemetry.position_enu, *control.look_at_position);
@@ -1226,7 +1217,8 @@ void VehicleControlNode::publish_control_setpoint()
     }
   }
   const std::int64_t timestamp_us = get_clock()->now().nanoseconds() / 1000;
-  if (timestamp_us <= 0 || !local_lease_ ||
+  if (timestamp_us <= 0 || !can_encode_position_setpoint(
+      *control.target_position, control.target_yaw_rad) || !local_lease_ ||
     !supervision::is_lease_current(
       *local_lease_, local_supervisor_->connection_id(), telemetry.connection_epoch,
       std::chrono::steady_clock::now()))
@@ -1241,8 +1233,11 @@ void VehicleControlNode::publish_control_setpoint()
     }
     return;
   }
-  px4_adapter_->publish_position_setpoint(
-    *control.target_position, timestamp_us, control.target_yaw_rad);
+  if (!px4_adapter_->publish_position_setpoint(
+      *control.target_position, timestamp_us, control.target_yaw_rad))
+  {
+    revoke_local_lease();
+  }
 }
 
 void VehicleControlNode::finish_goal()

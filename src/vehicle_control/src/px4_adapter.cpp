@@ -18,6 +18,8 @@
 #include <px4_msgs/msg/vehicle_local_position.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
 
+#include "swarm_geometry/geography.hpp"
+
 namespace vehicle_control
 {
 namespace
@@ -49,6 +51,11 @@ struct PendingCommand
   bool has_previous_send;
   std::optional<CommandAcknowledgement> acknowledgement;
 };
+
+bool fits_px4_float(const double value)
+{
+  return std::abs(value) <= static_cast<double>(std::numeric_limits<float>::max());
+}
 
 struct IncomingObservation
 {
@@ -470,6 +477,9 @@ struct Px4Adapter::Implementation
   /// Publishes Offboard position-control intent without a position target.
   void publish_offboard_heartbeat(const std::int64_t timestamp)
   {
+    if (timestamp <= 0) {
+      return;
+    }
     px4_msgs::msg::OffboardControlMode control_mode{};
     control_mode.position = true;
     control_mode.timestamp = static_cast<std::uint64_t>(timestamp);
@@ -477,12 +487,14 @@ struct Px4Adapter::Implementation
   }
 
   /// Publishes the current ENU position and heading in the PX4 NED frame.
-  void publish_position_setpoint(
+  bool publish_position_setpoint(
     const Position & position_enu, const std::int64_t timestamp,
     const std::optional<double> yaw_enu_rad)
   {
+    if (timestamp <= 0 || !can_encode_position_setpoint(position_enu, yaw_enu_rad)) {
+      return false;
+    }
     const Position position_ned = enu_to_ned(position_enu);
-    publish_offboard_heartbeat(timestamp);
     const float unset = std::numeric_limits<float>::quiet_NaN();
     px4_msgs::msg::TrajectorySetpoint setpoint{};
     setpoint.position = {
@@ -491,7 +503,7 @@ struct Px4Adapter::Implementation
     setpoint.velocity = {unset, unset, unset};
     setpoint.acceleration = {unset, unset, unset};
     setpoint.jerk = {unset, unset, unset};
-    if (yaw_enu_rad && std::isfinite(*yaw_enu_rad)) {
+    if (yaw_enu_rad) {
       constexpr double half_pi = 1.57079632679489661923;
       const double yaw_ned_rad = std::atan2(
         std::sin(half_pi - *yaw_enu_rad), std::cos(half_pi - *yaw_enu_rad));
@@ -501,11 +513,13 @@ struct Px4Adapter::Implementation
     }
     setpoint.yawspeed = unset;
     setpoint.timestamp = static_cast<std::uint64_t>(timestamp);
+    publish_offboard_heartbeat(timestamp);
     setpoint_publisher->publish(setpoint);
     {
       std::lock_guard<std::mutex> lock(mutex);
       ++telemetry.setpoint_publication_count;
     }
+    return true;
   }
 
   /// Reserves one exchange and publishes against the final matching telemetry snapshot.
@@ -621,20 +635,37 @@ void Px4Adapter::publish_offboard_heartbeat(const std::int64_t timestamp_us)
   implementation_->publish_offboard_heartbeat(timestamp_us);
 }
 
-void Px4Adapter::publish_position_setpoint(
+bool can_encode_position_setpoint(
+  const Position & position_enu, const std::optional<double> yaw_enu_rad)
+{
+  return std::all_of(position_enu.begin(), position_enu.end(), fits_px4_float) &&
+         (!yaw_enu_rad || std::isfinite(*yaw_enu_rad));
+}
+
+bool Px4Adapter::publish_position_setpoint(
   const Position & position_enu, const std::int64_t timestamp_us,
   const std::optional<double> yaw_enu_rad)
 {
-  implementation_->publish_position_setpoint(position_enu, timestamp_us, yaw_enu_rad);
+  return implementation_->publish_position_setpoint(position_enu, timestamp_us, yaw_enu_rad);
 }
 
 CommandRequest orbit_command(
   const double signed_radius_m, const float tangential_speed_mps,
   const std::uint8_t yaw_behavior, const GlobalPosition & center)
 {
+  if (!fits_px4_float(signed_radius_m) || !std::isfinite(tangential_speed_mps) ||
+    tangential_speed_mps <= 0.0F || !swarm_geometry::is_valid(center) ||
+    !fits_px4_float(center.altitude_amsl_m))
+  {
+    throw std::invalid_argument("Native orbit is outside the PX4 numeric range");
+  }
+  const float encoded_radius_m = static_cast<float>(signed_radius_m);
+  if (encoded_radius_m == 0.0F) {
+    throw std::invalid_argument("Native orbit radius encodes as zero");
+  }
   return {
     px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_ORBIT,
-    static_cast<float>(signed_radius_m), tangential_speed_mps,
+    encoded_radius_m, tangential_speed_mps,
     static_cast<float>(yaw_behavior), std::numeric_limits<float>::quiet_NaN(),
     center.latitude_deg, center.longitude_deg,
     static_cast<float>(center.altitude_amsl_m)};
