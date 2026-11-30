@@ -42,4 +42,4 @@ SITL runs the autopilot against simulated physics. It does not flash flight-cont
 
 The application provides no obstacle detection, collision avoidance, peer discovery, automatic search allocation, or peer-failure reassignment. The default world provides no building-contact or obstacle-clearance validation.
 
-Passing SITL does not establish hardware readiness. The [testing guide](../testing/README.md#validation-status) records completed checks and remaining limits. Land and confirm disarming before stopping the application; a stored PX4 mission can continue after ROS exits.
+Passing SITL does not establish hardware readiness. The [testing guide](../testing/README.md#coordinate-migration-validation) records completed checks and remaining limits. Land and confirm disarming before stopping the application; a stored PX4 mission can continue after ROS exits.

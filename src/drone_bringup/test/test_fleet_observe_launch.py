@@ -1,15 +1,33 @@
 """Inspect two flight-disabled application graphs without any PX4 peers."""
 
-import os
-import signal
-import subprocess
-import tempfile
 import time
 import unittest
+from pathlib import Path
 
+import launch_testing
+import launch_testing.actions
+import launch_testing.asserts
 import rclpy
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import IncludeLaunchDescription
+from launch.launch_description_sources import PythonLaunchDescriptionSource
 from rclpy.action.graph import get_action_server_names_and_types_by_node
 from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
+
+
+def generate_test_description() -> LaunchDescription:
+    """Start the installed flight-disabled application launch."""
+    launch_file = Path(get_package_share_directory('drone_bringup')) / 'launch'
+    return LaunchDescription(
+        [
+            IncludeLaunchDescription(
+                PythonLaunchDescriptionSource(str(launch_file / 'fleet_observe.launch.py')),
+            ),
+            launch_testing.actions.ReadyToTest(),
+        ]
+    )
 
 
 class FleetObserveLaunchTest(unittest.TestCase):
@@ -17,34 +35,18 @@ class FleetObserveLaunchTest(unittest.TestCase):
 
     def test_namespaces_bind_only_to_the_assigned_topics(self) -> None:
         """Inspect the launched names and PX4 subscriptions on a local-only ROS domain."""
-        with tempfile.TemporaryFile(mode='w+') as launch_log:
-            process = subprocess.Popen(
-                ['ros2', 'launch', 'drone_bringup', 'fleet_observe.launch.py'],
-                stdout=launch_log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-            rclpy.init()
-            node = Node('fleet_launch_inspector')
-            try:
-                deadline = time.monotonic() + 18.0
-                while time.monotonic() < deadline:
-                    self.assertIsNone(process.poll(), 'Fleet launch exited')
-                    rclpy.spin_once(node, timeout_sec=0.05)
-                    if all(self.has_bound_stack(node, aircraft) for aircraft in ('alpha', 'bravo')):
-                        return
-                self.fail(f'Fleet graphs did not match manifest: {node.get_topic_names_and_types()}')
-            finally:
-                node.destroy_node()
-                rclpy.shutdown()
-                os.killpg(process.pid, signal.SIGINT)
-                try:
-                    process.wait(timeout=10.0)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait(timeout=5.0)
-                launch_log.seek(0)
-                print(launch_log.read())
+        rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+        node = Node('fleet_launch_inspector')
+        try:
+            deadline = time.monotonic() + 18.0
+            while time.monotonic() < deadline:
+                rclpy.spin_once(node, timeout_sec=0.05)
+                if all(self.has_bound_stack(node, aircraft) for aircraft in ('alpha', 'bravo')):
+                    return
+            self.fail(f'Fleet graphs did not match manifest: {node.get_topic_names_and_types()}')
+        finally:
+            node.destroy_node()
+            rclpy.shutdown()
 
     @staticmethod
     def has_bound_stack(node: Node, aircraft: str) -> bool:
@@ -73,5 +75,10 @@ class FleetObserveLaunchTest(unittest.TestCase):
         )
 
 
-if __name__ == '__main__':
-    unittest.main()
+@launch_testing.post_shutdown_test()
+class FleetObserveShutdown(unittest.TestCase):
+    """Verify launched nodes exited without a watchdog or crash."""
+
+    def test_exit_codes(self, proc_info: launch_testing.ProcInfoHandler) -> None:
+        """Require successful exit from every launched application process."""
+        launch_testing.asserts.assertExitCodes(proc_info)

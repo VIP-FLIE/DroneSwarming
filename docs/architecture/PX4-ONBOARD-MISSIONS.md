@@ -71,4 +71,4 @@ The ROS API exposes no mission pause/resume or airborne route replacement. Cance
 
 Stopping the ROS launch is not a landing command. An uploaded mission can continue after the vehicle-control process exits. Flight-controller parameters and remaining communication links determine the response to companion or link loss. Use the [landing procedure](../setup/LINUX.md#stop-a-flight) before stopping application processes.
 
-The [testing guide](../testing/README.md#validation-status) records current SITL evidence, unresolved failures, and hardware validation limits.
+The [testing guide](../testing/README.md#coordinate-migration-validation) records current SITL evidence, unresolved failures, and hardware validation limits.

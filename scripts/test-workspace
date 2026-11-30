@@ -59,6 +59,7 @@ exec docker run --rm --init --network none --ipc private --cpus 2 --memory 3g --
 set -Ee -o pipefail
 source /opt/ros/jazzy/setup.bash
 source /opt/px4_ros2/install/setup.bash
+export CMAKE_BUILD_PARALLEL_LEVEL=2
 tier="$1"
 shift
 mkdir /test-workspace
@@ -73,6 +74,7 @@ for argument in "$@"; do
     fi
 done
 if [[ "$tier" == packages ]]; then
+    unset ROS_DOMAIN_ID DISABLE_ROS_ISOLATION
     colcon --log-base /artifacts/colcon-build build --symlink-install --parallel-workers 2 \
         2>&1 | tee /artifacts/build.log
     source install/setup.bash
