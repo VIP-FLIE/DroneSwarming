@@ -195,12 +195,30 @@ TEST(MissionPreflight, IdentifiesTheWaypointAndRejectsInvalidRoiOrLanding)
     "Point of interest");
   route.look_at_geographic_position = start.geographic_position;
   route.land_after_waypoints = true;
+  expect_invalid(
+    [&route, &start]() {mission_execution::validate_mission(route, start, {}, true, start.geographic_position);},
+    "requires embedded native landing");
+  route.orbit_after_waypoints = false;
   EXPECT_NO_THROW(mission_execution::validate_mission(route, start, {}, true, start.geographic_position));
   const swarm_interfaces::msg::GeographicPosition outside = swarm_geometry::to_message(
     {47.0, 8.002, 500.0});
   expect_invalid(
     [&route, &start, &outside]() {mission_execution::validate_mission(route, start, {}, true, outside);},
     "Landing");
+}
+
+TEST(MissionPreflight, EmptyRouteRequiresAnExplicitDestinationForEmbeddedLanding)
+{
+  const swarm_interfaces::msg::VehicleState start = starting_state();
+  Mission::Goal route = mission_execution::resolve_mission(mission_with_orbit(), start);
+  route.orbit_after_waypoints = false;
+  route.waypoint_positions.clear();
+  route.land_after_waypoints = false;
+  EXPECT_NO_THROW(mission_execution::validate_mission(route, start, {}, true));
+  route.land_after_waypoints = true;
+  expect_invalid([&route, &start]() {mission_execution::validate_mission(route, start, {}, true);},
+    "requires a final waypoint");
+  EXPECT_NO_THROW(mission_execution::validate_mission(route, start, {}, true, start.geographic_position));
 }
 
 TEST(MissionTiming, BoundsEffectiveTimeoutAndComposedDuration)

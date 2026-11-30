@@ -33,14 +33,16 @@ Public endpoints belong to `mission_execution`. `vehicle_control/<operation>` en
 | `VehicleState` | Local ENU telemetry plus a validity-gated current `geographic_position` and estimator-origin diagnostics |
 | `NavigateTo` | Public `relative_enu`, `relative_body`, `wgs84`, or legacy `local_enu`; relative input resolves once to WGS84 before child dispatch |
 | `ExecuteWaypointMission` | Authored relative ENU/body offsets or WGS84 destinations, selected by `frame_id` |
-| `PlanFlight` | JSON, vehicle ID, and a captured state produce fixed geographic waypoints, takeoff climb, and an optional geographic orbit center |
-| `FlyMission` | Captured geographic starting position, geographic takeoff/waypoint/ROI destinations, and execution settings |
+| `PlanFlight` | JSON, vehicle ID, and a captured state produce fixed geographic waypoints, takeoff climb, and an optional geographic orbit center or native landing position |
+| `FlyMission` | Captured geographic starting position, geographic takeoff/waypoint/ROI and optional landing destinations, and execution settings |
 | `FollowTrajectory` | Timed estimator-local ENU positions and optional ROS yaw |
 | `OrbitPoint` | Estimator-local ENU center and finite orbit settings |
 
 `NavigateTo.geographic_target` and `look_at_geographic_position` apply to `wgs84`. `target_position` and `look_at_position` apply to the other public frames. Relative body axes are forward, left, and up at one captured heading. Relative ENU axes remain east, north, and up.
 
 `ExecuteWaypointMission.waypoint_positions`, `look_at_geographic_position`, and `orbit_center_geographic` apply to `wgs84`. Its offset fields apply to `relative_enu` or `relative_body`. Geographic and relative waypoint lists cannot be combined. An empty frame retains the previous relative ENU input convention. Every relative mission waypoint uses one captured start. Takeoff altitude is a vertical climb from that start for every input frame.
+
+`ExecuteWaypointMission`, `PlanFlight` responses, and `FlyMission` use `has_explicit_landing_position` to enable `landing_position`. This position is fixed WGS84 with AMSL altitude for all input frames and requires embedded native landing. Legacy final-waypoint landing requires at least one waypoint. An explicit landing position supports a takeoff/landing route with zero waypoints.
 
 `VehicleState` telemetry contract 1 requires explicit validity. Rebuild the interface overlay on every publisher and subscriber. A zero connection epoch means startup has no admitted stream. The header stamp is ROS publication time. The geometry is in `<aircraft namespace>/local_enu`, with `local_enu` at the root. Position, velocity, heading, arm and mode, touchdown, geographic position, geographic reference, and battery each have validity fields.
 

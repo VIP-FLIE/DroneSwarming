@@ -177,6 +177,7 @@ private:
   std::shared_ptr<Px4Adapter> px4_adapter_;
   std::unique_ptr<OnboardMission> onboard_mission_;
   swarm_interfaces::FlightCapabilities flight_capabilities_;
+  bool require_explicit_landing_{false};
   double setpoint_rate_hz_{20.0};
   double telemetry_timeout_sec_{1.0};
   double default_navigation_timeout_sec_{30.0};

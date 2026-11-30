@@ -256,11 +256,13 @@ swarm_interfaces::msg::GeographicPosition validate_mission(
     validate_orbit(goal, start, limits, launch);
   }
   if (landing_position) {
-    if (!goal.land_after_waypoints) {
-      throw std::invalid_argument("Landing position requires a landing stage");
+    if (!goal.land_after_waypoints || goal.orbit_after_waypoints) {
+      throw std::invalid_argument("Explicit landing position requires embedded native landing");
     }
     validate_route_offset(
       route_offset(*landing_position, launch, "Landing"), limits, "Landing", false);
+  } else if (goal.land_after_waypoints && !goal.orbit_after_waypoints && goal.waypoint_positions.empty()) {
+    throw std::invalid_argument("Legacy native landing requires a final waypoint");
   }
   return swarm_geometry::to_message(takeoff);
 }

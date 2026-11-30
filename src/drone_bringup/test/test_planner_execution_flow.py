@@ -76,6 +76,7 @@ class VehicleBackend(Node):
         self.navigation_cancellations = 0
         self.takeoffs = 0
         self.landings = 0
+        self.landing_target: GeographicPosition | None = None
         self.lock = threading.Lock()
         self.publisher = self.create_publisher(VehicleState, 'vehicle_state', 10)
         self.timer = self.create_timer(0.02, self.publish_state)
@@ -145,6 +146,9 @@ class VehicleBackend(Node):
             self.state.holding = True
             if handle.request.land_after_waypoints:
                 self.landings += 1
+                if handle.request.has_explicit_landing_position:
+                    self.landing_target = handle.request.landing_position
+                    self.state.position = self.local_position(self.landing_target)
                 self.state.armed = False
                 self.state.landed = True
         time.sleep(0.06)
@@ -340,6 +344,34 @@ class PlannerExecutionFlow(unittest.TestCase):
         self.assertAlmostEqual(self.backends[0].navigation_targets[0][0], 10.0, places=6)
         self.assertAlmostEqual(self.backends[1].navigation_targets[0][0], -20.0, places=4)
         self.assertAlmostEqual(self.backends[0].navigation_targets[0][1], 5.0, places=6)
+
+    def test_explicit_landing_reaches_the_child_without_waypoints(self) -> None:
+        """Preserve the planner's geographic recovery location on a zero-waypoint route."""
+        landing = GeographicPosition(latitude_deg=47.0, longitude_deg=8.00001, altitude_amsl_m=500.0)
+        encoded: str = json.dumps(
+            {
+                'version': 2,
+                'missions': [
+                    {
+                        'vehicle_ids': ['uav_1'],
+                        'frame_id': 'relative_enu',
+                        'takeoff_altitude_m': 3.0,
+                        'waypoint_acceptance_radius_m': 0.5,
+                        'path': {'type': 'waypoints', 'points': []},
+                        'landing_position': {
+                            'latitude_deg': landing.latitude_deg,
+                            'longitude_deg': landing.longitude_deg,
+                            'altitude_amsl_m': landing.altitude_amsl_m,
+                        },
+                    }
+                ],
+            }
+        )
+        result = self.start_plan(encoded).get_result_async()
+        self.wait_future(result)
+        self.assertEqual(result.result().status, GoalStatus.STATUS_SUCCEEDED)
+        self.assertEqual(result.result().result.completed_waypoints, 0)
+        self.assertEqual(self.backends[0].landing_target, landing)
 
     def test_invalid_json_or_assignment_never_reaches_vehicle_control(self) -> None:
         for encoded in ('{"version":2,"version":2}', '{"version":2,"missions":[]}'):

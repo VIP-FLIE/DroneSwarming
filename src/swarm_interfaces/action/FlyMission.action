@@ -8,6 +8,9 @@ float32 waypoint_timeout_sec
 bool look_at_point_of_interest
 swarm_interfaces/GeographicPosition look_at_position
 bool land_after_waypoints
+# An explicit WGS84 and AMSL recovery destination for embedded native landing.
+bool has_explicit_landing_position
+swarm_interfaces/GeographicPosition landing_position
 ---
 bool success
 uint32 completed_waypoints

@@ -172,6 +172,16 @@ OnboardPlan build_onboard_plan(
   OnboardPlan plan;
   plan.items.push_back(global_item(goal.takeoff_position, MAV_CMD_NAV_TAKEOFF));
   if (goal.look_at_point_of_interest) {
+    if (goal.waypoint_positions.empty()) {
+      throw std::invalid_argument("Mission point of interest requires at least one waypoint");
+    }
+    const std::optional<Position> offset = global_to_enu(
+      swarm_geometry::from_message(goal.look_at_position), start);
+    if (!offset || std::abs((*offset)[2]) > maximum_altitude_m + swarm_geometry::projection_tolerance_m ||
+      std::hypot((*offset)[0], (*offset)[1]) > maximum_distance_m + swarm_geometry::projection_tolerance_m)
+    {
+      throw std::invalid_argument("Mission point of interest exceeds the 1000 m horizontal or 120 m vertical envelope");
+    }
     plan.items.push_back(global_item(goal.look_at_position, MAV_CMD_DO_SET_ROI_LOCATION));
   }
   for (const swarm_interfaces::msg::GeographicPosition & point : goal.waypoint_positions) {
@@ -195,10 +205,22 @@ OnboardPlan build_onboard_plan(
     clear_roi.autocontinue = 1;
     plan.items.push_back(clear_roi);
   }
+  if (goal.has_explicit_landing_position && !goal.land_after_waypoints) {
+    throw std::invalid_argument("Explicit landing position requires embedded native landing");
+  }
   if (goal.land_after_waypoints) {
-    const swarm_interfaces::msg::GeographicPosition & last = goal.waypoint_positions.empty() ?
-      goal.takeoff_position : goal.waypoint_positions.back();
-    plan.items.push_back(global_item(last, MAV_CMD_NAV_LAND));
+    if (!goal.has_explicit_landing_position && goal.waypoint_positions.empty()) {
+      throw std::invalid_argument("Legacy native landing requires a final waypoint");
+    }
+    const swarm_interfaces::msg::GeographicPosition & landing = goal.has_explicit_landing_position ?
+      goal.landing_position : goal.waypoint_positions.back();
+    const std::optional<Position> offset = global_to_enu(swarm_geometry::from_message(landing), start);
+    if (!offset || std::abs((*offset)[2]) > maximum_altitude_m + swarm_geometry::projection_tolerance_m ||
+      std::hypot((*offset)[0], (*offset)[1]) > maximum_distance_m + swarm_geometry::projection_tolerance_m)
+    {
+      throw std::invalid_argument("Mission landing exceeds the 1000 m horizontal or 120 m vertical envelope");
+    }
+    plan.items.push_back(global_item(landing, MAV_CMD_NAV_LAND));
   }
   for (std::size_t index = 0; index < plan.items.size(); ++index) {
     plan.items[index].seq = static_cast<std::uint32_t>(index);

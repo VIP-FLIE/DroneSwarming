@@ -59,7 +59,7 @@ After the typed Mission mode request, route progress requires a fresh same-ID ac
 
 ## Acceptance and completion
 
-The upload contains Takeoff, waypoint, optional ROI setup/clear, and optional Land items. Latitude and longitude use MAVLink integer scaling. AMSL altitude is explicit in each compiled geographic destination. The captured geographic start supplies the vertical takeoff climb.
+The upload contains Takeoff, waypoint, optional ROI setup/clear, and optional Land items. Latitude and longitude use MAVLink integer scaling. AMSL altitude is explicit in each compiled geographic destination. The captured geographic start supplies the vertical takeoff climb. Explicit landing encodes the declared WGS84 position and AMSL altitude in the Land item. PX4's land detector and disarm state confirm the actual terminal phase. Fleet deployments require an explicit recovery position by setting `require_explicit_landing` on both C++ nodes. Legacy final-waypoint landing requires a nonempty waypoint list.
 
 Vehicle control rejects non-finite values, more than 256 waypoints, heights above 120 meters from mission start, and waypoints beyond 1,000 horizontal meters from mission start. JSON defaults are 30 meters vertically and 100 meters horizontally. Takeoff is a vertical climb. Movement or a reference change before arming invalidates the start conditions.
 

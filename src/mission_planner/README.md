@@ -39,7 +39,7 @@ Each command waits for that vehicle's terminal mission result. Run the commands 
 }
 ```
 
-The root contains only `version` and `missions`. Each assignment contains the five fields shown above. Coordinate-specific fields are listed below. Vehicle IDs contain 1 to 64 ASCII letters, digits, underscores, or hyphens and begin with a letter. Each ID occurs exactly once in the file. Unknown vehicles, duplicate assignments, unknown fields, and wildcard IDs fail validation. One assignment can name several IDs when the same intent is deliberate.
+The root contains only `version` and `missions`. Each assignment contains the five fields shown above. Coordinate-specific fields are listed below. Assignments also accept a fixed WGS84 `landing_position`. Vehicle IDs contain 1 to 64 ASCII letters, digits, underscores, or hyphens and begin with a letter. Each ID occurs exactly once in the file. Unknown vehicles, duplicate assignments, unknown fields, and wildcard IDs fail validation. One assignment can name several IDs when the same intent is deliberate.
 
 | Frame | Point order | Path altitude | Additional fields |
 | --- | --- | --- | --- |
@@ -53,6 +53,14 @@ GPS pairs use latitude first. This differs from GeoJSON. Altitudes are meters ab
 Version 2 `takeoff_altitude_m` always requests a vertical climb from that vehicle's captured starting position. Shared-origin and GPS path altitude can differ from the takeoff height. Vehicles launching at different elevations require their own climb values if the vertical departure must reach the same AMSL height. Every path destination must remain above that vehicle's mission-start altitude and within its configured envelope.
 
 Every mission requires valid geographic position telemetry. Relative coordinates without an origin resolve from each vehicle's captured geographic start. Body-relative coordinates also require valid yaw and resolve using its captured heading. `shared_enu` requires a fixed geographic `origin`; `relative_enu` with `origin` remains a compatibility alias. A body-relative mission cannot specify `origin` and requires valid yaw in its landed start snapshot. If heading becomes valid only after takeoff, use standalone `NavigateTo` with `frame_id: relative_body` after takeoff. Shared-origin and GPS assignments map to the same geographic positions even when vehicle estimator origins differ. GPS lawnmower geometry is expanded around a path-derived geographic anchor and compiled into identical geographic destinations across vehicles. Direct GPS waypoint values are retained without a projection round trip.
+
+## Explicit native landing
+
+A version 2 waypoint or lawnmower assignment can declare `landing_position` with `latitude_deg`, `longitude_deg`, and `altitude_amsl_m`. The position is fixed in WGS84 with AMSL height for every path frame. The planner and executor check it against the same launch-centered distance and altitude limits as the route. The altitude may equal the launch site's AMSL altitude. PX4 uses its native landing logic and independently confirms touchdown.
+
+An empty `waypoints` list requires an explicit landing position and compiles to Takeoff followed by Land. Circle paths use the separate orbit and landing actions. Version 1 and version 2 waypoint routes without an explicit position retain final-waypoint landing when the executor permits legacy routes. Fleet deployment can require explicit landing on every stored route with `require_explicit_landing`.
+
+The [explicit landing fleet example](examples/explicit-landing-fleet.json) declares separate simulated recovery positions. Match the recovery coordinates and AMSL heights to the commissioned simulation or launch site.
 
 ## Path types
 

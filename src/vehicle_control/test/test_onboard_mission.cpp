@@ -174,6 +174,37 @@ TEST(OnboardPlan, ProjectedTargetsAtTheExactDistanceLimitRemainAdmissible)
 }
 
 
+TEST(OnboardPlan, EncodesExplicitLandingAsItsOwnFixedDestination)
+{
+  swarm_interfaces::action::FlyMission::Goal goal = route();
+  goal.has_explicit_landing_position = true;
+  goal.landing_position = goal.starting_position;
+  const OnboardPlan plan = build_onboard_plan(goal, reference(), 0.5);
+  ASSERT_EQ(plan.items.size(), 3U);
+  EXPECT_EQ(plan.items.back().command, MAV_CMD_NAV_LAND);
+  EXPECT_EQ(plan.items.back().x, plan.items.front().x);
+  EXPECT_EQ(plan.items.back().y, plan.items.front().y);
+  EXPECT_FLOAT_EQ(plan.items.back().z, 501.0F);
+  EXPECT_NE(plan.items.back().y, plan.items[1].y);
+  goal.landing_position.altitude_amsl_m -= 121.0;
+  EXPECT_THROW(build_onboard_plan(goal, reference(), 0.5), std::invalid_argument);
+}
+
+TEST(OnboardPlan, EmptyNativeLandingRequiresAnExplicitDestination)
+{
+  swarm_interfaces::action::FlyMission::Goal goal = route();
+  goal.waypoint_positions.clear();
+  EXPECT_THROW(build_onboard_plan(goal, reference(), 0.5), std::invalid_argument);
+  goal.has_explicit_landing_position = true;
+  goal.landing_position = goal.starting_position;
+  const OnboardPlan plan = build_onboard_plan(goal, reference(), 0.5);
+  ASSERT_EQ(plan.items.size(), 2U);
+  EXPECT_TRUE(plan.waypoint_indexes.empty());
+  EXPECT_EQ(plan.items.back().command, MAV_CMD_NAV_LAND);
+  goal.land_after_waypoints = false;
+  EXPECT_THROW(build_onboard_plan(goal, reference(), 0.5), std::invalid_argument);
+}
+
 TEST(StoredMission, ComparesNormalizedCompositionAndRejectsReplacement)
 {
   swarm_interfaces::action::FlyMission::Goal goal = route();

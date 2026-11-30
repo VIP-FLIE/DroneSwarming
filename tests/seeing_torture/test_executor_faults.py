@@ -550,6 +550,33 @@ class ExecutorFaults(unittest.TestCase):
         self.assertEqual(result.result.completed_waypoints, 1)
         self.assertIn('did not confirm native landing and disarm', result.result.message)
 
+    def test_native_child_fleet_requires_and_preserves_explicit_landing(self) -> None:
+        """The restricted executor forwards a fixed recovery-only route after admission."""
+        backend = ControlledAction(self.harness, FlyMission, 'fly_mission')
+        backend.completed_waypoints = 0
+        self.harness.mission_execution(parameters={'require_explicit_landing': 'true'})
+        client = self.harness.client(ExecuteWaypointMission, 'execute_waypoint_mission')
+        goal = waypoint_goal()
+        goal.land_after_waypoints = True
+        self.assertFalse(self.harness.send(client, goal).accepted)
+        self.assertEqual(backend.received, [])
+        goal.waypoint_positions = []
+        goal.has_explicit_landing_position = True
+        goal.landing_position = GeographicPosition(
+            latitude_deg=47.0, longitude_deg=8.00001, altitude_amsl_m=500.0
+        )
+        handle = self.harness.send(client, goal)
+        self.assertTrue(handle.accepted)
+        result = self.harness.result(handle)
+        self.assertEqual(result.status, GoalStatus.STATUS_SUCCEEDED)
+        self.assertEqual(result.result.completed_waypoints, 0)
+        self.assertEqual(len(backend.received), 1)
+        dispatched = backend.received[0]
+        self.assertIsInstance(dispatched, FlyMission.Goal)
+        self.assertTrue(dispatched.has_explicit_landing_position)
+        self.assertEqual(dispatched.landing_position, goal.landing_position)
+        self.assertEqual(dispatched.waypoint_positions, [])
+
     def test_native_child_takeoff_only_handoff_accepts_zero_waypoints(self) -> None:
         """Takeoff-only accepts zero with confirmed Hold, orbit, and landing evidence."""
         backend = ControlledAction(self.harness, FlyMission, 'fly_mission')
