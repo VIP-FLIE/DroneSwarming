@@ -11,24 +11,33 @@ import time
 import unittest
 from pathlib import Path
 
+import launch_testing.actions
+import launch_testing.markers
 import rclpy
 from action_msgs.msg import GoalStatus
 from ament_index_python.packages import get_package_prefix
+from geometry_msgs.msg import Point
+from launch import LaunchDescription
+from mission_planner.flight_plan import JsonValue
+from mission_planner.geography import GeographicOrigin, enu_to_geographic, geographic_to_enu
+from mission_planner.node import MissionPlanner
 from rclpy.action import ActionClient, ActionServer, CancelResponse
-from rclpy.action.server import ServerGoalHandle
 from rclpy.action.client import ClientGoalHandle
+from rclpy.action.server import ServerGoalHandle
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
 from rclpy.task import Future
 from swarm_interfaces.action import ExecuteFlightPlan, FlyMission, Land
 from swarm_interfaces.msg import GeographicPosition, VehicleState
 from swarm_interfaces.srv import PlanFlight
-from geometry_msgs.msg import Point
 
-from mission_planner.geography import GeographicOrigin, enu_to_geographic, geographic_to_enu
-from mission_planner.node import MissionPlanner
-from mission_planner.flight_plan import JsonValue
+
+@launch_testing.markers.keep_alive
+def generate_test_description() -> LaunchDescription:
+    """Run each planner flow with its own synthetic peers and executor processes."""
+    return LaunchDescription([launch_testing.actions.ReadyToTest()])
 
 
 class VehicleBackend(Node):
@@ -159,7 +168,7 @@ class PlannerExecutionFlow(unittest.TestCase):
     """Check the JSON ingress, pure planner handoff, and per-vehicle execution boundary."""
 
     def setUp(self) -> None:
-        rclpy.init()
+        rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
         self.executor = MultiThreadedExecutor(num_threads=8)
         self.peer = Node('planner_flow_client')
         self.executor.add_node(self.peer)
@@ -170,6 +179,8 @@ class PlannerExecutionFlow(unittest.TestCase):
         self.clients: list[ActionClient] = []
         self.processes: list[subprocess.Popen[bytes]] = []
         self.logs = tempfile.TemporaryFile(mode='w+')
+        self.spin_thread: threading.Thread | None = None
+        self.addCleanup(self.close_fixture)
         executable = (
             Path(get_package_prefix('mission_execution'))
             / 'lib/mission_execution/mission_execution_node'
@@ -212,9 +223,15 @@ class PlannerExecutionFlow(unittest.TestCase):
         self.spin_thread.start()
         for client in self.clients:
             self.assertTrue(client.wait_for_server(timeout_sec=5.0))
-        time.sleep(0.1)
+        deadline = time.monotonic() + 5.0
+        while any(backend.publisher.get_subscription_count() == 0 for backend in self.backends):
+            self.assertLess(
+                time.monotonic(), deadline, 'Executors did not discover state publishers'
+            )
+            time.sleep(0.01)
 
-    def tearDown(self) -> None:
+    def close_fixture(self) -> None:
+        """Drain and reap executors before destroying synthetic peers."""
         for backend in self.backends:
             backend.should_hold_navigation = False
         for process in self.processes:
@@ -226,7 +243,8 @@ class PlannerExecutionFlow(unittest.TestCase):
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait(timeout=5.0)
         self.executor.shutdown(timeout_sec=5.0)
-        self.spin_thread.join(timeout=5.0)
+        if self.spin_thread is not None:
+            self.spin_thread.join(timeout=5.0)
         for client in self.clients:
             client.destroy()
         for backend in self.backends:
@@ -240,6 +258,10 @@ class PlannerExecutionFlow(unittest.TestCase):
         self.logs.seek(0)
         print(self.logs.read())
         self.logs.close()
+        for process in self.processes:
+            self.assertEqual(process.returncode, 0)
+        if self.spin_thread is not None:
+            self.assertFalse(self.spin_thread.is_alive())
 
     def wait_future(self, future: Future) -> None:
         deadline: float = time.monotonic() + 5.0
@@ -462,7 +484,3 @@ class PlannerExecutionFlow(unittest.TestCase):
             self.assertEqual(self.backends[0].landings, 1)
         finally:
             client.destroy()
-
-
-if __name__ == '__main__':
-    unittest.main()

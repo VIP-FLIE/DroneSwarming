@@ -1,0 +1,66 @@
+name: Workspace verification
+
+on:
+  pull_request:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: ./scripts/check-doc-links
+
+  tests:
+    name: ${{ matrix.tier }} tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        tier: [packages, synthetic]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build pinned image
+        shell: bash
+        run: |
+          mkdir -p run-logs
+          docker compose build development 2>&1 | tee run-logs/image-build.log
+      - name: Build and test packages
+        if: matrix.tier == 'packages'
+        run: ./scripts/test-workspace packages
+      - name: Verify runner outcomes and descendant cleanup
+        if: matrix.tier == 'synthetic'
+        shell: bash
+        run: |
+          python3 tests/test_torture_runner.py -v 2>&1 | tee run-logs/runner-controls.log
+          python3 tests/seeing_torture/check_rmw_summary.py
+          status=0
+          ./scripts/test-seeing-torture --control assertion || status=$?
+          test "$status" -eq 1
+      - name: Blind planner to executor action control
+        if: matrix.tier == 'synthetic'
+        run: |
+          ./scripts/test-workspace blind \
+            --case test_executor.PlannerPeerTorture.test_real_planner_executor_handoff
+      - name: Seeing controls and supported load
+        if: matrix.tier == 'synthetic'
+        run: |
+          ./scripts/test-seeing-torture --trace-rmw --case positive_control --case supported_load
+      - name: Publish test evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ matrix.tier }}-${{ github.sha }}
+          path: run-logs/
+          retention-days: 21
+          if-no-files-found: error

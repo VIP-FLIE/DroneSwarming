@@ -149,7 +149,7 @@ Run `./scripts/xrce-agent`, `./scripts/px4-sitl`, and `./scripts/sim-shell` with
 
 ## Scope and verification
 
-`swarm_coordination` defines no peer discovery, allocation, failure detection, or flight behavior. Perception, collision avoidance, automatic fleet allocation, and payload operations are unimplemented. The [testing guide](docs/testing/README.md#validation-status) records current validation limits and unresolved SITL failures.
+`swarm_coordination` defines no peer discovery, allocation, failure detection, or flight behavior. Perception, collision avoidance, automatic fleet allocation, and payload operations are unimplemented. The [testing guide](docs/testing/README.md#coordinate-migration-validation) records current validation limits and unresolved SITL failures.
 
 The v1.17 Offboard topic and timestamp behavior follows the [PX4 v1.17 ROS 2 Offboard example](https://docs.px4.io/v1.17/en/ros2/offboard_control). The PX4 DDS configuration is pinned to [PX4-Autopilot v1.17.0](https://github.com/PX4/PX4-Autopilot/blob/v1.17.0/src/modules/uxrce_dds_client/dds_topics.yaml). In the running v1.17 SITL graph, PX4 exposes versioned position, status, and battery topics with a `_v1` suffix. ROS package and action APIs target [ROS 2 Jazzy](https://docs.ros.org/en/jazzy/).
 
