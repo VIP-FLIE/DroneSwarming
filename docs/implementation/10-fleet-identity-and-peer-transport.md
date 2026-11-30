@@ -84,6 +84,12 @@ filesystem and log directory. These are gaps in real PX4 isolation coverage.
   `runs/20261130T231836Z` passed duplicate instance lock rejection, crossed DDS and MAVLink
   rejection, each individual route, and concurrent routes after a fresh simulator start. It
   recorded independent arming and command targets and four nonempty ULogs.
+- The networkless SROS2 assessment in `artifacts-plan-10-identity/` delivered authorized
+  mock operator Land and peer observations, and rejected peer publisher creation on the
+  PX4 command topic. The enforcing observer received zero messages from the unconfigured
+  XRCE agent. The unsecured observer received PX4 system 2 status before and after that
+  attempt. A securely configured agent or a separately qualified controller-local graph is
+  required for deployment.
 - Physical controller binding, deployed agent permissions, independent peer rebind, asymmetric
   reachability and reconnect on the intended network, Pi workload, and Mac parity remain open.
 

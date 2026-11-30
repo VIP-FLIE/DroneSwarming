@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+if (($# > 1)) || { (($# == 1)) && [[ "$1" != --security ]]; }; then
+    printf 'Usage: %s [--security]\n' "${0##*/}" >&2
+    exit 2
+fi
+mode="${1:-}"
+
 if [[ ! -f /.dockerenv || ! -d /artifacts || "${ROS_DOMAIN_ID:-}" != 42 ||
     ! -e /sys/class/net/lo ]] || (( $(find /sys/class/net -mindepth 1 -maxdepth 1 | wc -l) != 1 )); then
     printf 'Fleet SITL requires the networkless test container and ROS domain 42.\n' >&2
@@ -115,6 +121,14 @@ printf '%s\n' "$lock_status" > "$DRONE_RUN_DIR/console/duplicate-instance.status
 if ((lock_status != 75)); then
     printf 'Duplicate simulator instance returned %s, expected lock rejection 75.\n' "$lock_status" >&2
     exit 1
+fi
+
+if [[ "$mode" == --security ]]; then
+    python3 "$test_workspace/tests/fleet_permission_check.py" agent 2>&1 |
+        tee "$DRONE_RUN_DIR/console/agent-permissions.log"
+    ROS_DOMAIN_ID=43 python3 "$test_workspace/tests/fleet_permission_check.py" mock 2>&1 |
+        tee "$DRONE_RUN_DIR/console/mock-permissions.log"
+    exit
 fi
 
 manifest="$test_workspace/src/drone_bringup/config/simulated_fleet.json"
