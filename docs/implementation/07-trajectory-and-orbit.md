@@ -64,7 +64,11 @@ orbit band break continuity. In-band steps exceeding the configured speed ceilin
 time plus 0.10 meters, or exceeding 90 degrees, fail the action before crediting angular travel.
 
 The position allowance is provisional. Measured estimator uncertainty, velocity consistency, pinned
-PX4 SITL ground truth, and trajectory coverage remain open acceptance work.
+PX4 SITL ground truth, and physical release remain qualification work. At `c9cd3a2`, FT-03 completed
+a measured orbit in the pinned simulator after a separately canceled orbit. The canceled hold drift
+was 0.239 m, measured signed angular progress on the completed orbit was 6.350 rad, and radial
+error was 0.349 m at the 95th percentile. The case landed and disarmed.
+Evidence is under `run-logs/qualification/frame-and-orbit-c9cd3a2/`.
 
 ## Timed trajectory checkpoint
 

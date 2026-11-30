@@ -108,3 +108,8 @@ handoffs before sending a native child. It carries a single steady-clock deadlin
 through the final handoff and also applies each stage's shorter limit. Cancellation and shutdown
 retain separate bounded budgets. A flight profile uses a site allowance supported by the measured
 launch, flight, landing and reserve in 09.
+
+At clean `9978f39`, the scoped package verdict and all five focused synthetic cases passed.
+The composed-duration case rejected a valid native prefix and valid orbit and landing tail before
+any child at both public entry points. Actual native FT-01 passed, including all four waypoint
+visits and disarm. Evidence is under `run-logs/qualification/mission-deadlines-9978f39/`.
