@@ -9,6 +9,7 @@ from px4_msgs.msg import (
     OffboardControlMode,
     TrajectorySetpoint,
     VehicleCommand,
+    VehicleGlobalPosition,
     VehicleLandDetected,
     VehicleLocalPosition,
     VehicleStatus,
@@ -41,6 +42,8 @@ class VehicleTorture(WireCase):
         }
         if enabled is not None:
             parameters['enable_flight_commands'] = enabled
+            if enabled:
+                parameters['flight_capability_profile'] = 'offboard_simulation'
         self.launch('vehicle_control', **parameters)
         self.until(lambda: bool(self.samples), 12.0)
         for message_type, suffix in [
@@ -97,10 +100,14 @@ class VehicleTorture(WireCase):
             pre_flight_checks_pass=True,
         )
         self.land = VehicleLandDetected(landed=not airborne)
+        self.global_position = VehicleGlobalPosition(
+            lat=0.0, lon=0.0, alt=103.0 if airborne else 100.0,
+            lat_lon_valid=True, alt_valid=True, eph=0.2, epv=0.3,
+        )
         self.trace('px4_sensor_baseline', local=self.local, status=self.status, land=self.land)
         self.sensor_enabled = True
         self.sensor_publishers = []
-        for message in [self.local, self.status, self.land]:
+        for message in [self.local, self.status, self.land, self.global_position]:
             wire_type = f'px4_msgs/msg/{type(message).__name__}'
             matches = [
                 name
@@ -147,6 +154,12 @@ class VehicleTorture(WireCase):
         for operation, goal in valid_goals().items():
             with self.subTest(operation=operation):
                 self.unsuccessful(f'vehicle_control/{operation}', OPERATIONS[operation], goal)
+        self.assert_no_flight_output()
+
+    def test_enabled_idle_offboard_emits_no_px4_output(self) -> None:
+        self.boot(enabled=True)
+        self.sensor_stream()
+        self.assertTrue(self.samples[-1].offboard)
         self.assert_no_flight_output()
 
     def test_enabled_without_telemetry_rejects_all_actions(self) -> None:

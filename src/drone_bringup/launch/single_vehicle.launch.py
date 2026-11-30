@@ -13,6 +13,15 @@ def generate_launch_description() -> LaunchDescription:
     px4_topic_prefix = LaunchConfiguration('px4_topic_prefix')
     log_level = LaunchConfiguration('log_level')
 
+    flight_settings = {
+        'enable_flight_commands': ParameterValue(
+            LaunchConfiguration('enable_flight_commands'), value_type=bool
+        ),
+        'flight_capability_profile': ParameterValue(
+            LaunchConfiguration('flight_capability_profile'), value_type=str
+        ),
+    }
+
     launch_arguments = [
         DeclareLaunchArgument(
             'namespace', default_value='', description='Application ROS namespace'
@@ -38,7 +47,13 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument(
             'enable_flight_commands',
             default_value='false',
-            description='Explicitly enable vehicle-control flight actions',
+            description='Explicitly enable public and internal flight actions',
+        ),
+        DeclareLaunchArgument(
+            'flight_capability_profile',
+            default_value='native',
+            choices=['native', 'offboard_simulation'],
+            description='Native mission and landing, or experimental simulation operations',
         ),
         DeclareLaunchArgument('mission_connection_url', default_value='udpin://0.0.0.0:14540'),
         DeclareLaunchArgument('setpoint_rate_hz', default_value='20.0'),
@@ -71,9 +86,7 @@ def generate_launch_description() -> LaunchDescription:
                 'px4_system_id': ParameterValue(
                     LaunchConfiguration('px4_system_id'), value_type=int
                 ),
-                'enable_flight_commands': ParameterValue(
-                    LaunchConfiguration('enable_flight_commands'), value_type=bool
-                ),
+                **flight_settings,
                 'setpoint_rate_hz': ParameterValue(
                     LaunchConfiguration('setpoint_rate_hz'), value_type=float
                 ),
@@ -145,6 +158,7 @@ def generate_launch_description() -> LaunchDescription:
         arguments=['--ros-args', '--log-level', log_level],
         parameters=[
             {
+                **flight_settings,
                 'telemetry_timeout_sec': ParameterValue(
                     LaunchConfiguration('telemetry_timeout_sec'), value_type=float
                 ),

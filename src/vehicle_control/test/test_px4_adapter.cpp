@@ -157,7 +157,7 @@ TEST(Px4Adapter, ConvertsOptionalEnuYawToNedSetpointYaw)
     Px4Adapter adapter(*node, "/fmu", 1);
     std::vector<px4_msgs::msg::TrajectorySetpoint> published_setpoints;
     const rclcpp::QoS setpoint_qos =
-      rclcpp::QoS(rclcpp::KeepLast(1)).best_effort().transient_local();
+      rclcpp::QoS(rclcpp::KeepLast(1)).best_effort().durability_volatile();
     const rclcpp::Subscription<px4_msgs::msg::TrajectorySetpoint>::SharedPtr setpoint_subscription =
       node->create_subscription<px4_msgs::msg::TrajectorySetpoint>(
       "/fmu/in/trajectory_setpoint", setpoint_qos,
@@ -176,6 +176,10 @@ TEST(Px4Adapter, ConvertsOptionalEnuYawToNedSetpointYaw)
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     ASSERT_EQ(1U, setpoint_subscription->get_publisher_count());
+    const std::vector<rclcpp::TopicEndpointInfo> publishers =
+      node->get_publishers_info_by_topic("/fmu/in/trajectory_setpoint");
+    ASSERT_EQ(1U, publishers.size());
+    EXPECT_EQ(rclcpp::DurabilityPolicy::Volatile, publishers.front().qos_profile().durability());
 
     adapter.publish_position_setpoint({2.0, 3.0, 4.0}, 1000, 0.0);
     const std::chrono::steady_clock::time_point message_deadline =
@@ -283,6 +287,21 @@ TEST(Px4Adapter, RevisesTheLocalFrameOnlyWhenItsReferenceOrResetChanges)
     EXPECT_EQ(adapter.telemetry().heading_revision, initial_heading_revision + 1U);
     EXPECT_DOUBLE_EQ(adapter.telemetry().reference_longitude_deg, position.ref_lon);
     executor.remove_node(node);
+  }
+  rclcpp::shutdown();
+}
+
+TEST(FlightCapabilities, StartupSettingsAreReadOnly)
+{
+  rclcpp::init(0, nullptr);
+  {
+    const std::shared_ptr<VehicleControlNode> control = std::make_shared<VehicleControlNode>();
+    EXPECT_FALSE(control->get_parameter("enable_flight_commands").as_bool());
+    EXPECT_EQ("native", control->get_parameter("flight_capability_profile").as_string());
+    EXPECT_FALSE(control->set_parameter(
+      rclcpp::Parameter("enable_flight_commands", true)).successful);
+    EXPECT_FALSE(control->set_parameter(
+      rclcpp::Parameter("flight_capability_profile", "offboard_simulation")).successful);
   }
   rclcpp::shutdown();
 }

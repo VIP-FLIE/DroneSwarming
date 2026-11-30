@@ -87,11 +87,6 @@ void VehicleControlNode::execute_onboard_mission(
     {
       throw std::runtime_error("Vehicle state or coordinate reference changed before mission start");
     }
-    {
-      std::lock_guard<std::mutex> lock(control_mutex_);
-      stream_requested_ = false;
-      stream_mode_established_ = false;
-    }
     RCLCPP_INFO(get_logger(), "Uploaded %zu PX4 mission items for %zu waypoints", plan.items.size(),
       goal->waypoint_positions.size());
     arm_requested = true;

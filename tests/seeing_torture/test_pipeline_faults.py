@@ -26,6 +26,8 @@ class PipelineFaults(unittest.TestCase):
             'mission_execution',
             {
                 'vehicle_id': 'uav_1',
+                'enable_flight_commands': 'true',
+                'flight_capability_profile': 'offboard_simulation',
                 'telemetry_timeout_sec': '0.3',
                 'starting_position_timeout_sec': '0.5',
                 'action_server_timeout_sec': '0.8',
@@ -77,11 +79,11 @@ class PipelineFaults(unittest.TestCase):
 
     def test_cancellation_waits_for_settled_velocity(self) -> None:
         """Public cancellation must wait for the real controller's settled-hold boundary."""
-        with self.harness.lock:
-            self.source.local.vx = 2.0
         handle = self.harness.send(self.client, navigation_goal())
         self.assertTrue(handle.accepted)
         wait_for(lambda: any(point.position[1] == 3.0 for point in self.harness.setpoints))
+        with self.harness.lock:
+            self.source.local.vx = 2.0
         resolve(handle.cancel_goal_async())
         result_future = handle.get_result_async()
         time.sleep(0.3)
