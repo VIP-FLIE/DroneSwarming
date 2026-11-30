@@ -2,6 +2,8 @@
 
 ROS 2 control software for PX4 search-and-rescue drones. The project targets Ubuntu 24.04, ROS 2 Jazzy, PX4 v1.17.0, and matching `px4_msgs` v1.17.0. Use the Docker environment for SITL and Gazebo. Use the [native Raspberry Pi guide](docs/setup/HITL-PI-SETUP.md) to build the same application packages on a 64-bit Ubuntu 24.04 companion computer.
 
+Apple Silicon Macs use the [Mac GUI simulation setup](docs/setup/MACOS.md), which displays the full container Gazebo GUI in a browser with the same pinned simulation stack and project resources.
+
 Read [Contributing](CONTRIBUTING.md) for branch rules, coding standards, LLM use, and release checks.
 
 ## Architecture
@@ -147,6 +149,7 @@ The v1.17 Offboard topic and timestamp behavior follows the [PX4 v1.17 ROS 2 Off
 - [Native Raspberry Pi setup](docs/setup/HITL-PI-SETUP.md)
 - [Desktop simulation with ROS on the Pi](docs/setup/pi-desktop-sim.md)
 - [Linux and Docker setup](docs/setup/LINUX.md)
+- [Apple Silicon GUI simulation](docs/setup/MACOS.md)
 - [Simulation architecture](docs/simulation/HOW-IT-WORKS.md)
 - [Individual flight tests](docs/testing/README.md)
 - [Single-drone readiness and hardware qualification plan](docs/testing/SINGLE-DRONE-READINESS.md)

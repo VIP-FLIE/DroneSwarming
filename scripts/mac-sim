@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+repository_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repository_root"
+unset COMPOSE_FILE
+
+# Use the isolated Mac service without changing the Linux Compose configuration.
+compose() {
+    docker compose --project-name drone-swarming-macos -f "$repository_root/compose.macos.yaml" "$@"
+}
+
+action="${1:-}"
+if [[ -z "$action" ]]; then
+    printf 'Usage: %s {up|build|shell|stop|down|ps|logs} [arguments]\n' "${0##*/}" >&2
+    exit 2
+fi
+shift
+
+case "$action" in
+    up)
+        mkdir -p "$repository_root/run-logs"
+        compose up --detach --wait "$@" simulation
+        printf 'Gazebo desktop: http://localhost:6080/vnc.html?autoconnect=1&resize=scale\n'
+        ;;
+    build|stop|ps|logs)
+        compose "$action" "$@" simulation
+        ;;
+    down)
+        compose down "$@"
+        ;;
+    shell)
+        run_id="${DRONE_RUN_ID:-}"
+        if [[ -z "$run_id" ]]; then
+            run_id="$("$repository_root/scripts/new-run")"
+        fi
+        if [[ ! "$run_id" =~ ^[0-9]{8}T[0-9]{6}Z(-[1-9][0-9]*)?$ ]] ||
+            [[ ! -d "$repository_root/run-logs/$run_id" ]]; then
+            printf 'Invalid or missing run directory: %s\n' "$run_id" >&2
+            exit 2
+        fi
+        printf 'Run ID: %s\nLogs: %s/run-logs/%s\n' "$run_id" "$repository_root" "$run_id"
+        # The quoted script expands its variables inside the Linux container.
+        # shellcheck disable=SC2016
+        compose exec --env "DRONE_RUN_ID=$run_id" \
+            --env DRONE_RUN_LOG_ROOT=/workspace/run-logs \
+            --env "DRONE_RUN_DIR=/workspace/run-logs/$run_id" \
+            --env "DRONE_RUN_METADATA=/workspace/run-logs/$run_id/run-info.txt" \
+            --env "ROS_LOG_DIR=/workspace/run-logs/$run_id/ros" \
+            --env "PX4_GZ_WORLD=${PX4_GZ_WORLD:-vip_windy}" \
+            --env "PX4_GZ_MODEL=${PX4_GZ_MODEL:-vip_x500}" \
+            --env "PX4_PARAM_SIM_BAT_DRAIN=${PX4_PARAM_SIM_BAT_DRAIN:-900}" \
+            --env RCUTILS_COLORIZED_OUTPUT=0 \
+            simulation bash -c '
+set -Ee -o pipefail
+source /opt/ros/jazzy/setup.bash
+source /opt/px4_ros2/install/setup.bash
+source /workspace/install/setup.bash
+set -u
+if (($# == 0)); then
+    set -- bash -i
+fi
+command_string=""
+for command_argument in "$@"; do
+    printf -v quoted_argument "%q" "$command_argument"
+    command_string+="${command_string:+ }$quoted_argument"
+done
+console_log="/workspace/run-logs/$DRONE_RUN_ID/console/mac-$(date -u +%Y%m%dT%H%M%S.%NZ)-$$.log"
+set +e
+SHELL=/bin/bash script -qefc "$command_string" "$console_log"
+command_status=$?
+set -e
+printf "%s\n" "$command_status" > "${console_log%.log}.status"
+exit "$command_status"
+' mac-sim "$@"
+        ;;
+    *)
+        printf 'Unsupported Mac simulation action: %s\n' "$action" >&2
+        exit 2
+        ;;
+esac

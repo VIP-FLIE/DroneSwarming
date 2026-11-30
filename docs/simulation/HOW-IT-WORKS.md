@@ -28,6 +28,8 @@ PX4 publishes versioned position, status, and battery topics with a `_v1` suffix
 
 Follow the [Linux setup](../setup/LINUX.md) and [simulation flight procedure](../../README.md#simulation-flight-procedure). `scripts/tmux-session start` builds the workspace and starts the DDS agent and PX4/Gazebo. Launch the ROS application in pane 2 and submit commands in pane 3. QGroundControl runs separately on the host.
 
+Apple Silicon Macs use the separate [Mac GUI setup](../setup/MACOS.md). Its service inherits the Linux version pins and project resource mounts, adds a browser desktop, and uses Mesa software rendering. The existing Linux NVIDIA workflow uses its original display and GPU configuration.
+
 The default world has a textured ground grid, cloudy sky, steady 5 m/s wind, and no aerial obstacles. The project model derives from PX4's X500 and enables body wind effects. `PX4_GZ_WORLD` and `PX4_GZ_MODEL` select alternatives before startup. [Gazebo resources](../../worlds/README.md) documents those settings and the simulated battery.
 
 The tmux session assigns one `DRONE_RUN_ID` to its panes. Separate host terminals share a run by exporting the ID printed by `scripts/new-run`. Logs reside under `run-logs/<run-id>/`: `console/` for terminal transcripts, `ros/` for node logs, and `px4/log/` for ULogs.

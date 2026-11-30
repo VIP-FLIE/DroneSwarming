@@ -2,7 +2,7 @@
 
 The primary workflow targets Ubuntu 24.04. ROS 2 Jazzy, PX4 SITL, Gazebo Harmonic, the XRCE-DDS Agent, and `px4_msgs` run inside the project container. QGroundControl runs on the host.
 
-macOS Docker Desktop and Windows Docker Desktop/WSL2 workflows are untested. Use an Ubuntu 24.04 environment with Docker Engine and QGroundControl for the documented workflow; GUI forwarding and network access inside a VM require host-specific configuration.
+Apple Silicon Macs use the separate [Mac GUI simulation setup](MACOS.md). Windows Docker Desktop/WSL2 workflows are untested. This guide uses Ubuntu 24.04 with Docker Engine and QGroundControl.
 
 The native companion-computer workflow targets 64-bit Raspberry Pi systems running Ubuntu 24.04. Follow [HITL-PI-SETUP.md](HITL-PI-SETUP.md) to install the pinned ROS 2 and PX4 message toolchain without Docker.
 
@@ -75,7 +75,7 @@ The shell and process wrappers start the simulation service and build its image 
 
 - `--progress=plain` prints full build output, including Dockerfile command traces. Example: `./scripts/sim --progress=plain up --build -d simulation`.
 
-The build uses PX4's Ubuntu 24.04, ROS 2 Jazzy, and Gazebo Harmonic toolchain image, pinned by OCI digest. It builds PX4 SITL and `px4_msgs` from matching `v1.17.0` tags and installs checksum-verified MAVSDK 4.2.0 before building the application packages with `colcon`.
+The build uses PX4's Ubuntu 24.04, ROS 2 Jazzy, and Gazebo Harmonic toolchain image, pinned by OCI digest. It builds PX4 SITL and `px4_msgs` from matching `v1.17.0` tags. The Dockerfile installs the checksum-verified MAVSDK 4.2.0 package on amd64 and builds the pinned source commit inside arm64 images before building the application packages with `colcon`.
 
 The container is named `swarm-sim`.
 
