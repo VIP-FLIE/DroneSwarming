@@ -12,6 +12,7 @@ import unittest
 
 from swarm_interfaces.srv import PlanFlight
 
+from burst import OfferedLoad, offered_burst
 from harness import Harness, JsonValue, resolve, resolve_batch, starting_state
 
 MUTATION_SEED = 20261119
@@ -211,4 +212,18 @@ class PlannerFaults(unittest.TestCase):
         response = resolve(self.client.call_async(request()), 5.0)
         self.assertTrue(response.success)
         self.assertLess(time.monotonic() - started_sec, 10.0)
+        self.harness.assert_alive()
+
+    def test_supported_load_planner_completes_replies_and_canary(self) -> None:
+        """Require every invalid request and the valid canary to return under paced load."""
+        for rate_hz, payload_bytes in ((50, 2), (200, 2), (50, 60_000), (200, 60_000)):
+            with self.subTest(rate_hz=rate_hz, payload_bytes=payload_bytes):
+                malformed = '{}' + (' ' * (payload_bytes - 2))
+                workload = OfferedLoad(requests=128, rate_hz=rate_hz, payload_bytes=payload_bytes)
+                responses = offered_burst(
+                    self.harness, workload, lambda _: self.client.call_async(request(malformed))
+                )
+                self.assertTrue(all(not response.success for response in responses))
+                canary = resolve(self.client.call_async(request()), 1.0)
+                self.assertTrue(canary.success, canary.message)
         self.harness.assert_alive()

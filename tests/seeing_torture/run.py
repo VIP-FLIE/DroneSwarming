@@ -55,27 +55,42 @@ def test_names() -> list[str]:
     return names
 
 
-def main() -> int:
-    """Select scenarios, preserve case reports, and propagate the suite exit status."""
+def parse_args() -> argparse.Namespace:
+    """Select scenarios and validate bounded execution options."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument('--case', default='', help='Run case names containing this substring')
+    selection.add_argument(
+        '--case', action='append', default=[], help='Case-name substring; repeatable'
+    )
     selection.add_argument('--control', action='append', choices=CONTROL_NAMES, default=[])
     parser.add_argument('--repeat', type=int, default=1, help='Repeat selected cases, at most 100')
     parser.add_argument('--timeout-sec', type=float, default=CASE_TIMEOUT_SEC)
+    parser.add_argument(
+        '--trace-rmw', action='store_true', help='Record RMW request and response stages'
+    )
     parser.add_argument('--list', action='store_true')
     parser.add_argument('--worker', help=argparse.SUPPRESS)
     arguments = parser.parse_args()
+    if not 1 <= arguments.repeat <= MAXIMUM_REPETITIONS:
+        parser.error('--repeat must be between 1 and 100')
+    if not 1.0 <= arguments.timeout_sec <= MAXIMUM_TIMEOUT_SEC:
+        parser.error('--timeout-sec must be 1..600')
+    if arguments.trace_rmw and not os.environ.get('DRONE_TEST_RMW_TRACE_LIBRARY'):
+        parser.error('--trace-rmw requires scripts/test-seeing-torture')
+    if any(not any(fragment in name for name in test_names()) for fragment in arguments.case):
+        parser.error('No seeing torture cases matched --case')
+    return arguments
+
+
+def main() -> int:
+    """Run the selected cases and preserve machine-readable reports."""
+    arguments = parse_args()
     if arguments.worker:
         if not arguments.worker.startswith(CONTROL_PREFIX):
             verify_isolation(ROS_DOMAIN)
         os.environ['SEEING_CASE_DIRECTORY'] = str(arguments.output)
         return run_worker(arguments.worker, arguments.output)
-    if not 1 <= arguments.repeat <= MAXIMUM_REPETITIONS:
-        parser.error('--repeat must be between 1 and 100')
-    if not 1.0 <= arguments.timeout_sec <= MAXIMUM_TIMEOUT_SEC:
-        parser.error('--timeout-sec must be 1..600')
     if arguments.list:
         print('\n'.join(test_names()))
         return 0
@@ -83,9 +98,12 @@ def main() -> int:
         names = [f'{CONTROL_PREFIX}{name}' for name in arguments.control]
     else:
         verify_isolation(ROS_DOMAIN)
-        names = [name for name in test_names() if arguments.case in name]
-        if not names:
-            parser.error('No seeing torture cases matched --case')
+        names = [
+            name
+            for name in test_names()
+            if not arguments.case or any(fragment in name for fragment in arguments.case)
+        ]
+    trace_library = os.environ.get('DRONE_TEST_RMW_TRACE_LIBRARY', '')
     directory = arguments.output.resolve()
     directory.mkdir(parents=True, exist_ok=False)
     limits = Limits(arguments.timeout_sec)
@@ -99,11 +117,15 @@ def main() -> int:
             '--output',
             str(case_directory),
         ]
+        environment = os.environ.copy()
+        if arguments.trace_rmw:
+            environment['LD_PRELOAD'] = trace_library
+            environment['DRONE_TEST_RMW_TRACE_PATH'] = str(case_directory / 'rmw.tsv')
         return supervise(
             name,
             case_directory,
             command,
-            environment=os.environ.copy(),
+            environment=environment,
             limits=limits,
             interruption=interruption,
         )
@@ -115,6 +137,7 @@ def main() -> int:
         'cases': names,
         'repetitions': arguments.repeat,
         'timeout_sec': arguments.timeout_sec,
+        'trace_rmw': arguments.trace_rmw,
     }
     write_json(directory / 'manifest.json', report)
     results, exit_code = run_cases(names * arguments.repeat, directory, 'seeing_torture', run_case)

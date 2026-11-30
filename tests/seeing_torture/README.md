@@ -33,3 +33,24 @@ The `cases/` directory contains a manifest, JSON and Markdown reports, JUnit XML
 per case. A case's `result.json` records assertion verdict, scenario completion, worker exit, setup,
 teardown, watchdog and collection outcomes. Per-case node logs and wire events include launch
 arguments, executable hashes, and node exit codes.
+
+## Workload and RMW traces
+
+Run the bounded pacing tests and the unpaced characterization separately:
+
+```bash
+./scripts/test-seeing-torture --trace-rmw --case supported_load --repeat 3
+./scripts/test-seeing-torture --trace-rmw --case flood --repeat 2
+```
+
+The first command requires a timely reply for every paced request and a successful canary. The
+second command retains the original unpaced five-second deadline assertions. The
+[measurement record](../../docs/testing/OVERLOAD-VALIDATION.md) lists request and response
+coverage, effective QoS and measured limits.
+
+`--trace-rmw` compiles the observer in the disposable test container. Each traced case writes
+`rmw.tsv`. For a case with one client on an endpoint, summarize the sequence IDs with:
+
+```bash
+python3 tests/seeing_torture/rmw_summary.py /path/to/rmw.tsv /seeing/mission_planner/plan_flight
+```
