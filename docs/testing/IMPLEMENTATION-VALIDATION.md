@@ -3,7 +3,8 @@
 The reference branch is `mavlinkARM-Mac-Sim` at `ca0ecd9`. The integration branch is
 `codex/implementation-integration`. Test results below identify the source revision used for each
 run. The local flight runs used the pinned Linux amd64 image, PX4 v1.17.0, ROS 2 Jazzy and MAVSDK
-4.2.0. The simulation containers had no network interface beyond loopback.
+4.2.0. The simulation containers had no network interface beyond loopback. The campaign used the
+operator's explicit authorization for task-local branches and local integration.
 [Version pins](../../.env) · [Implementation plans](../implementation/README.md)
 
 ## Behavior changes
@@ -33,6 +34,7 @@ effects.
 | Revision | Check | Result |
 | --- | --- | --- |
 | `164bfca` | Exact Linux amd64 workspace build and package tests | Eight packages built. All 235 tests passed with zero failures, errors or skips. |
+| `fd553f4` | Further integrated Linux workspace checks | Eight packages built. All 250 tests passed with zero failures, errors or skips, including the coordinator launch and runtime suites. |
 | `c82dfb6` | FT-00 supervised Offboard SITL | Takeoff vertical error 0.015 m and hover drift 0.275 m, against 0.5 m thresholds. Landing telemetry confirmed touchdown, disarm and Offboard exit. |
 | `94725d4` | Independent Offboard lease probe | Actual PX4 takeoff followed by a three-second retained hold with 62 additional position setpoints. Public Land and raw navigation and landing telemetry confirmed touchdown and disarm. |
 | `86fdc2e` | Standard native FT-01 SITL | Four waypoint visits and landing passed. The case retained independent ROS telemetry and the PX4 ULog. |
@@ -45,8 +47,10 @@ effects.
 | `2d0a7fc` | FT-04 and optional maneuver regressions | Fifty scoped package test entries and seven seeing scenarios passed. FT-04 passed at the 1 m/s reference schedule. It measured maximum endpoint error 0.731 m, cross-track error 0.731 m, speed 1.105 m/s, sampled acceleration 0.725 m/s² and elapsed time 54.4 seconds, then landed and disarmed. |
 | `c9cd3a2` | Retained frame and actual FT-03 Orbit | Five synthetic frame and authority cases passed. FT-03 passed cancellation and the separately completed circuit with 6.350 rad measured progress, 0.349 m radial error at the 95th percentile and 0.239 m drift after the canceled orbit. Land and disarm passed. |
 | `9978f39` | Whole-operation timing | Ten scoped package test entries and five focused synthetic cases passed. Typed and JSON routes exceeding the composed budget were rejected before the first child. Native FT-01 landed and disarmed. |
-| `87db385` | Three actual PX4 recovery cases | An interrupted app and an interrupted DDS agent each left the native mission active until the independent control path commanded Hold and then landed. Combined app and ground-link loss produced autonomous PX4 Hold, Land and disarm in the declared simulation envelope. |
+| `87db385` | Six actual PX4 recovery cases | An interrupted app and an interrupted DDS agent each left the native mission active until the independent control path commanded Hold and then landed. PX4 independently handled combined app and ground-link loss, critical battery, fence breach and simulated manual-control loss. ULogs recorded the fault causes and Land modes. |
 | `f964e81` | Isolated coordinator runtime | Twenty-four coordinator cases and the fleet launch configuration passed, covering local one-shot intent, priority Land, same-session peer rejoin, mismatch retention and independent touchdown. |
+| `f4df099` | Dual strict identity and routing | The two crossed-link cases rejected all eight Land goals with zero PX4 commands and zero arming. Each aircraft's individual route left the inactive controller unchanged. Both simultaneous routes completed and disarmed during the fresh dual flight. |
+| `c3dd19c` | Isolated ROS permissions | Permitted operator and peer mock endpoints delivered. Fast DDS denied the peer raw-command endpoint. An enforcing observer received no status from the unconfigured XRCE agent while its unsecured counterpart still received telemetry. |
 
 Qualification artifacts are under the primary clone's ignored `run-logs/qualification/` directory.
 The folder names identify the case and revision. Historical and ignored evidence is separate from
