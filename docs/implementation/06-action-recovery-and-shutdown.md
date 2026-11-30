@@ -103,3 +103,18 @@ The source snapshots in the run artifacts identify the checkpoint built over `2d
 
 Further work includes correlated supervision and drain, independent physical and authority postconditions,
 typed worker teardown, restart reconciliation, SITL recovery, and Mac and Pi shutdown evidence.
+
+## Child lifecycle and executor shutdown evidence
+
+- Revision `d3d3b33` passed the affected mission execution package and four seeing cases for duplicate
+  cancel, late acceptance, an uncooperative child, and expired telemetry. Four exact blind cases passed
+  for late acceptance, cancellation drain, duplicate landing, and an unconfirmed child. The
+  `run-logs/plan-06-child-lifecycle-3d6c0b9/` artifacts contain the build and test commands, source
+  hashes, and per-case reports. The blind runner accepts full case names. A separate invocation with
+  full names produced `blind-child-lifecycle/report.md`.
+- The executor shutdown checkpoint passed the affected mission execution package, five SIGTERM
+  cases with an uncooperative active child, and the late-acceptance case. Each SIGTERM case received
+  an unsuccessful public result with unknown terminal state before the executor exited with code 0.
+  Invalid telemetry timeout at startup preserved exit code 1. The
+  `run-logs/plan-06-worker-shutdown-d3d3b33/` artifacts identify command lines, inputs, binaries, and
+  verdicts from the networkless Jazzy image.

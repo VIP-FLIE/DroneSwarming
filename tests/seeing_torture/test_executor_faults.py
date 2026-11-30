@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import signal
 import time
 import unittest
 
@@ -183,6 +184,43 @@ class ExecutorFaults(unittest.TestCase):
         self.assertFalse(landing_result.result.success)
         self.assertEqual(len(landing.received), 0)
         self.assertGreaterEqual(backend.cancellations, 1)
+
+    def test_duplicate_cancel_does_not_reissue_child_cancel(self) -> None:
+        """Repeated public cancels send a single request to the active child goal."""
+        backend = ControlledAction(self.harness, NavigateTo, 'navigate_to')
+        backend.hold = True
+        backend.ignore_cancel = True
+        self.harness.mission_execution(airborne=True)
+        client = self.harness.client(NavigateTo, 'mission_execution/navigate_to')
+        handle = self.harness.send(client, navigation_goal())
+        wait_for(backend.started.is_set)
+        resolve(handle.cancel_goal_async())
+        wait_for(lambda: backend.cancellations == 1)
+        resolve(handle.cancel_goal_async())
+        backend.release.set()
+        result = self.harness.result(handle)
+        self.assertFalse(result.result.success)
+        self.assertEqual(backend.cancellations, 1)
+
+    def test_executor_sigterm_reports_active_child_uncertainty(self) -> None:
+        """A live ROS context delivers a bounded public failure during an uncooperative drain."""
+        backend = ControlledAction(self.harness, NavigateTo, 'navigate_to')
+        backend.hold = True
+        backend.ignore_cancel = True
+        self.harness.mission_execution(airborne=True)
+        client = self.harness.client(NavigateTo, 'mission_execution/navigate_to')
+        handle = self.harness.send(client, navigation_goal())
+        wait_for(backend.started.is_set)
+        outcome = handle.get_result_async()
+        process = self.harness.processes[0]
+        self.harness.record_event('process_signal', pid=process.pid, shutdown_signal=signal.SIGTERM)
+        process.send_signal(signal.SIGTERM)
+        result = resolve(outcome, 2.0)
+        self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assertFalse(result.result.success)
+        self.assertIn('terminal state is unknown', result.result.message)
+        self.assertEqual(backend.cancellations, 1)
+        self.assertEqual(process.wait(timeout=2.0), 0)
 
     def test_telemetry_loss_during_child_prevents_success(self) -> None:
         """A child cannot report public success after losing telemetry and refusing cancellation."""

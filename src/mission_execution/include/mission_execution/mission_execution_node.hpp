@@ -40,6 +40,8 @@ public:
   explicit MissionExecutionNode(const rclcpp::NodeOptions & options = rclcpp::NodeOptions());
   /// Stops and joins the mission worker thread.
   ~MissionExecutionNode() override;
+  /// Closes admission and drains accepted work while the ROS executor can still receive results.
+  void stop();
 
 private:
   using Mission = swarm_interfaces::action::ExecuteWaypointMission;
@@ -86,8 +88,13 @@ private:
   void execute_operation(
     const std::shared_ptr<rclcpp_action::ServerGoalHandle<ActionT>> & goal_handle,
     const typename rclcpp_action::Client<ActionT>::SharedPtr & client, bool is_landing);
-  /// Queues admitted command work for execution outside ROS callbacks.
-  void enqueue(std::function<void()> job, bool is_landing = false);
+  /// Queues accepted command work and retains terminal responsibility through worker failures.
+  template<typename ActionT>
+  void enqueue_goal(
+    const std::shared_ptr<rclcpp_action::ServerGoalHandle<ActionT>> & handle,
+    std::function<void()> job, bool is_landing = false);
+  /// Releases one completed public command reservation.
+  void release_command(bool is_landing);
   /// Runs queued command jobs until the node shuts down.
   void worker_loop();
   /// Dispatches an onboard route and any finite-orbit tail through vehicle control.
