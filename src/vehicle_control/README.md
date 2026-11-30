@@ -41,8 +41,10 @@ local operations.
 
 The topic transport publishes to `in/vehicle_command` with reliable, volatile QoS and subscribes to
 `out/vehicle_command_ack` with best-effort, volatile QoS and receive depth 16. A terminal result can
-replace an intermediate acknowledgment. A reply for a repeated command enum or without a DDS source
-timestamp has ambiguous correlation. The topic protocol has no per-request identifier.
+replace an intermediate acknowledgment. The adapter ignores responses collected after the acknowledgment
+deadline and responses with a DDS source timestamp before the send. A reply for a repeated command enum
+or without a DDS source timestamp has ambiguous correlation. The topic protocol has no per-request
+identifier.
 
 The service transport sends an asynchronous `px4_msgs/srv/VehicleCommand` request to
 `<px4_topic_prefix>/vehicle_command`. It checks discovery before each send and matches a reply to its
@@ -50,6 +52,7 @@ ROS request, command enum and requester address. The client retires responses on
 timeout, exchange completion, cancellation, owner loss, and connection changes. Retiring a request
 only releases client response state. PX4 may already have applied a sent command. An unavailable
 service produces an unavailable outcome. Changing the selected transport requires restarting the node.
+With strict controller identity enabled, an identity conflict retires any pending exchange.
 
 Both transports target the configured PX4 system and autopilot component 1. The adapter checks
 acknowledgments for requester system 255 and component 1. PX4 v1.17 leaves

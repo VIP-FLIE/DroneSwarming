@@ -281,7 +281,9 @@ class VehicleFaults(unittest.TestCase):
 
     def test_service_command_exchange_confirms_native_landing(self) -> None:
         """Confirm native landing through service replies and independent PX4 status."""
-        source = self.harness.vehicle_control(capability_profile='native', command_transport='service')
+        source = self.harness.vehicle_control(
+            capability_profile='native', command_transport='service'
+        )
         landing = self.harness.client(Land, 'vehicle_control/land')
         handle = self.harness.send(landing, Land.Goal(timeout_sec=3.0))
         self.assertTrue(handle.accepted)
@@ -294,7 +296,9 @@ class VehicleFaults(unittest.TestCase):
 
     def test_service_command_exchange_reports_denial_without_retry(self) -> None:
         """Preserve a matched rejection and the previous physical state."""
-        source = self.harness.vehicle_control(capability_profile='native', command_transport='service')
+        source = self.harness.vehicle_control(
+            capability_profile='native', command_transport='service'
+        )
         with self.harness.lock:
             source.acknowledgement_result = VehicleCommandAck.VEHICLE_CMD_RESULT_DENIED
             source.apply_command_transitions = False

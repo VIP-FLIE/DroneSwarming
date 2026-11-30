@@ -49,6 +49,21 @@ arming, Auto Mission entry, and disarm. PX4 completed all four waypoints within 
 disarmed. All 588 logged vehicle-state rows recorded zero Offboard setpoint publications.
 Evidence is under `run-logs/qualification/native-ft01-1494e87/`.
 
+### Service transport verification
+
+The opt-in service checkpoint passed the Linux amd64 package checks and five synthetic command-exchange
+cases. The pinned isolated simulator exposed `/fmu/vehicle_command` as
+`px4_msgs/srv/VehicleCommand`. FT-01 with the service selected confirmed arming, Auto Mission entry,
+all four waypoints within 0.5 m, touchdown, and disarm. The flight telemetry recorded zero Offboard
+publications.
+
+```bash
+./scripts/test-workspace sitl --case FT-01 --command-transport service
+```
+
+Service routing across multiple PX4 controllers, Pi arm64 and bench transport qualification, and
+macOS arm64 simulation remain open. The topic transport remains the startup default.
+
 ## Implementation
 
 1. Probe namespaced service availability on the pinned container and Pi/bench PX4 release. Inspect the

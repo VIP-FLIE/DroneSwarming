@@ -400,7 +400,7 @@ class Harness:
         wait_for(lambda: source.publications >= STARTUP_STATE_PUBLICATIONS)
         return source
 
-    def vehicle_control(
+    def vehicle_control(  # noqa: PLR0913
         self,
         *,
         enabled: bool = True,
