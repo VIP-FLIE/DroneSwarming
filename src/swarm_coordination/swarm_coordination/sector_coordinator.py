@@ -22,7 +22,7 @@ from swarm_interfaces.action import ExecuteWaypointMission, Land
 from swarm_interfaces.msg import GeographicPosition, PeerStatus, VehicleState
 
 from swarm_coordination.ground_intent import GroundIntent, GroundIntentDirectory
-from swarm_coordination.local_sortie import LocalEvidence, LocalSortie
+from swarm_coordination.local_sortie import LocalEvidence, LocalSortie, TakeoffAdmission
 from swarm_coordination.peer_observations import PeerBinding
 from swarm_coordination.peer_status_node import parse_peer_bindings
 from swarm_coordination.peer_transport import PeerStatusTransport
@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
     from swarm_coordination.peer_transport import PeerReport
 
+_ADMISSION_TIMEOUT_NS = 10_000_000_000
 _STATE_TIMEOUT_NS = 1_000_000_000
 _PEER_TIMEOUT_NS = 1_000_000_000
 _POLL_PERIOD_SEC = 0.1
@@ -134,13 +135,20 @@ class SectorCoordinator(Node):
                 message = 'enabled coordinator requires an absolute ground_intent_directory'
                 raise ValueError(message)
             self._intent = GroundIntentDirectory(Path(intent_path))
+        takeoff_admission = (
+            self._intent.takeoff_admission()
+            if self._intent is not None
+            else TakeoffAdmission.UNREQUESTED
+        )
         self._sortie = LocalSortie(
             len(route.waypoints_enu_m),
             confirmation_timeout_ns=_STATE_TIMEOUT_NS,
-            has_used_takeoff=self._intent is not None
-            and self._intent.dispatched(GroundIntent.TAKEOFF),
+            admission_timeout_ns=_ADMISSION_TIMEOUT_NS,
+            takeoff_admission=takeoff_admission,
             has_used_land=self._intent is not None and self._intent.dispatched(GroundIntent.LAND),
         )
+        if takeoff_admission is TakeoffAdmission.UNRESOLVED:
+            self._report_unknown_admission('No public mission admission observation was retained')
         self._state: _VehicleObservation | None = None
         self._last_source_stamp = -1
         self._state_frame = f'{local.namespace[1:]}/local_enu'
@@ -250,12 +258,21 @@ class SectorCoordinator(Node):
         """Process local landing before launch and publish periodic observations."""
         now_ns = monotonic_ns()
         self._report_peer_freshness(now_ns)
+        if self._sortie.expire_mission_admission(now_ns):
+            self._report_unknown_admission('The public mission admission reply timed out')
         state = self._state
         if state is not None and now_ns - state.evidence.received_at_ns >= _STATE_TIMEOUT_NS:
             state = None
         if self._intent is not None:
             self._apply_ground_intent(self._intent, state)
         self._publish_state(state)
+
+    def _report_unknown_admission(self, reason: str) -> None:
+        """Identify a queued Land whose ordering still requires independent recovery."""
+        self.get_logger().error(
+            f'{reason}. Mission admission is unknown. '
+            'Use the independent recovery path while local Land awaits admission evidence.'
+        )
 
     def _report_peer_freshness(self, now_ns: int) -> None:
         """Record receiver-local expiry and rejoin transitions in the sortie log."""
@@ -301,6 +318,7 @@ class SectorCoordinator(Node):
             is_plan_compatible = False
         if self._sortie.start_takeoff(
             state.evidence.connection_epoch if state is not None else 0,
+            now_ns,
             is_ready=self._is_ready_to_depart(state),
             is_plan_compatible=is_plan_compatible,
             is_server_ready=self._mission.server_is_ready(),
@@ -345,6 +363,14 @@ class SectorCoordinator(Node):
             self.get_logger().error(f'Local mission admission outcome is unknown: {error}')
             return
         goal = pending.result()
+        try:
+            if self._intent is not None:
+                self._intent.record_admission()
+        except OSError as error:
+            self._report_unknown_admission(
+                f'Could not persist the public admission response ({error})'
+            )
+            return
         self._sortie.mission_response(is_accepted=goal.accepted)
         if goal.accepted:
             goal.get_result_async().add_done_callback(self._mission_result)

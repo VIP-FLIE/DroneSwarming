@@ -9,8 +9,12 @@ import stat
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
+from swarm_coordination.local_sortie import TakeoffAdmission
+
 if TYPE_CHECKING:
     from pathlib import Path
+
+_TAKEOFF_ADMISSION = 'takeoff.admission-observed'
 
 
 class GroundIntent(StrEnum):
@@ -60,19 +64,37 @@ class GroundIntentDirectory:
 
     def dispatched(self, intent: GroundIntent) -> bool:
         """Recover a dispatch claim written before the preceding ROS send."""
-        claim = f'{intent.value}.dispatched'
+        return self._marker_exists(f'{intent.value}.dispatched')
+
+    def takeoff_admission(self) -> TakeoffAdmission:
+        """Recover one-shot dispatch and its correlated admission response."""
+        if not self.dispatched(GroundIntent.TAKEOFF):
+            return TakeoffAdmission.UNREQUESTED
+        if self._marker_exists(_TAKEOFF_ADMISSION):
+            return TakeoffAdmission.OBSERVED
+        return TakeoffAdmission.UNRESOLVED
+
+    def claim(self, intent: GroundIntent) -> bool:
+        """Persist a one-shot dispatch claim before starting the ROS side effect."""
+        return self._create_marker(f'{intent.value}.dispatched')
+
+    def record_admission(self) -> None:
+        """Persist receipt of the public executor's correlated goal response."""
+        self._create_marker(_TAKEOFF_ADMISSION)
+
+    def _marker_exists(self, name: str) -> bool:
+        """Check for a durable marker within the locked local directory."""
         try:
-            os.stat(claim, dir_fd=self._directory, follow_symlinks=False)
+            os.stat(name, dir_fd=self._directory, follow_symlinks=False)
         except FileNotFoundError:
             return False
         return True
 
-    def claim(self, intent: GroundIntent) -> bool:
-        """Persist a one-shot dispatch claim before starting the ROS side effect."""
-        claim = f'{intent.value}.dispatched'
+    def _create_marker(self, name: str) -> bool:
+        """Create a unique marker and persist its directory entry."""
         try:
             descriptor = os.open(
-                claim, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=self._directory
+                name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=self._directory
             )
         except FileExistsError:
             return False

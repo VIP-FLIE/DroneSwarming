@@ -75,8 +75,11 @@ meter of clearance inside the declared boxes.
 - A local `land` marker takes precedence over departure and invokes the public
   `mission_execution/land` endpoint once. The coordinator orders Land after an already submitted
   mission goal response, so a delayed mission admission cannot follow the recovery. The mission
-  executor owns preemption and child draining. A missing goal response leaves the dispatch outcome
-  unknown and requires the independent recovery path.
+  executor owns preemption and child draining after public admission. The coordinator records the
+  correlated goal response in `takeoff.admission-observed`. If the reply remains absent for 10
+  seconds, the peer task becomes unknown and the coordinator logs the need for independent
+  recovery. The one-shot takeoff claim and delayed Land remain in force until a correlated
+  response is observed. A restart with an unresolved claim preserves that ordering barrier.
 - Completion requires a successful native action with the expected waypoint count. A subsequent
   fresh, same-connection-epoch state must confirm disarmed touchdown at the planned landing
   point. Unknown or incompatible reports block new departure. Active local work remains subject to
