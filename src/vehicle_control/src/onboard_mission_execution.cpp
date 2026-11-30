@@ -81,24 +81,28 @@ void VehicleControlNode::execute_onboard_mission(
   try {
     const VehicleTelemetry reference = px4_adapter_->telemetry();
     if (!onboard_mission_ || !has_fresh_control_telemetry(reference, true) ||
-      reference.armed || !reference.landed || is_cancelled())
+      reference.armed || !reference.landed || is_cancelled() ||
+      reference.navigation_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_MISSION)
     {
-      throw std::runtime_error("Onboard mission requires fresh landed, disarmed telemetry");
+      throw std::runtime_error("Onboard mission requires fresh landed, disarmed telemetry outside Auto Mission");
     }
     const OnboardPlan plan = build_onboard_plan(*goal, reference, default_position_tolerance_m_);
-    onboard_mission_->upload(plan, is_cancelled);
+    const std::uint32_t plan_id = onboard_mission_->upload(plan, is_cancelled);
     const VehicleTelemetry after_upload = px4_adapter_->telemetry();
     const std::optional<GlobalPosition> after_upload_global = after_upload.geographic_position;
     const std::optional<Position> movement = after_upload_global ? global_to_enu(
       *after_upload_global, swarm_geometry::from_message(goal->starting_position)) : std::nullopt;
-    if (is_cancelled() || !after_upload.status_valid || !after_upload.land_state_valid ||
-      after_upload.connection_epoch != reference.connection_epoch || !movement || after_upload.armed || !after_upload.landed ||
+    if (is_cancelled() || !after_upload.status_valid || !after_upload.land_state_valid || after_upload.failsafe ||
+      after_upload.connection_epoch != reference.connection_epoch ||
+      after_upload.navigation_state != reference.navigation_state ||
+      !movement || after_upload.armed || !after_upload.landed ||
       distance(*movement, {0.0, 0.0, 0.0}) > start_position_tolerance_m)
     {
       throw std::runtime_error("Vehicle state or coordinate reference changed before mission start");
     }
-    RCLCPP_INFO(get_logger(), "Uploaded %zu PX4 mission items for %zu waypoints", plan.items.size(),
-      goal->waypoint_positions.size());
+    onboard_mission_->require_ready();
+    RCLCPP_INFO(get_logger(), "Verified stored PX4 mission %u by readback of %zu items for %zu waypoints",
+      plan_id, plan.items.size(), goal->waypoint_positions.size());
     const CommandOutcome arming = request_transition(
       "mission arming", {px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM, 1.0F},
       [](const VehicleTelemetry & current) {return current.armed;},
@@ -113,12 +117,14 @@ void VehicleControlNode::execute_onboard_mission(
       throw std::runtime_error("Onboard mission canceled after arming confirmation");
     }
     const VehicleTelemetry after_arming = px4_adapter_->telemetry();
-    if (!after_arming.status_valid || !after_arming.land_state_valid ||
+    if (!after_arming.status_valid || !after_arming.land_state_valid || after_arming.failsafe ||
+      after_arming.connection_epoch != reference.connection_epoch ||
       !after_arming.armed || !after_arming.landed ||
       after_arming.navigation_state != after_upload.navigation_state)
     {
       throw std::runtime_error("PX4 state changed before Auto Mission entry");
     }
+    onboard_mission_->begin_execution();
     const CommandOutcome start = request_transition(
       "Auto Mission", {px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE,
         custom_mode_enabled, auto_mode, mission_submode},
@@ -132,38 +138,58 @@ void VehicleControlNode::execute_onboard_mission(
       throw std::runtime_error(failure_message);
     }
     std::int32_t previous_item = -1;
+    bool has_observed_airborne = false;
     std::chrono::steady_clock::time_point item_deadline = std::chrono::steady_clock::now() +
       std::chrono::duration_cast<std::chrono::steady_clock::duration>(
       std::chrono::duration<double>(static_cast<double>(goal->waypoint_timeout_sec)));
     while (!is_cancelled()) {
       const VehicleTelemetry telemetry = px4_adapter_->telemetry();
-      if (!telemetry.status_valid || !onboard_mission_->is_connected() ||
+      if (!telemetry.status_valid || !telemetry.land_state_valid ||
         telemetry.connection_epoch != reference.connection_epoch || telemetry.failsafe ||
         !telemetry.geographic_position)
       {
         throw std::runtime_error("PX4 mission monitoring lost fresh DDS or MAVLink telemetry");
       }
+      has_observed_airborne = has_observed_airborne || (telemetry.armed && !telemetry.landed);
       const std::int32_t current = onboard_mission_->current_item();
       result->completed_waypoints = static_cast<std::uint32_t>(std::count_if(
         plan.waypoint_indexes.begin(), plan.waypoint_indexes.end(),
         [current](const std::int32_t index) {return current > index;}));
       const bool finished = current >= static_cast<std::int32_t>(plan.items.size());
       const bool in_landing = goal->land_after_waypoints &&
-        current == static_cast<std::int32_t>(plan.items.size()) - 1;
-      if (finished && (!goal->land_after_waypoints ||
-        (telemetry.land_state_valid && telemetry.landed))) {
+        current >= static_cast<std::int32_t>(plan.items.size()) - 1;
+      const bool has_terminal_phase = has_observed_airborne && (goal->land_after_waypoints ?
+        telemetry.landed : telemetry.armed && !telemetry.landed);
+      if (finished && has_terminal_phase) {
         if (!stop_onboard_mission(failure_message)) {
           throw std::runtime_error(failure_message);
         }
+        const VehicleTelemetry terminal = px4_adapter_->telemetry();
+        const bool is_expected_terminal = goal->land_after_waypoints ?
+          terminal.landed && !terminal.armed : terminal.armed && !terminal.landed &&
+          terminal.navigation_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
+        if (!terminal.status_valid || !terminal.land_state_valid || terminal.failsafe ||
+          terminal.connection_epoch != reference.connection_epoch || !is_expected_terminal)
+        {
+          throw std::runtime_error("Fresh PX4 telemetry did not confirm the mission terminal phase");
+        }
+        static_cast<void>(onboard_mission_->current_item());
         result->success = true;
         result->message = goal->land_after_waypoints ?
           "PX4 onboard mission completed, landed, and disarmed" :
           "PX4 onboard mission completed in native Hold";
+        RCLCPP_INFO(get_logger(), "Verified terminal PX4 mission %u with %u completed waypoints",
+          plan_id, result->completed_waypoints);
+        onboard_mission_->end_execution();
         goal_handle->succeed(result);
         finish_goal();
         return;
       }
-      if (telemetry.navigation_state != px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_MISSION) {
+      const bool awaiting_terminal_evidence = current >= static_cast<std::int32_t>(plan.items.size()) - 1 &&
+        (goal->land_after_waypoints ? telemetry.landed :
+        telemetry.navigation_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER);
+      if (telemetry.navigation_state != px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_MISSION &&
+        !awaiting_terminal_evidence) {
         throw std::runtime_error("PX4 left Mission mode before confirmed mission completion");
       }
       if (current != previous_item) {
@@ -201,6 +227,9 @@ void VehicleControlNode::execute_onboard_mission(
       stop_onboard_mission(failure_message, startup_uncertain);
     if (!stopped) {
       result->message += "; mission stop unconfirmed: " + failure_message;
+    }
+    if (onboard_mission_) {
+      onboard_mission_->end_execution();
     }
     if (goal_handle->is_canceling() && stopped) {
       goal_handle->canceled(result);

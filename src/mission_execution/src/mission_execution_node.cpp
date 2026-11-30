@@ -500,6 +500,9 @@ MissionExecutionNode::MissionExecutionNode(const rclcpp::NodeOptions & options)
     get_logger(), "Flight commands %s with profile %s",
     flight_capabilities_.enabled ? "enabled" : "disabled", capability_profile.c_str());
 
+  startup_setting.additional_constraints.clear();
+  startup_setting.description = "Require a fixed WGS84 and AMSL recovery destination on stored routes";
+  require_explicit_landing_ = declare_parameter<bool>("require_explicit_landing", false, startup_setting);
   telemetry_timeout_sec_ = declare_parameter<double>("telemetry_timeout_sec", 1.0);
   starting_position_timeout_sec_ = declare_parameter<double>("starting_position_timeout_sec", 10.0);
   action_server_timeout_sec_ = declare_parameter<double>("action_server_timeout_sec", 10.0);
@@ -590,6 +593,14 @@ MissionExecutionNode::MissionExecutionNode(const rclcpp::NodeOptions & options)
         std::isfinite(goal->position_tolerance_m) && goal->position_tolerance_m >= 0.0F &&
         std::isfinite(goal->waypoint_timeout_sec) && goal->waypoint_timeout_sec >= 0.0F &&
         goal->waypoint_timeout_sec <= maximum_waypoint_timeout_sec;
+      const bool uses_native_landing = goal->land_after_waypoints && !goal->orbit_after_waypoints;
+      is_valid = is_valid && (!require_explicit_landing_ || goal->has_explicit_landing_position) &&
+        (!uses_native_landing || goal->has_explicit_landing_position ||
+        !goal->waypoint_positions.empty() || !goal->waypoint_offsets.empty());
+      if (goal->has_explicit_landing_position) {
+        is_valid = is_valid && uses_native_landing && swarm_geometry::is_valid(
+          swarm_geometry::from_message(goal->landing_position));
+      }
       if (goal->look_at_point_of_interest) {
         is_valid = is_valid && (!goal->waypoint_offsets.empty() || !goal->waypoint_positions.empty()) &&
           std::isfinite(goal->look_at_offset.x) && std::isfinite(goal->look_at_offset.y) &&
@@ -1285,8 +1296,10 @@ void MissionExecutionNode::execute_flight_plan(
     if (!(planned->position_tolerance_m > 0.0F)) {
       throw std::invalid_argument("Planned waypoint position tolerance (m) must be positive");
     }
-    if (planned->waypoint_positions.empty() && !planned->orbit_after_waypoints) {
-      throw std::invalid_argument("Planned route requires waypoints or a circle");
+    if (planned->waypoint_positions.empty() && !planned->orbit_after_waypoints &&
+      !planned->has_explicit_landing_position)
+    {
+      throw std::invalid_argument("Planned route requires waypoints, a circle, or explicit landing");
     }
     if (planned->orbit_after_waypoints &&
       (planned->orbit_revolutions != 1.0F ||
@@ -1301,6 +1314,8 @@ void MissionExecutionNode::execute_flight_plan(
     mission->waypoint_positions = planned->waypoint_positions;
     mission->position_tolerance_m = planned->position_tolerance_m;
     mission->land_after_waypoints = true;
+    mission->has_explicit_landing_position = planned->has_explicit_landing_position;
+    mission->landing_position = planned->landing_position;
     mission->orbit_after_waypoints = planned->orbit_after_waypoints;
     mission->orbit_center_geographic = planned->orbit_center_geographic;
     mission->orbit_radius_m = planned->orbit_radius_m;
@@ -1350,8 +1365,14 @@ void MissionExecutionNode::execute_mission(
       std::make_shared<Mission::Goal>(resolve_mission(*input_goal, initial_state));
     swarm_interfaces::action::FlyMission::Goal onboard_goal;
     onboard_goal.starting_position = initial_state.geographic_position;
+    const std::optional<swarm_interfaces::msg::GeographicPosition> landing_position =
+      goal->has_explicit_landing_position ? std::optional{goal->landing_position} : std::nullopt;
+    if (require_explicit_landing_ && !landing_position) {
+      throw std::invalid_argument("Stored missions require an explicit WGS84 and AMSL landing position");
+    }
     onboard_goal.takeoff_position = validate_mission(
-      *goal, initial_state, mission_limits_, flight_capabilities_.allows(true) && local_supervisor_);
+      *goal, initial_state, mission_limits_, flight_capabilities_.allows(true) && local_supervisor_,
+      landing_position);
     if (goal->orbit_after_waypoints && !local_supervisor_->prepare()) {
       throw std::runtime_error("Local supervisor is unavailable before mission orbit dispatch");
     }
@@ -1364,6 +1385,10 @@ void MissionExecutionNode::execute_mission(
     onboard_goal.look_at_point_of_interest = goal->look_at_point_of_interest;
     onboard_goal.look_at_position = goal->look_at_geographic_position;
     onboard_goal.land_after_waypoints = goal->land_after_waypoints && !goal->orbit_after_waypoints;
+    if (landing_position) {
+      onboard_goal.has_explicit_landing_position = true;
+      onboard_goal.landing_position = *landing_position;
+    }
     onboard_goal.waypoint_positions = goal->waypoint_positions;
     const std::size_t expected_waypoints = onboard_goal.waypoint_positions.size();
     std::optional<std::uint32_t> reported_waypoints;

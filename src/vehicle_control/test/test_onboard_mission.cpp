@@ -173,4 +173,115 @@ TEST(OnboardPlan, ProjectedTargetsAtTheExactDistanceLimitRemainAdmissible)
   EXPECT_THROW(build_onboard_plan(goal, reference(), 0.5), std::invalid_argument);
 }
 
+
+TEST(OnboardPlan, EncodesExplicitLandingAsItsOwnFixedDestination)
+{
+  swarm_interfaces::action::FlyMission::Goal goal = route();
+  goal.has_explicit_landing_position = true;
+  goal.landing_position = goal.starting_position;
+  const OnboardPlan plan = build_onboard_plan(goal, reference(), 0.5);
+  ASSERT_EQ(plan.items.size(), 3U);
+  EXPECT_EQ(plan.items.back().command, MAV_CMD_NAV_LAND);
+  EXPECT_EQ(plan.items.back().x, plan.items.front().x);
+  EXPECT_EQ(plan.items.back().y, plan.items.front().y);
+  EXPECT_FLOAT_EQ(plan.items.back().z, 501.0F);
+  EXPECT_NE(plan.items.back().y, plan.items[1].y);
+  goal.landing_position.altitude_amsl_m -= 121.0;
+  EXPECT_THROW(build_onboard_plan(goal, reference(), 0.5), std::invalid_argument);
+}
+
+TEST(OnboardPlan, EmptyNativeLandingRequiresAnExplicitDestination)
+{
+  swarm_interfaces::action::FlyMission::Goal goal = route();
+  goal.waypoint_positions.clear();
+  EXPECT_THROW(build_onboard_plan(goal, reference(), 0.5), std::invalid_argument);
+  goal.has_explicit_landing_position = true;
+  goal.landing_position = goal.starting_position;
+  const OnboardPlan plan = build_onboard_plan(goal, reference(), 0.5);
+  ASSERT_EQ(plan.items.size(), 2U);
+  EXPECT_TRUE(plan.waypoint_indexes.empty());
+  EXPECT_EQ(plan.items.back().command, MAV_CMD_NAV_LAND);
+  goal.land_after_waypoints = false;
+  EXPECT_THROW(build_onboard_plan(goal, reference(), 0.5), std::invalid_argument);
+}
+
+TEST(StoredMission, ComparesNormalizedCompositionAndRejectsReplacement)
+{
+  swarm_interfaces::action::FlyMission::Goal goal = route();
+  goal.look_at_point_of_interest = true;
+  goal.look_at_position = goal.takeoff_position;
+  const OnboardPlan sent = build_onboard_plan(goal, reference(), 0.5);
+  std::vector<mavsdk::MissionRaw::MissionItem> stored = sent.items;
+  for (mavsdk::MissionRaw::MissionItem & item : stored) {
+    item.current = item.seq == 1U ? 1U : 0U;
+    if (item.frame == MAV_FRAME_GLOBAL) {
+      item.frame = MAV_FRAME_GLOBAL_INT;
+    }
+  }
+  stored[1].param4 = 0.0F;
+  ASSERT_TRUE(matches_stored_mission(sent.items, stored));
+
+  stored[2].x += 1;
+  EXPECT_FALSE(matches_stored_mission(sent.items, stored));
+  stored[2].x -= 1;
+  stored[2].frame = MAV_FRAME_GLOBAL_RELATIVE_ALT_INT;
+  EXPECT_FALSE(matches_stored_mission(sent.items, stored));
+  stored[2].frame = MAV_FRAME_GLOBAL_INT;
+  stored[2].param2 += 0.01F;
+  EXPECT_FALSE(matches_stored_mission(sent.items, stored));
+  stored[2].param2 = sent.items[2].param2;
+  stored.back().z = std::numeric_limits<float>::infinity();
+  EXPECT_FALSE(matches_stored_mission(sent.items, stored));
+  stored.back().z = sent.items.back().z;
+  stored.pop_back();
+  EXPECT_FALSE(matches_stored_mission(sent.items, stored));
+}
+
+TEST(MissionProgress, RequiresNewActiveIndexZeroAndBoundIdentity)
+{
+  constexpr std::uint32_t plan_id = 7124;
+  constexpr std::uint16_t item_count = 1;
+  MissionProgress progress = advance_mission_progress(
+    {}, {plan_id, 0, item_count, MISSION_STATE_COMPLETE}, plan_id, item_count);
+  EXPECT_EQ(progress.phase, MissionProgressPhase::AwaitingEntry);
+  EXPECT_EQ(progress.selected_item, -1);
+  progress = advance_mission_progress(
+    progress, {plan_id, 0, item_count, MISSION_STATE_ACTIVE}, plan_id, item_count);
+  EXPECT_EQ(progress.phase, MissionProgressPhase::Active);
+  EXPECT_EQ(progress.selected_item, 0);
+  EXPECT_EQ(advance_mission_progress(
+      progress, {plan_id + 1U, 0, item_count, MISSION_STATE_COMPLETE}, plan_id, item_count).phase,
+    MissionProgressPhase::Uncertain);
+  EXPECT_EQ(advance_mission_progress(
+      progress, {plan_id, 0, item_count, MISSION_STATE_COMPLETE}, plan_id, item_count).phase,
+    MissionProgressPhase::Complete);
+}
+
+TEST(MissionProgress, RejectsReplayCountChangesAndImpossibleTerminalPlacement)
+{
+  constexpr std::uint32_t plan_id = 7124;
+  constexpr std::uint16_t item_count = 5;
+  const MissionProgress initial = advance_mission_progress(
+    {}, {plan_id, 0, item_count, MISSION_STATE_ACTIVE}, plan_id, item_count);
+  const MissionProgress progress = advance_mission_progress(
+    initial, {plan_id, 3, item_count, MISSION_STATE_ACTIVE}, plan_id, item_count);
+  EXPECT_EQ(progress.phase, MissionProgressPhase::Active);
+  EXPECT_EQ(progress.selected_item, 3);
+  EXPECT_EQ(advance_mission_progress(
+      {}, {plan_id, 1, item_count, MISSION_STATE_ACTIVE}, plan_id, item_count).phase,
+    MissionProgressPhase::Uncertain);
+  EXPECT_EQ(advance_mission_progress(
+      progress, {plan_id, 2, item_count, MISSION_STATE_ACTIVE}, plan_id, item_count).phase,
+    MissionProgressPhase::Uncertain);
+  EXPECT_EQ(advance_mission_progress(
+      progress, {plan_id, 4, 6, MISSION_STATE_COMPLETE}, plan_id, item_count).phase,
+    MissionProgressPhase::Uncertain);
+  EXPECT_EQ(advance_mission_progress(
+      progress, {plan_id, 3, item_count, MISSION_STATE_COMPLETE}, plan_id, item_count).phase,
+    MissionProgressPhase::Uncertain);
+  EXPECT_EQ(advance_mission_progress(
+      progress, {plan_id, 4, item_count, MISSION_STATE_COMPLETE}, plan_id, item_count).phase,
+    MissionProgressPhase::Complete);
+}
+
 }  // namespace vehicle_control
