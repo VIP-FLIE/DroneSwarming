@@ -4,7 +4,7 @@ The primary workflow targets Ubuntu 24.04. ROS 2 Jazzy, PX4 SITL, Gazebo Harmoni
 
 Apple Silicon Macs use the separate [Mac GUI simulation setup](MACOS.md). Windows Docker Desktop/WSL2 workflows are untested. This guide uses Ubuntu 24.04 with Docker Engine and QGroundControl.
 
-The native companion-computer workflow targets 64-bit Raspberry Pi systems running Ubuntu 24.04. Follow [HITL-PI-SETUP.md](HITL-PI-SETUP.md) to install the pinned ROS 2 and PX4 message toolchain without Docker.
+The native companion-computer workflow targets 64-bit Raspberry Pi systems running Ubuntu 24.04. Follow the [Raspberry Pi guide](HITL-PI-SETUP.md) for the native deployment and qualification builds.
 
 ## Requirements
 

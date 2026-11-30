@@ -2,7 +2,7 @@
 
 This setup runs PX4 SITL and Gazebo Harmonic on the Ubuntu 24.04 desktop. The Raspberry Pi runs ROS 2 Jazzy application nodes and the Micro XRCE-DDS Agent. PX4 SITL connects to the Agent over UDP port `8888`. Uploaded missions also require a MAVLink stream from the desktop to the Pi on UDP `14540`. Use either a direct Ethernet link or the existing private router/access point LAN.
 
-The project pins PX4 and `px4_msgs` to v1.17.0, Micro XRCE-DDS Agent to v2.4.3, and MAVSDK to 4.2.0. Use matching versions on both machines. See [Raspberry Pi native build](HITL-PI-SETUP.md) for the Pi dependencies. The remote routing procedure has not been validated on physical Raspberry Pi hardware.
+The project pins PX4 and `px4_msgs` to v1.17.0, Micro XRCE-DDS Agent to v2.4.3, and MAVSDK to 4.2.0. Use the same repository revision and pinned versions on both machines. Build and source the Pi's [deployment workspace](HITL-PI-SETUP.md#build-the-deployment-workspace) for this procedure. The remote routing procedure has not been validated on physical Raspberry Pi hardware.
 
 | Machine | Direct-link address | Processes |
 | --- | --- | --- |

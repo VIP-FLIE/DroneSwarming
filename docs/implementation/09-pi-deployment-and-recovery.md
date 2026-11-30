@@ -3,12 +3,12 @@
 ## Issue and evidence
 
 The branch adds a pinned native ARM64 MAVSDK build and a Mac ARM64 simulator target. The Pi guide still
-records native build, bench link and hardware qualification as open. Both C++ packages discover
-`ament_cmake_gtest` unconditionally while the documented Pi runtime build excludes test dependencies. The
+records native build, bench link and hardware qualification as open. At `6040ccb`, both C++ packages
+required `ament_cmake_gtest` even when the Pi deployment build excluded application test dependencies. The
 existing process-loss evidence covers one killed application process with other links available. It gives no
 result for Pi power loss, combined link failure, invalid GNSS or simultaneous failsafes.
-[Pi build](../setup/HITL-PI-SETUP.md) · [Vehicle build](../../src/vehicle_control/CMakeLists.txt#L7) ·
-[Executor build](../../src/mission_execution/CMakeLists.txt#L7) ·
+[Pi build](../setup/HITL-PI-SETUP.md) · [Vehicle build](../../src/vehicle_control/CMakeLists.txt) ·
+[Executor build](../../src/mission_execution/CMakeLists.txt) ·
 [Readiness evidence](../testing/SINGLE-DRONE-READINESS.md#what-the-existing-evidence-establishes)
 
 ## Implementation
@@ -50,6 +50,33 @@ result for Pi power loss, combined link failure, invalid GNSS or simultaneous fa
    Record energy estimates and measure launch, route, recovery and landing time. Feed approved limits into
    04 and the flight card. Survey departure and landing coordinates, confirm AMSL versus other vertical
    datums, and compare measured landing dispersion against the declared safe area.
+
+## Build preparation checkpoint
+
+The deployment and qualification procedures use separate CMake build and install prefixes. The
+`vehicle_control` and `mission_execution` manifests declare `ament_cmake_gtest` as a test dependency.
+Package-owned discovery runs only with `BUILD_TESTING=ON`. The pinned Jazzy `ament_cmake_ros` underlay
+requires `ament_cmake_gtest` when generating ROS interfaces, including with `BUILD_TESTING=OFF`. A
+workspace build with global GoogleTest discovery disabled stopped in `swarm_interfaces`.
+
+The November 30, 2026 build used Linux amd64 Docker Engine 29.8.2 and project image
+`sha256:cc5ca5037f4ad316e67d2c0c6ffac47b4959cdfdf48222d37a1e11a1bbf0003b`. The container reported
+Ubuntu 24.04, GCC 13.3, CMake 3.28.3, ROS 2 Jazzy, PX4 and `px4_msgs` v1.17.0, Micro XRCE-DDS Agent
+2.4.3, MAVSDK 4.2.0, and Ruff 0.17.1. The workspace was built in fresh directories with
+`colcon build --symlink-install --executor sequential --cmake-args -DBUILD_TESTING=OFF` and its
+testing-enabled counterpart. The tests used `colcon test` and `colcon test-result --verbose`.
+
+| Check | Result |
+| --- | --- |
+| amd64 deployment build | Eight packages built. Both affected packages registered zero tests. Both ELF64 x86-64 nodes resolved their shared libraries without GoogleTest linkage. Vehicle control resolved `/lib/libmavsdk.so.4`. |
+| amd64 qualification build | Eight packages built with `BUILD_TESTING=ON`. |
+| Baseline tests at `6040ccb8ec66d1140d1dfebebb5cdeb162613b4a` | The full build passed. The cache-disabled rerun reported 154 tests and three failure entries from two `test_px4_adapter` fixtures and their CTest wrapper. An earlier run also encountered a planner-flow timeout and two Ruff errors on the read-only source mount. |
+| CMake discovery | Package-level traces show direct GoogleTest discovery on the baseline with testing disabled and on the changed source with testing enabled. The changed source with testing disabled omits direct discovery in both packages. |
+| Native Raspberry Pi 4 | Pending clean arm64 deployment and qualification builds, ABI and linker evidence, link and recovery qualification, and resource measurements. |
+| Apple Silicon Mac | Compose resolves the matching pins and `mac-simulation` target for `linux/arm64`. The native Mac build remains unverified. |
+
+The build transcripts, source patch, image versions, linker output, CMake traces, and test-result XML
+are recorded under `run-logs/qualification/plan-09-20261130/`.
 
 ## Acceptance tests
 

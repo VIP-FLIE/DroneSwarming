@@ -5,7 +5,6 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/ProjectWarnings.cmake")
 include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/ProjectLogging.cmake")
 
 find_package(ament_cmake REQUIRED)
-find_package(ament_cmake_gtest REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
@@ -29,6 +28,8 @@ install(TARGETS mission_execution_node DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY include/ DESTINATION include)
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+
   ament_add_gtest(test_geometry test/test_geometry.cpp src/geometry.cpp)
   target_compile_features(test_geometry PRIVATE cxx_std_17)
   enable_project_cpp_diagnostics(test_geometry)

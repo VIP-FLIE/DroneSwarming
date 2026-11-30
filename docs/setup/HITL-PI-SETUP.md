@@ -9,34 +9,16 @@ sudo apt update
 sudo apt upgrade
 ```
 
-The ROS 2 Jazzy installation, `colcon`, Git, CMake, and Make must be available before continuing. This guide does not install ROS 2 itself. Follow [these](https://docs.ros.org/en/jazzy/Installation/Ubuntu-Install-Debs.html) docs from ros to install ROS2 Jazzy Base
+Install [ROS 2 Jazzy Base](https://docs.ros.org/en/jazzy/Installation/Ubuntu-Install-Debs.html), `colcon`, Git, CMake, and Make before building the overlays.
 
 ## Install GCC
 
 Install the GNU C and C++ compilers. The project uses `gcc` for C and `g++` for C++.
 
 ```bash
-sudo apt install -y g++ python3-venv
+sudo apt install -y g++
 gcc --version
 g++ --version
-```
-
-## Install Ruff
-
-Install the project-pinned Ruff version in a Python virtual environment. Run these commands from the DroneSwarming checkout root:
-
-```bash
-source ./.env
-sudo apt install python3.12-venv
-python3 -m venv "$HOME/.venvs/drone-swarming-ruff"
-"$HOME/.venvs/drone-swarming-ruff/bin/python" -m pip install "ruff==${RUFF_VERSION}"
-"$HOME/.venvs/drone-swarming-ruff/bin/ruff" --version
-```
-
-Activate the virtual environment to run `ruff` from `PATH`:
-
-```bash
-source "$HOME/.venvs/drone-swarming-ruff/bin/activate"
 ```
 
 Run DroneSwarming build commands from the root of the checkout you want to build. Source `.env` in each build terminal:
@@ -77,11 +59,12 @@ git clone --depth 1 --branch "$PX4_MSGS_VERSION" \
   https://github.com/PX4/px4_msgs.git
 cd "$HOME/px4_ros2"
 source /opt/ros/jazzy/setup.bash
-rosdep install --from-paths src --ignore-src --rosdistro jazzy -r -y \
+rosdep install --from-paths src --ignore-src --rosdistro jazzy -y \
   --dependency-types build --dependency-types build_export \
   --dependency-types buildtool --dependency-types buildtool_export \
   --dependency-types exec
-colcon build --symlink-install
+MAKEFLAGS=-j2 colcon build --symlink-install --executor sequential \
+  --cmake-args -DBUILD_TESTING=OFF
 ```
 
 Source the PX4 message overlay before building DroneSwarming:
@@ -100,12 +83,10 @@ cd "$HOME/src"
 git clone --depth 1 --branch "$MICRO_XRCE_DDS_AGENT_VERSION" \
   https://github.com/eProsima/Micro-XRCE-DDS-Agent.git
 cd Micro-XRCE-DDS-Agent
-mkdir build
-cd build
-cmake ..
-make -j2
-sudo make install
-sudo ldconfig /usr/local/lib/
+cmake -S . -B build
+cmake --build build --parallel 2
+sudo cmake --install build
+sudo ldconfig
 ```
 
 ## Install MAVSDK for onboard missions
@@ -122,29 +103,74 @@ The installer requires native arm64 Ubuntu 24.04 and rejects containers. It buil
 
 Native missions require both DDS and MAVLink. Configure a flight-controller MAVLink telemetry link to the Pi and pass its URL as `mission_connection_url`. For a dedicated serial MAVLink port, use `serial:///dev/ttyAMA0:921600` with the actual device and configured baud rate. DDS and MAVLink cannot independently open the same serial device; use separate ports or a configured router. Verify `px4_system_id` matches on both links. See the [mission connection contract](../architecture/PX4-ONBOARD-MISSIONS.md).
 
-## Build DroneSwarming nodes
+## Build the deployment workspace
 
-Run these commands from the root of the DroneSwarming checkout:
+Use the same reviewed DroneSwarming commit as the desktop container. Start from a fresh checkout and run the build from its root in a terminal with only the ROS and PX4 message underlays sourced. The build runs one package at a time with two Make jobs.
 
 ```bash
 source ./.env
 export CC CXX
 source /opt/ros/jazzy/setup.bash
 source "$HOME/px4_ros2/install/setup.bash"
-```
 
-An existing CMake build directory keeps its original compiler selection. When switching a checkout from Clang to GCC, remove the DroneSwarming build and install directories before rebuilding:
-
-```bash
-rm -rf build install
-```
-
-Continue the build from the DroneSwarming root:
-
-```bash
-rosdep install --from-paths src --ignore-src --rosdistro jazzy -r -y \
+rosdep install --from-paths src --ignore-src --rosdistro jazzy -y \
   --dependency-types build --dependency-types build_export \
   --dependency-types buildtool --dependency-types buildtool_export \
   --dependency-types exec
-colcon build --symlink-install --cmake-args -DBUILD_TESTING=OFF
+MAKEFLAGS=-j2 colcon build --symlink-install --executor sequential \
+  --cmake-args -DBUILD_TESTING=OFF
 ```
+
+This build excludes application test targets and application test dependency types. The Jazzy underlay's `ament_cmake_ros` package still requires GoogleTest support during ROS interface generation.
+
+## Build and test the qualification workspace
+
+Run this build on a qualification Pi installation from the same checkout and in a fresh terminal. Keep the commissioned runtime on the deployment install prefix.
+
+```bash
+source ./.env
+export CC CXX
+source /opt/ros/jazzy/setup.bash
+source "$HOME/px4_ros2/install/setup.bash"
+
+sudo apt install -y python3-venv
+python3 -m venv "$HOME/.venvs/drone-swarming-ruff"
+"$HOME/.venvs/drone-swarming-ruff/bin/python" -m pip install "ruff==${RUFF_VERSION}"
+export PATH="$HOME/.venvs/drone-swarming-ruff/bin:$PATH"
+ruff --version
+
+rosdep install --from-paths src --ignore-src --rosdistro jazzy -y
+MAKEFLAGS=-j2 colcon --log-base log/qualification build \
+  --build-base build/qualification --install-base install/qualification \
+  --symlink-install --executor sequential --cmake-args -DBUILD_TESTING=ON
+source install/qualification/setup.bash
+colcon --log-base log/qualification-test test \
+  --build-base build/qualification --install-base install/qualification --executor sequential
+colcon test-result --test-result-base build/qualification --verbose
+```
+
+## Record the deployment build
+
+Source the deployment overlay in a fresh terminal. Save the build logs and the following outputs with the [qualification record](../testing/SINGLE-DRONE-READINESS.md#qualification-sequence-and-acceptance-evidence).
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source "$HOME/px4_ros2/install/setup.bash"
+source install/setup.bash
+
+git rev-parse HEAD
+git -C "$HOME/px4_ros2/src/px4_msgs" rev-parse HEAD
+git -C "$HOME/src/Micro-XRCE-DDS-Agent" rev-parse HEAD
+cat .env
+dpkg --print-architecture
+gcc --version
+grep '^MAVSDK_DIR:' build/vehicle_control/CMakeCache.txt
+ldconfig -p | grep 'libmavsdk\.so'
+for package in vehicle_control mission_execution; do
+  executable="install/$package/lib/$package/${package}_node"
+  readelf -h "$executable"
+  ldd "$executable"
+done
+```
+
+Require an arm64 installation, AArch64 ELF headers, and no unresolved shared libraries. Confirm that `vehicle_control_node` uses the MAVSDK library from the pinned native install and record the effective PX4 release from the connected controller during supervised bench qualification.
