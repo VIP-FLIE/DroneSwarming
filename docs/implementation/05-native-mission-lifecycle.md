@@ -115,3 +115,18 @@ to `/tmp/droneswarming-campaign.XQz4Se/`.
 Open acceptance work includes MAVSDK/PX4 stored-route identity, direct protocol and link-loss SITL checks,
 restart and replacement reconciliation, and the Plan 04 explicit WGS84/AMSL landing integration. The fleet
 landing contract requires a fixed recovery position validated with the immutable geographic route before upload.
+
+## Flight-enabled SITL baseline
+
+Revision `3d6c0b906d25fa3a7c41519413b7aeae71dd8b67` built all eight packages in the pinned Linux amd64 image
+and passed `FT-01` with `vip_x500` in `vip_windy`. The container used disabled networking, private IPC,
+loopback for PX4 and the XRCE-DDS Agent, and a loopback ground-station heartbeat. PX4 checks and failsafes
+remained enabled. The application used the `native` capability profile with flight commands enabled.
+
+PX4 uploaded six mission items, completed all four waypoints within the 0.5 m tolerance, landed, and
+disarmed. The largest waypoint position error was 0.496 m. All 515 rows in `vehicle-state.csv` recorded
+zero Offboard setpoint publications. The native action completed in 35.04 seconds.
+
+The revision, test command, flight report, telemetry, and PX4 ULog are under
+`run-logs/qualification/native-ft01-3d6c0b9/`. Command reconciliation and stored-route changes require a
+fresh run on the integrated revision.
