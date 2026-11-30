@@ -29,6 +29,8 @@ APPLICATION_COMMAND = ('ros2', 'launch', 'drone_bringup', 'single_vehicle.launch
 MODE_TIMEOUT_SEC = 35.0
 LAND_TIMEOUT_SEC = 55.0
 HOLD_SPEED_MPS = 0.5
+HOLD_SETTLE_SEC = 0.5
+HOLD_SAMPLE_GAP_SEC = 0.25
 HOLD_WINDOW_SEC = 3.0
 HOLD_DRIFT_M = 2.0
 CONTAINMENT_M = 75.0
@@ -376,15 +378,24 @@ class RecoveryRun:
             )
 
         self.wait(hold_mode, MODE_TIMEOUT_SEC, 'independent armed PX4 Hold mode')
-        self.wait(
-            lambda: (
-                self.position is not None
-                and self.last_position_sec > after_sec
-                and self.position.speed_mps <= HOLD_SPEED_MPS
-            ),
-            10.0,
-            'settled speed in Hold',
-        )
+        stable_since: float | None = None
+        previous_sample_sec = after_sec
+
+        def settled_speed() -> bool:
+            """Require advancing low-speed positions for a continuous settle interval."""
+            nonlocal stable_since, previous_sample_sec
+            if self.position is None or self.last_position_sec <= previous_sample_sec:
+                return False
+            sample_gap_sec = self.last_position_sec - previous_sample_sec
+            previous_sample_sec = self.last_position_sec
+            if not hold_mode() or self.position.speed_mps > HOLD_SPEED_MPS:
+                stable_since = None
+                return False
+            if stable_since is None or sample_gap_sec > HOLD_SAMPLE_GAP_SEC:
+                stable_since = self.last_position_sec
+            return self.last_position_sec - stable_since >= HOLD_SETTLE_SEC
+
+        self.wait(settled_speed, 10.0, 'continuous settled speed in Hold')
         anchor = self.position
         assert anchor is not None
         start_sec = time.monotonic()
@@ -395,10 +406,11 @@ class RecoveryRun:
             maximum_drift_m = max(
                 maximum_drift_m, horizontal_distance(anchor, self.position)
             )
-            if not hold_mode() or maximum_drift_m > HOLD_DRIFT_M:
-                raise RuntimeError(
-                    'PX4 left independent Hold or exceeded the drift limit'
-                )
+            if not hold_mode():
+                raise RuntimeError('PX4 left independent Hold during the drift window')
+            if maximum_drift_m > HOLD_DRIFT_M:
+                message = f'Independent Hold drift {maximum_drift_m:.3f} m exceeds {HOLD_DRIFT_M} m'
+                raise RuntimeError(message)
         if self.last_mode_sec <= start_sec or self.last_position_sec <= start_sec:
             raise RuntimeError('Hold window lacked fresh PX4 observations')
         self.event('hold-drift', maximum_drift_m=maximum_drift_m, limit_m=HOLD_DRIFT_M)
