@@ -6,7 +6,9 @@ import argparse
 import json
 from copy import deepcopy
 from functools import partial
+from math import dist, isfinite
 from pathlib import Path
+from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING
 
@@ -14,20 +16,28 @@ import rclpy
 from action_msgs.msg import GoalStatus
 from drone_bringup.fleet_manifest import AircraftIdentity, load_fleet_manifest
 from geometry_msgs.msg import Point
+from gz.msgs10.pose_v_pb2 import Pose_V
+from gz.transport13 import Node as GazeboNode
 from px4_msgs.msg import VehicleCommand, VehicleStatus
 from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from swarm_coordination.sector_plan import SectorPlan, load_sector_plan
 from swarm_interfaces.action import ExecuteWaypointMission, Land
 from swarm_interfaces.msg import PeerStatus, VehicleState
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-_ROUTING_SCENARIOS = ('crossed-dds', 'crossed-mavlink', 'matched', 'concurrent')
+_ROUTING_SCENARIOS = ('crossed-dds', 'crossed-mavlink', 'matched', 'concurrent', 'fixed-sectors')
 _EXPECTED_FLEET_SIZE = 2
 _FIRST_ROUTE_DISTANCE_M = 4.0
 _ROUTE_ALTITUDE_M = 5.0
+_AIRBORNE_HEIGHT_M = 2.0
+_LANDING_TOLERANCE_M = 2.0
+_MINIMUM_SAMPLES = 30
+_POSE_TOPIC = '/world/vip_windy/dynamic_pose/info'
+_SIMULATED_MODELS = {'uav_alpha': 'vip_x500_1', 'uav_bravo': 'vip_x500_2'}
 _SIMULATION_QOS = QoSProfile(
     depth=10,
     reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -67,7 +77,7 @@ class FleetCheck(Node):
         self._manifest = manifest
         self._states: dict[str, VehicleState] = {}
         self._px4_status: dict[str, VehicleStatus] = {}
-        self._app_peer_ids: dict[str, str] = {}
+        self._peer_reports: dict[str, PeerStatus] = {}
         self._target_systems: dict[str, list[int]] = {row.vehicle_id: [] for row in manifest}
         self._armed_counts = dict.fromkeys(self._target_systems, 0)
         for identity in manifest:
@@ -103,7 +113,7 @@ class FleetCheck(Node):
 
     def _record_peer_status(self, vehicle_id: str, status: PeerStatus) -> None:
         """Record the aircraft identity reported by the assigned peer topic."""
-        self._app_peer_ids[vehicle_id] = status.aircraft_id
+        self._peer_reports[vehicle_id] = status
 
     def _record_px4_status(self, vehicle_id: str, status: VehicleStatus) -> None:
         """Track each actual controller's system number and any observed arming."""
@@ -129,7 +139,8 @@ class FleetCheck(Node):
         """Check both real PX4 systems and application observations are discoverable."""
         return all(
             identity.vehicle_id in self._states
-            and self._app_peer_ids.get(identity.vehicle_id) == identity.vehicle_id
+            and identity.vehicle_id in self._peer_reports
+            and self._peer_reports[identity.vehicle_id].aircraft_id == identity.vehicle_id
             and identity.vehicle_id in self._px4_status
             and self._px4_status[identity.vehicle_id].system_id == identity.px4_system_id
             for identity in self._manifest
@@ -268,20 +279,182 @@ class FleetCheck(Node):
                 self._run_routes((identity,))
 
 
+
+class _GazeboTruth:
+    """Record independent world positions directly from the networkless simulator."""
+
+    def __init__(self) -> None:
+        """Subscribe to all model poses with one receiver for synchronized comparisons."""
+        self._guard = Lock()
+        self._samples: dict[str, list[tuple[float, float, float, float]]] = {
+            vehicle_id: [] for vehicle_id in _SIMULATED_MODELS
+        }
+        self._minimum_separation_m = float('inf')
+        self._was_concurrent = False
+        self._gazebo = GazeboNode()
+        if not self._gazebo.subscribe(Pose_V, _POSE_TOPIC, self._record):
+            message = f'Unable to observe simulator truth on {_POSE_TOPIC}'
+            raise RuntimeError(message)
+
+    def _record(self, message: Pose_V) -> None:
+        """Append same-frame samples of the two commissioned simulator models."""
+        positions = {
+            pose.name: (pose.position.x, pose.position.y, pose.position.z)
+            for pose in message.pose
+            if pose.name in _SIMULATED_MODELS.values()
+        }
+        if set(positions) != set(_SIMULATED_MODELS.values()):
+            return
+        with self._guard:
+            arrival = monotonic()
+            for vehicle_id, model in _SIMULATED_MODELS.items():
+                self._samples[vehicle_id].append((arrival, *positions[model]))
+            alpha, bravo = positions.values()
+            self._minimum_separation_m = min(self._minimum_separation_m, dist(alpha, bravo))
+            self._was_concurrent |= min(alpha[2], bravo[2]) >= _AIRBORNE_HEIGHT_M
+
+    def has_samples(self) -> bool:
+        """Return whether both commissioned models appeared together in Gazebo."""
+        with self._guard:
+            return all(self._samples.values())
+
+    def close(self, output: Path) -> None:
+        """Save the independent trajectory trace and stop receiving Gazebo data."""
+        self._gazebo.unsubscribe(_POSE_TOPIC)
+        with self._guard:
+            output.write_text(json.dumps(self._samples) + '\n', encoding='utf-8')
+
+    def verify(self, plan: SectorPlan) -> float:
+        """Check simultaneous flight and every sampled pose against owned reservations."""
+        with self._guard:
+            if not self._was_concurrent or not isfinite(self._minimum_separation_m):
+                message = 'Gazebo did not record simultaneous airborne truth for both aircraft'
+                raise RuntimeError(message)
+            for assignment in plan.assignments:
+                samples = self._samples[assignment.aircraft_id]
+                route = assignment.route
+                if route is None or len(samples) < _MINIMUM_SAMPLES:
+                    message = f'Insufficient Gazebo positions for {assignment.aircraft_id}'
+                    raise RuntimeError(message)
+                landing = next(volume for volume in assignment.volumes if volume.phase == 'landing')
+                for _, east_m, north_m, up_m in samples:
+                    if not landing.contains((east_m, north_m, up_m), (0.0, 0.0, 0.0)):
+                        message = f'{assignment.aircraft_id} left its reserve at {(east_m, north_m, up_m)}'
+                        raise RuntimeError(message)
+                if dist(samples[-1][1:], route.landing_enu_m) > _LANDING_TOLERANCE_M:
+                    message = f'{assignment.aircraft_id} missed its planned landing in Gazebo truth'
+                    raise RuntimeError(message)
+            return self._minimum_separation_m
+
+
+class SectorFlightCheck(FleetCheck):
+    """Verify fixed-sector flight after the operator has authored both launch markers."""
+
+    def __init__(self, manifest: tuple[AircraftIdentity, ...], plan: SectorPlan) -> None:
+        """Start passive ROS, PX4 and Gazebo observers for the same two aircraft."""
+        super().__init__(manifest)
+        self._plan = plan
+        self._assignments = {assignment.aircraft_id: assignment for assignment in plan.assignments}
+        self._truth = _GazeboTruth()
+
+    def _has_task_status(self, vehicle_id: str, status: int) -> bool:
+        """Check independently published task identity and verified native progress."""
+        report = self._peer_reports[vehicle_id]
+        assignment = self._assignments[vehicle_id]
+        return (
+            report.task_status == status
+            and report.flight_plan_id == self._plan.sha256
+            and report.task_id == assignment.task_id
+            and report.position_valid
+            and report.health_valid
+            and report.healthy
+            and (
+                status != PeerStatus.COMPLETED
+                or (
+                    assignment.route is not None
+                    and report.route_progress_valid
+                    and report.completed_waypoints == len(assignment.route.waypoints_enu_m)
+                )
+            )
+        )
+
+    def prove_sector_flight(self, artifacts: Path) -> None:
+        """Authorize one local route per vehicle and observe both complete autonomously."""
+        try:
+            self._wait_for(self._has_connected_processors, 60.0, 'independent PX4 and peer graphs')
+            self._wait_for(
+                lambda: self._truth.has_samples() and all(
+                    self._is_ready(vehicle_id) and self._has_task_status(vehicle_id, PeerStatus.GROUNDED)
+                    for vehicle_id in self._assignments
+                ),
+                60.0,
+                'commissioned grounded peer and Gazebo evidence',
+            )
+            if any(self._armed_counts.values()) or any(self._target_systems.values()):
+                message = 'Controller activity preceded authored local departure'
+                raise RuntimeError(message)
+            for vehicle_id in self._assignments:
+                request = artifacts / 'sector-intent' / vehicle_id / 'takeoff'
+                request.touch(exist_ok=False)
+            self._wait_for(
+                lambda: all(
+                    (artifacts / 'sector-intent' / vehicle_id / 'takeoff.dispatched').is_file()
+                    for vehicle_id in self._assignments
+                ),
+                12.0,
+                'two local dispatch claims',
+            )
+            print('Both local takeoff authorizations consumed; passive observation only', flush=True)
+            self._wait_for(
+                lambda: all(
+                    self._has_task_status(vehicle_id, PeerStatus.COMPLETED) and self._is_ready(vehicle_id)
+                    and self._px4_status[vehicle_id].arming_state == VehicleStatus.ARMING_STATE_DISARMED
+                    for vehicle_id in self._assignments
+                ),
+                145.0,
+                'independent native completion, touchdown and PX4 disarm',
+            )
+            for identity in self._manifest:
+                if (
+                    set(self._target_systems[identity.vehicle_id]) != {identity.px4_system_id}
+                    or self._armed_counts[identity.vehicle_id] == 0
+                ):
+                    message = f'No independent command and arming evidence for {identity.vehicle_id}'
+                    raise RuntimeError(message)
+            minimum_separation_m = self._truth.verify(self._plan)
+            print(
+                'Both fixed-sector routes completed with independent command, peer, and Gazebo '
+                f'containment evidence. Minimum sampled separation was {minimum_separation_m:.2f} m.',
+                flush=True,
+            )
+        finally:
+            self._truth.close(artifacts / 'fixed-sectors-gazebo-enu.json')
+
 def main() -> None:
     """Select one isolated simulation check and record its result in the runner log."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('scenario', choices=('generate', *_ROUTING_SCENARIOS))
     parser.add_argument('manifest', type=Path)
     parser.add_argument('artifacts', type=Path)
+    parser.add_argument('--sector-plan', type=Path)
+    parser.add_argument('--sector-sha256')
     arguments = parser.parse_args()
     if arguments.scenario == 'generate':
         generate_manifests(arguments.manifest, arguments.artifacts)
         return
     rclpy.init()
-    node = FleetCheck(load_fleet_manifest(arguments.manifest))
+    manifest = load_fleet_manifest(arguments.manifest)
+    if arguments.scenario == 'fixed-sectors':
+        if arguments.sector_plan is None or arguments.sector_sha256 is None:
+            parser.error('fixed-sectors requires an approved sector plan and digest')
+        plan = load_sector_plan(arguments.sector_plan, approved_sha256=arguments.sector_sha256)
+        node = SectorFlightCheck(manifest, plan)
+    else:
+        node = FleetCheck(manifest)
     try:
-        if arguments.scenario in {'matched', 'concurrent'}:
+        if isinstance(node, SectorFlightCheck):
+            node.prove_sector_flight(arguments.artifacts)
+        elif arguments.scenario in {'matched', 'concurrent'}:
             node.prove_matched_routing(is_concurrent=arguments.scenario == 'concurrent')
         else:
             node.reject_crossed_links(arguments.scenario)

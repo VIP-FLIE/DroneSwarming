@@ -119,20 +119,43 @@ fi
 
 manifest="$test_workspace/src/drone_bringup/config/simulated_fleet.json"
 python3 "$test_workspace/tests/fleet_sitl_checks.py" generate "$manifest" "$DRONE_RUN_DIR"
-for scenario in crossed-dds crossed-mavlink matched concurrent; do
+scenarios=(crossed-dds crossed-mavlink matched concurrent fixed-sectors)
+if [[ "${1:-all}" == fixed-sectors ]]; then
+    scenarios=(fixed-sectors)
+fi
+if ((${#scenarios[@]} == 1)); then
+    start gcs-heartbeat python3 "$test_workspace/tests/gcs_heartbeat.py"
+fi
+for scenario in "${scenarios[@]}"; do
     if [[ "$scenario" == matched ]]; then
         start gcs-heartbeat python3 "$test_workspace/tests/gcs_heartbeat.py"
-    elif [[ "$scenario" == concurrent ]]; then
-        # The previous stored missions ended in Auto Mission after touchdown.
+    elif [[ "$scenario" == concurrent || "$scenario" == fixed-sectors ]] && ((${#scenarios[@]} > 1)); then
+        # Start fresh controllers after the preceding native missions.
+        previous_suffix=''
+        if [[ "$scenario" == fixed-sectors ]]; then
+            previous_suffix='-concurrent'
+        fi
         for process in px4-alpha px4-bravo agent-alpha agent-bravo gazebo; do
-            stop "$process"
+            stop "$process$previous_suffix"
         done
-        start_simulators '-concurrent'
+        start_simulators "-$scenario"
     fi
-    start "application-$scenario" ros2 launch drone_bringup fleet_observe.launch.py \
-        "manifest:=$DRONE_RUN_DIR/$scenario.json" enable_sitl_flight_commands:=true
+    check_args=()
+    if [[ "$scenario" == fixed-sectors ]]; then
+        sector_plan="$test_workspace/src/mission_planner/examples/synthetic/two-sector-native.json"
+        sector_sha256=ddc77d78ba1f7d318e84efc43b11a3593726dcd7414eb7cd95488a0fe675e3ee
+        intent_root="$DRONE_RUN_DIR/sector-intent"
+        install -d -m 0700 "$intent_root/uav_alpha" "$intent_root/uav_bravo"
+        start "application-$scenario" ros2 launch drone_bringup fleet_search_simulation.launch.py \
+            "manifest:=$manifest" "sector_plan:=$sector_plan" "sector_plan_sha256:=$sector_sha256" \
+            "ground_intent_root:=$intent_root" enable_simulated_commands:=true
+        check_args=(--sector-plan "$sector_plan" --sector-sha256 "$sector_sha256")
+    else
+        start "application-$scenario" ros2 launch drone_bringup fleet_observe.launch.py \
+            "manifest:=$DRONE_RUN_DIR/$scenario.json" enable_sitl_flight_commands:=true
+    fi
     timeout --signal=TERM --kill-after=10s 260s python3 "$test_workspace/tests/fleet_sitl_checks.py" \
-        "$scenario" "$manifest" "$DRONE_RUN_DIR" 2>&1 |
+        "$scenario" "$manifest" "$DRONE_RUN_DIR" "${check_args[@]}" 2>&1 |
         tee "$DRONE_RUN_DIR/console/$scenario.log"
     stop "application-$scenario"
     if [[ "$(cat "$DRONE_RUN_DIR/console/application-$scenario.status")" != 0 ]]; then

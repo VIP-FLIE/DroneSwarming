@@ -112,6 +112,21 @@ expects launch pads at east −25 and +25 meters, north zero, in its shared site
 the corresponding `land` file for local recovery. Retain the dispatch files throughout the sortie,
 including across process restarts.
 
+## Dual-PX4 test
+
+Run the fixed-sector scenario in the networkless fleet harness:
+
+```bash
+./scripts/test-workspace fleet-sitl --case fixed-sectors
+```
+
+The scenario writes both takeoff markers once, then observes the two coordinators and PX4
+controllers passively. It checks matching plan digests and waypoint progress on each peer topic,
+each controller's own command and arming evidence, and disarm after landing. The harness records
+independent Gazebo poses for both aircraft and checks simultaneous flight, containment in each
+owner's reserve, and position at the planned landing. Find the pose trace in
+`run-logs/fleet-sitl-test-*/runs/*/fixed-sectors-gazebo-enu.json`.
+
 ## Coordination transport requirements
 
 The transport payload for [search coordination](../../docs/implementation/11-leaderless-search-coordination.md)
