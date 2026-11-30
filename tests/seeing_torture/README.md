@@ -11,6 +11,7 @@ Build the project image with `docker compose build development`. Run from the ch
 ./scripts/test-seeing-torture --case test_takeoff --repeat 3
 ./scripts/test-seeing-torture --case test_telemetry_loss_during_child_prevents_success
 ./scripts/test-seeing-torture --case test_planner_sig --repeat 3
+./scripts/test-seeing-torture --case test_orbit_
 ```
 
 The launcher uses a new Docker container with disabled networking, private IPC, and Fast DDS domain 83.
