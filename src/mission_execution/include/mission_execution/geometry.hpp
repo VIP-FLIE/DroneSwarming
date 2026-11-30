@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <initializer_list>
 #include <optional>
 #include <geometry_msgs/msg/point.hpp>
 #include <swarm_interfaces/action/execute_waypoint_mission.hpp>
@@ -57,6 +58,8 @@ swarm_interfaces::msg::GeographicPosition validate_mission(
 MissionBudget mission_budget(
   std::size_t waypoint_count, double waypoint_timeout_sec, double default_waypoint_timeout_sec,
   double overhead_sec, double maximum_budget_sec);
+/// Adds normal stage allowances without exceeding the mission duration limit.
+double checked_mission_duration(std::initializer_list<double> stages_sec, double maximum_sec);
 /// Creates an absolute deadline only after validating its duration and clock representation.
 std::chrono::steady_clock::time_point checked_deadline(
   std::chrono::steady_clock::time_point now, double duration_sec, double maximum_duration_sec);

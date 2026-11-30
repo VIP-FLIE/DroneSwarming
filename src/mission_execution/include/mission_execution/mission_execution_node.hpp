@@ -72,10 +72,14 @@ private:
   /// Waits for independent same-epoch evidence of the requested handoff.
   std::optional<swarm_interfaces::msg::VehicleState> wait_for_handoff(
     MissionHandoff phase, std::uint64_t connection_epoch, bool requires_local_position,
-    const std::function<bool()> & is_interrupted);
+    const std::function<bool()> & is_interrupted,
+    std::chrono::steady_clock::time_point operation_deadline =
+    std::chrono::steady_clock::time_point::max());
   /// Captures fresh local and fused geographic positions for one mission start.
   swarm_interfaces::msg::VehicleState starting_state(
-    const std::function<bool()> & is_interrupted);
+    const std::function<bool()> & is_interrupted,
+    std::chrono::steady_clock::time_point operation_deadline =
+    std::chrono::steady_clock::time_point::max());
   /// Rejects a changed local coordinate frame while executing translated instructions.
   std::string frame_error(const swarm_interfaces::msg::VehicleState & captured_state);
   /// Checks the fused estimate and captured connection epoch across local resets.
@@ -113,7 +117,8 @@ private:
   void execute_mission(
     const std::shared_ptr<rclcpp_action::ServerGoalHandle<ActionT>> & goal_handle,
     const std::shared_ptr<const Mission::Goal> & goal,
-    const std::optional<swarm_interfaces::msg::VehicleState> & captured_state = std::nullopt);
+    const std::optional<swarm_interfaces::msg::VehicleState> & captured_state = std::nullopt,
+    std::chrono::steady_clock::time_point started_at = std::chrono::steady_clock::now());
 
   swarm_interfaces::FlightCapabilities flight_capabilities_;
   bool require_explicit_landing_{false};
@@ -122,6 +127,7 @@ private:
   double action_server_timeout_sec_{10.0};
   double child_result_timeout_sec_{90.0};
   double default_waypoint_timeout_sec_{30.0};
+  double maximum_mission_duration_sec_{3600.0};
   MissionLimits mission_limits_;
   std::string vehicle_id_;
   std::string local_frame_id_;

@@ -102,6 +102,7 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument('action_server_timeout_sec', default_value='10.0'),
         DeclareLaunchArgument('child_result_timeout_sec', default_value='90.0'),
         DeclareLaunchArgument('default_waypoint_timeout_sec', default_value='30.0'),
+        DeclareLaunchArgument('maximum_mission_duration_sec', default_value='3600.0'),
     ]
 
     vehicle_control = Node(
@@ -197,6 +198,9 @@ def generate_launch_description() -> LaunchDescription:
                 ),
                 'default_waypoint_timeout_sec': ParameterValue(
                     LaunchConfiguration('default_waypoint_timeout_sec'), value_type=float
+                ),
+                'maximum_mission_duration_sec': ParameterValue(
+                    LaunchConfiguration('maximum_mission_duration_sec'), value_type=float
                 ),
             }
         ],

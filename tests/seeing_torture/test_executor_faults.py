@@ -429,6 +429,12 @@ class ExecutorFaults(unittest.TestCase):
         """The native profile rejects orbit tails at both public mission entry points."""
         self.assert_orbit_preflight(2.0, {'flight_capability_profile': 'native'}, 'Orbit stage')
 
+    def test_composed_mission_budgets_reject_valid_stages_before_dispatch(self) -> None:
+        """Bound the combined native route, orbit, and landing at both public entry points."""
+        self.assert_orbit_preflight(
+            2.0, {'maximum_mission_duration_sec': '250.0'}, 'maximum mission duration'
+        )
+
     def assert_orbit_preflight(
         self, radius_m: float, parameters: dict[str, str], diagnostic: str
     ) -> None:

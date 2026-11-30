@@ -280,6 +280,23 @@ TEST(StandaloneFlightLimits, AppliesEffectiveOrbitBoundsBeforeDispatch)
   EXPECT_FALSE(are_standalone_orbit_bounds_valid(goal, stricter));
 }
 
+TEST(MissionTiming, ChecksTheComposedAllowanceBeforeScaling)
+{
+  using mission_execution::checked_mission_duration;
+  EXPECT_DOUBLE_EQ(100.0, checked_mission_duration({10.0, 0.0, 50.0, 40.0}, 100.0));
+  EXPECT_THROW(
+    checked_mission_duration({10.0, 50.0, std::nextafter(40.0, 41.0)}, 100.0),
+    std::invalid_argument);
+  EXPECT_THROW(checked_mission_duration({10.0, -1.0}, 100.0), std::invalid_argument);
+  EXPECT_THROW(
+    checked_mission_duration({10.0, std::numeric_limits<double>::quiet_NaN()}, 100.0),
+    std::invalid_argument);
+  EXPECT_THROW(
+    checked_mission_duration({10.0, std::numeric_limits<double>::infinity()}, 100.0),
+    std::invalid_argument);
+  EXPECT_THROW(checked_mission_duration({10.0}, 0.0), std::invalid_argument);
+}
+
 TEST(MissionTiming, RejectsUnsupportedSecondsBeforeClockScalingOrAddition)
 {
   using Clock = std::chrono::steady_clock;

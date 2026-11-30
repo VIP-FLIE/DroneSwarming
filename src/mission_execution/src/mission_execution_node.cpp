@@ -35,8 +35,6 @@ constexpr float maximum_planned_position_tolerance_m = 10.0F;
 constexpr float maximum_planned_orbit_timeout_sec = 600.0F;
 constexpr double maximum_timeout_sec = 3600.0;
 constexpr float maximum_waypoint_timeout_sec = 600.0F;
-constexpr double maximum_route_result_timeout_sec = maximum_timeout_sec + result_timeout_margin_sec +
-  static_cast<double>(maximum_planned_waypoints + 1U) * static_cast<double>(maximum_waypoint_timeout_sec);
 
 using Land = swarm_interfaces::action::Land;
 using LandHandle = rclcpp_action::ServerGoalHandle<Land>;
@@ -249,6 +247,9 @@ ChildActionOutcome run_child_action(
       }
       child_state->condition.notify_all();
     };
+  if (std::chrono::steady_clock::now() >= std::min(response_deadline, result_deadline)) {
+    return {false, "Child action budget expired before dispatch"};
+  }
   child_pending->store(true);
   observe_dispatch(ChildDispatch::Attempted);
   std::shared_future<typename GoalHandle::SharedPtr> goal_response =
@@ -514,6 +515,9 @@ MissionExecutionNode::MissionExecutionNode(const rclcpp::NodeOptions & options)
   action_server_timeout_sec_ = declare_parameter<double>("action_server_timeout_sec", 10.0);
   child_result_timeout_sec_ = declare_parameter<double>("child_result_timeout_sec", 90.0);
   default_waypoint_timeout_sec_ = declare_parameter<double>("default_waypoint_timeout_sec", 30.0);
+  startup_setting.description = "Maximum normal mission duration in seconds, including preparation";
+  maximum_mission_duration_sec_ = declare_parameter<double>(
+    "maximum_mission_duration_sec", maximum_mission_duration_sec_, startup_setting);
   rcl_interfaces::msg::ParameterDescriptor limit_setting;
   limit_setting.read_only = true;
   mission_limits_.maximum_altitude_m = declare_parameter<double>(
@@ -550,6 +554,8 @@ MissionExecutionNode::MissionExecutionNode(const rclcpp::NodeOptions & options)
     !std::isfinite(child_result_timeout_sec_) ||
     child_result_timeout_sec_ < minimum_child_result_timeout_sec ||
     child_result_timeout_sec_ > maximum_timeout_sec ||
+    !std::isfinite(maximum_mission_duration_sec_) || maximum_mission_duration_sec_ <= 0.0 ||
+    maximum_mission_duration_sec_ > maximum_timeout_sec ||
     !std::isfinite(default_waypoint_timeout_sec_) || default_waypoint_timeout_sec_ <= 0.0 ||
     default_waypoint_timeout_sec_ > static_cast<double>(maximum_waypoint_timeout_sec))
   {
@@ -843,10 +849,11 @@ std::optional<swarm_interfaces::msg::VehicleState> MissionExecutionNode::mission
 
 std::optional<swarm_interfaces::msg::VehicleState> MissionExecutionNode::wait_for_handoff(
   const MissionHandoff phase, const std::uint64_t connection_epoch,
-  const bool requires_local_position, const std::function<bool()> & is_interrupted)
+  const bool requires_local_position, const std::function<bool()> & is_interrupted,
+  const std::chrono::steady_clock::time_point operation_deadline)
 {
-  const std::chrono::steady_clock::time_point deadline = deadline_after(action_server_timeout_sec_);
-  do {
+  const auto deadline = std::min(deadline_after(action_server_timeout_sec_), operation_deadline);
+  while (std::chrono::steady_clock::now() < deadline) {
     if (is_interrupted()) {
       return std::nullopt;
     }
@@ -856,7 +863,7 @@ std::optional<swarm_interfaces::msg::VehicleState> MissionExecutionNode::wait_fo
       return state;
     }
     std::this_thread::sleep_for(callback_poll_interval);
-  } while (std::chrono::steady_clock::now() < deadline);
+  }
   return std::nullopt;
 }
 
@@ -1181,10 +1188,10 @@ void MissionExecutionNode::worker_loop()
 }
 
 swarm_interfaces::msg::VehicleState MissionExecutionNode::starting_state(
-  const std::function<bool()> & is_interrupted)
+  const std::function<bool()> & is_interrupted,
+  const std::chrono::steady_clock::time_point operation_deadline)
 {
-  const std::chrono::steady_clock::time_point deadline =
-    deadline_after(starting_position_timeout_sec_);
+  const auto deadline = std::min(deadline_after(starting_position_timeout_sec_), operation_deadline);
   std::unique_lock<std::mutex> lock(state_mutex_);
   while (std::chrono::steady_clock::now() < deadline && rclcpp::ok()) {
     if (is_interrupted()) {
@@ -1278,8 +1285,12 @@ void MissionExecutionNode::execute_flight_plan(
   const std::function<bool()> is_interrupted = [this, goal_handle]() {
       return goal_handle->is_canceling() || command_is_interrupted();
     };
+  const auto started_at = std::chrono::steady_clock::now();
   try {
-    const swarm_interfaces::msg::VehicleState initial_state = starting_state(is_interrupted);
+    const auto operation_deadline = checked_deadline(
+      started_at, maximum_mission_duration_sec_, maximum_timeout_sec);
+    const swarm_interfaces::msg::VehicleState initial_state =
+      starting_state(is_interrupted, operation_deadline);
     const std::string state_failure = state_error(true, false, false);
     if (!state_failure.empty()) {
       throw std::runtime_error(state_failure);
@@ -1287,7 +1298,7 @@ void MissionExecutionNode::execute_flight_plan(
     std::shared_ptr<FlightPlan::Feedback> feedback = std::make_shared<FlightPlan::Feedback>();
     feedback->status = "Compiling JSON flight intent for " + vehicle_id_;
     goal_handle->publish_feedback(feedback);
-    const std::chrono::steady_clock::time_point deadline = deadline_after(action_server_timeout_sec_);
+    const auto deadline = std::min(deadline_after(action_server_timeout_sec_), operation_deadline);
     while (!planner_client_->wait_for_service(callback_poll_interval)) {
       if (is_interrupted()) {
         throw std::runtime_error("JSON mission interrupted before planning");
@@ -1298,6 +1309,9 @@ void MissionExecutionNode::execute_flight_plan(
     }
     if (is_interrupted()) {
       throw std::runtime_error("JSON mission interrupted before planning");
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      throw std::runtime_error("JSON mission planning budget expired before service dispatch");
     }
     std::shared_ptr<PlanFlight::Request> request = std::make_shared<PlanFlight::Request>();
     request->plan_json = goal_handle->get_goal()->plan_json;
@@ -1317,6 +1331,9 @@ void MissionExecutionNode::execute_flight_plan(
     }
     if (is_interrupted()) {
       throw std::runtime_error("JSON mission interrupted after planning");
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      throw std::runtime_error("Mission planner response timed out");
     }
     const std::string frame_failure = global_state_error(initial_state.connection_epoch);
     if (!frame_failure.empty()) {
@@ -1351,7 +1368,7 @@ void MissionExecutionNode::execute_flight_plan(
     mission->orbit_tangential_speed_mps = planned->orbit_tangential_speed_mps;
     mission->orbit_revolutions = planned->orbit_revolutions;
     mission->orbit_timeout_sec = planned->orbit_timeout_sec;
-    execute_mission<FlightPlan>(goal_handle, mission, initial_state);
+    execute_mission<FlightPlan>(goal_handle, mission, initial_state, started_at);
   } catch (const std::exception & exception) {
     std::shared_ptr<FlightPlan::Result> result = std::make_shared<FlightPlan::Result>();
     result->message = exception.what();
@@ -1363,7 +1380,8 @@ template<typename ActionT>
 void MissionExecutionNode::execute_mission(
   const std::shared_ptr<rclcpp_action::ServerGoalHandle<ActionT>> & goal_handle,
   const std::shared_ptr<const Mission::Goal> & input_goal,
-  const std::optional<swarm_interfaces::msg::VehicleState> & captured_state)
+  const std::optional<swarm_interfaces::msg::VehicleState> & captured_state,
+  const std::chrono::steady_clock::time_point started_at)
 {
   std::shared_ptr<typename ActionT::Result> result = std::make_shared<typename ActionT::Result>();
   result->completed_waypoints = 0;
@@ -1388,8 +1406,10 @@ void MissionExecutionNode::execute_mission(
     };
 
   try {
+    const auto maximum_deadline = checked_deadline(
+      started_at, maximum_mission_duration_sec_, maximum_timeout_sec);
     const swarm_interfaces::msg::VehicleState initial_state = captured_state ?
-      *captured_state : starting_state(parent_is_canceling);
+      *captured_state : starting_state(parent_is_canceling, maximum_deadline);
     const std::shared_ptr<const Mission::Goal> goal =
       std::make_shared<Mission::Goal>(resolve_mission(*input_goal, initial_state));
     swarm_interfaces::action::FlyMission::Goal onboard_goal;
@@ -1402,13 +1422,31 @@ void MissionExecutionNode::execute_mission(
     onboard_goal.takeoff_position = validate_mission(
       *goal, initial_state, mission_limits_, flight_capabilities_.allows(true) && local_supervisor_,
       landing_position);
-    if (goal->orbit_after_waypoints && !local_supervisor_->prepare()) {
-      throw std::runtime_error("Local supervisor is unavailable before mission orbit dispatch");
-    }
     const MissionBudget budget = mission_budget(
       goal->waypoint_positions.size(), static_cast<double>(goal->waypoint_timeout_sec),
       default_waypoint_timeout_sec_, child_result_timeout_sec_ + result_timeout_margin_sec,
-      maximum_route_result_timeout_sec);
+      maximum_mission_duration_sec_);
+    const double orbit_result_timeout = goal->orbit_after_waypoints ?
+      std::max(child_result_timeout_sec_, static_cast<double>(goal->orbit_timeout_sec) + 30.0) : 0.0;
+    const bool lands_after_orbit = goal->land_after_waypoints && goal->orbit_after_waypoints;
+    const double landing_result_timeout = lands_after_orbit ? child_result_timeout_sec_ : 0.0;
+    const double handoff_timeout = action_server_timeout_sec_ *
+      (1.0 + static_cast<double>(goal->orbit_after_waypoints) + static_cast<double>(lands_after_orbit));
+    const double normal_duration = checked_mission_duration(
+      {starting_position_timeout_sec_, captured_state ? action_server_timeout_sec_ : 0.0,
+        budget.total_sec, orbit_result_timeout, landing_result_timeout, handoff_timeout},
+      maximum_mission_duration_sec_);
+    const auto operation_deadline = checked_deadline(
+      started_at, normal_duration, maximum_mission_duration_sec_);
+    const auto phase_deadline = [operation_deadline](const double allowance_sec) {
+        return std::min(deadline_after(allowance_sec), operation_deadline);
+      };
+    if (std::chrono::steady_clock::now() >= operation_deadline) {
+      throw std::runtime_error("Normal mission budget expired during preflight");
+    }
+    if (goal->orbit_after_waypoints && !local_supervisor_->prepare()) {
+      throw std::runtime_error("Local supervisor is unavailable before mission orbit dispatch");
+    }
     onboard_goal.position_tolerance_m = goal->position_tolerance_m;
     onboard_goal.waypoint_timeout_sec = budget.waypoint_timeout_sec;
     onboard_goal.look_at_point_of_interest = goal->look_at_point_of_interest;
@@ -1426,8 +1464,7 @@ void MissionExecutionNode::execute_mission(
     const std::uint64_t connection_epoch = initial_state.connection_epoch;
     const ChildActionOutcome onboard_outcome = run_child_action<swarm_interfaces::action::FlyMission>(
       onboard_client_, child_pending_, goal_handle->get_goal_id(), onboard_goal,
-      deadline_after(action_server_timeout_sec_), checked_deadline(
-        std::chrono::steady_clock::now(), budget.total_sec, maximum_route_result_timeout_sec),
+      phase_deadline(action_server_timeout_sec_), phase_deadline(budget.total_sec),
       parent_is_canceling,
       [this]() {return stopping_.load();},
       [this, connection_epoch]() {
@@ -1512,11 +1549,11 @@ void MissionExecutionNode::execute_mission(
       return;
     }
 
-    const auto require_handoff = [this, connection_epoch, &parent_is_canceling](
+    const auto require_handoff = [this, connection_epoch, &parent_is_canceling, operation_deadline](
       const MissionHandoff phase, const bool requires_local_position, const std::string & description)
       -> swarm_interfaces::msg::VehicleState {
         const std::optional<swarm_interfaces::msg::VehicleState> state = wait_for_handoff(
-          phase, connection_epoch, requires_local_position, parent_is_canceling);
+          phase, connection_epoch, requires_local_position, parent_is_canceling, operation_deadline);
         if (state) {
           return *state;
         }
@@ -1542,13 +1579,11 @@ void MissionExecutionNode::execute_mission(
       orbit_goal.tangential_speed_mps = goal->orbit_tangential_speed_mps;
       orbit_goal.revolutions = goal->orbit_revolutions;
       orbit_goal.timeout_sec = goal->orbit_timeout_sec;
-      const double orbit_result_timeout = std::max(
-        child_result_timeout_sec_, static_cast<double>(goal->orbit_timeout_sec) + 30.0);
       float completed_revolutions = 0.0F;
       std::optional<rclcpp_action::GoalUUID> supervised_orbit;
       const ChildActionOutcome orbit_outcome = run_child_action<swarm_interfaces::action::OrbitPoint>(
         orbit_client_, child_pending_, goal_handle->get_goal_id(), orbit_goal,
-        deadline_after(action_server_timeout_sec_), deadline_after(orbit_result_timeout),
+        phase_deadline(action_server_timeout_sec_), phase_deadline(orbit_result_timeout),
         parent_is_canceling,
         [this]() {return stopping_.load();},
         [this, connection_epoch]() {
@@ -1582,9 +1617,12 @@ void MissionExecutionNode::execute_mission(
           completed_revolutions = orbit_result.completed_revolutions;
         },
         [](ChildDispatch) {},
-        [this, connection_epoch, &parent_is_canceling, &supervised_orbit](
+        [this, connection_epoch, &parent_is_canceling, &supervised_orbit, operation_deadline](
           const rclcpp_action::GoalUUID & child_id) {
-          const std::string failure = claim_supervision(child_id, connection_epoch, parent_is_canceling);
+          const std::string failure = claim_supervision(
+            child_id, connection_epoch, [&parent_is_canceling, operation_deadline]() {
+              return parent_is_canceling() || std::chrono::steady_clock::now() >= operation_deadline;
+            });
           if (failure.empty()) {
             supervised_orbit = child_id;
           }
@@ -1607,14 +1645,14 @@ void MissionExecutionNode::execute_mission(
       RCLCPP_INFO(get_logger(), "Mission OrbitPoint child action completed");
     }
 
-    if (goal->land_after_waypoints && goal->orbit_after_waypoints) {
+    if (lands_after_orbit) {
       publish_feedback(0, completed_waypoints, 0.0F, "Landing");
       swarm_interfaces::action::Land::Goal land_goal;
       land_goal.timeout_sec = 0.0F;
       bool has_landed = false;
       const ChildActionOutcome land_outcome = run_child_action<swarm_interfaces::action::Land>(
         land_client_, child_pending_, goal_handle->get_goal_id(), land_goal,
-        deadline_after(action_server_timeout_sec_), deadline_after(child_result_timeout_sec_),
+        phase_deadline(action_server_timeout_sec_), phase_deadline(landing_result_timeout),
         parent_is_canceling,
         [this]() {return stopping_.load();},
         [this, connection_epoch]() {
@@ -1653,6 +1691,9 @@ void MissionExecutionNode::execute_mission(
       return;
     }
 
+    if (std::chrono::steady_clock::now() >= operation_deadline) {
+      throw std::runtime_error("Normal mission deadline expired before completion");
+    }
     result->success = true;
     result->message = result->orbit_completed ?
       "Waypoint mission and orbit completed" : "Waypoint mission completed";
