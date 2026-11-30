@@ -31,8 +31,14 @@ The controller finishes a sent command using status published after its send bou
 supplies diagnostic evidence of rejection, progress, or acceptance. The topic protocol provides no
 per-request identifier. Repeated command enums and missing DDS source timestamps make an acknowledgment
 ambiguous. A lost or ambiguous acknowledgment can still be reconciled through an independent status
-transition. The controller attempts each transition once. The firmware service remains disabled pending
-transport qualification on the pinned deployment.
+transition. The controller attempts each transition once.
+
+The startup parameter `px4_command_transport:=service` selects the asynchronous ROS transport at
+`<px4_topic_prefix>/vehicle_command`. The adapter tracks one request with its client request identity.
+The receive path validates the command enum and requester address. The adapter removes an expired or
+canceled request from the pending Jazzy client state. The controller continues to require independent
+post-send status in the original connection epoch. The command topic remains the default pending
+deployment parity and hardware qualification.
 
 ### Native SITL verification
 

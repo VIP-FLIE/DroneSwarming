@@ -80,6 +80,12 @@ enum class CommandAcknowledgementKind : std::uint8_t
   Unknown
 };
 
+enum class Px4CommandTransport : std::uint8_t
+{
+  Topic,
+  Service
+};
+
 /// Raw PX4 command result and the local confidence in its correlation.
 struct CommandAcknowledgement
 {
@@ -130,10 +136,11 @@ bool can_encode_position_setpoint(const Position & position_enu, std::optional<d
 class Px4Adapter
 {
 public:
-  /// Creates PX4 topic endpoints under topic_prefix for system_id.
+  /// Creates telemetry endpoints and one fixed command transport for the configured PX4 identity.
   Px4Adapter(
     rclcpp::Node & node, std::string topic_prefix, std::uint8_t system_id,
-    std::chrono::duration<double> telemetry_timeout = std::chrono::seconds(1));
+    std::chrono::duration<double> telemetry_timeout = std::chrono::seconds(1),
+    Px4CommandTransport command_transport = Px4CommandTransport::Topic);
 
   /// Returns one synchronized snapshot with validity evaluated at a common monotonic instant.
   VehicleTelemetry telemetry() const;

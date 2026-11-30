@@ -34,16 +34,26 @@ The PX4 topic prefix is the full path through `fmu` and is independent of the RO
 
 ## PX4 command acknowledgments
 
-The adapter publishes to `in/vehicle_command` with reliable, volatile QoS. It subscribes to
-`out/vehicle_command_ack` with best-effort, volatile QoS and receive depth 16. One command exchange may
-be open per adapter. Each exchange belongs to the admitted operation and the current PX4 connection
-epoch. The send guard checks the current control phase for local operations.
+The read-only startup parameter `px4_command_transport` selects `topic` or `service`. Its default is
+`topic`. One command exchange may be open per adapter. Each exchange belongs to the admitted
+operation and the current PX4 connection epoch. The send guard checks the current control phase for
+local operations.
 
-The adapter retains one addressed acknowledgment for requester system 255 and component 1. A terminal
-result can replace an intermediate result. The adapter rejects responses after the acknowledgment
-deadline and responses with a DDS publication timestamp before the send. A reply for a repeated command
-enum or a reply without a DDS publication timestamp has ambiguous correlation. The topic protocol has
-no per-request identifier. PX4 v1.17 leaves `VehicleCommandAck.from_external` unset on acknowledgments.
+The topic transport publishes to `in/vehicle_command` with reliable, volatile QoS and subscribes to
+`out/vehicle_command_ack` with best-effort, volatile QoS and receive depth 16. A terminal result can
+replace an intermediate acknowledgment. A reply for a repeated command enum or without a DDS source
+timestamp has ambiguous correlation. The topic protocol has no per-request identifier.
+
+The service transport sends an asynchronous `px4_msgs/srv/VehicleCommand` request to
+`<px4_topic_prefix>/vehicle_command`. It checks discovery before each send and matches a reply to its
+ROS request, command enum and requester address. The client retires responses on acknowledgment
+timeout, exchange completion, cancellation, owner loss, and connection changes. Retiring a request
+only releases client response state. PX4 may already have applied a sent command. An unavailable
+service produces an unavailable outcome. Changing the selected transport requires restarting the node.
+
+Both transports target the configured PX4 system and autopilot component 1. The adapter checks
+acknowledgments for requester system 255 and component 1. PX4 v1.17 leaves
+`VehicleCommandAck.from_external` unset on acknowledgments.
 
 The controller requires independently published post-send status in the same connection epoch for a
 sent command to succeed. The publication boundary uses DDS source time or synchronized PX4 time. The

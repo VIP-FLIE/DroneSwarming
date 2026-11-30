@@ -24,10 +24,10 @@ flowchart LR
 
 `vehicle_control` owns PX4 message types, frame conversion, telemetry freshness checks, mode transitions, MAVLink mission upload, and internal action execution. `flight_test` submits public actions and reads application telemetry for independent measurements.
 
-The PX4 adapter uses volatile DDS command and acknowledgment topics. One bounded command exchange owns
-the acknowledgment slot. The exchange belongs to the admitted operation and PX4 connection epoch.
-Independently published post-send status confirms a physical transition. The controller ends ambiguous
-exchanges without retransmitting the command.
+The PX4 adapter uses volatile DDS command and acknowledgment topics by default. Its optional
+asynchronous `VehicleCommand` service transport is selected at startup. Each bounded exchange
+belongs to the admitted operation and PX4 connection epoch. Independently published post-send status
+confirms a physical transition. The controller ends ambiguous exchanges without retransmitting the command.
 [PX4 command acknowledgments](../../src/vehicle_control/README.md#px4-command-acknowledgments)
 
 Internal endpoint names express application ownership. They do not enforce access control against other ROS participants.
@@ -74,6 +74,7 @@ All relative mission waypoints use one captured starting position. Earlier waypo
 | `namespace` | Prefix application node and endpoint names | Empty |
 | `vehicle_id` | Select a JSON fleet assignment | `uav_1`, or the namespace with slashes replaced by underscores |
 | `px4_topic_prefix` | Select PX4 DDS topics | `/fmu` |
+| `px4_command_transport` | Select PX4 command topic or service at startup | `topic` |
 | `px4_system_id` | Address the flight controller and match MAVLink discovery | `1` |
 | `enable_flight_commands` | Enable public and internal flight admission | `false` |
 | `flight_capability_profile` | Select available flight operations | `native` |

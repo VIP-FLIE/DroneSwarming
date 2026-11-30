@@ -268,6 +268,14 @@ VehicleControlNode::VehicleControlNode()
   fixed_setting.read_only = true;
   const std::string topic_prefix =
     declare_parameter<std::string>("px4_topic_prefix", "/fmu", fixed_setting);
+  rcl_interfaces::msg::ParameterDescriptor transport_setting = fixed_setting;
+  transport_setting.description = "PX4 command backend fixed at startup";
+  transport_setting.additional_constraints = "topic or service";
+  const std::string command_transport = declare_parameter<std::string>(
+    "px4_command_transport", "topic", transport_setting);
+  if (command_transport != "topic" && command_transport != "service") {
+    throw std::invalid_argument("px4_command_transport must be topic or service");
+  }
   rcl_interfaces::msg::ParameterDescriptor system_id_setting = fixed_setting;
   rcl_interfaces::msg::IntegerRange system_id_range;
   system_id_range.from_value = 1;
@@ -336,7 +344,8 @@ VehicleControlNode::VehicleControlNode()
   }
 
   px4_adapter_ = std::make_shared<Px4Adapter>(
-    *this, topic_prefix, px4_system_id_, std::chrono::duration<double>(telemetry_timeout_sec_));
+    *this, topic_prefix, px4_system_id_, std::chrono::duration<double>(telemetry_timeout_sec_),
+    command_transport == "service" ? Px4CommandTransport::Service : Px4CommandTransport::Topic);
   state_publisher_ = create_publisher<swarm_interfaces::msg::VehicleState>("vehicle_state", 10);
   control_timer_ = create_wall_timer(
     std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -566,8 +575,9 @@ VehicleControlNode::VehicleControlNode()
 
   worker_thread_ = std::thread(&VehicleControlNode::worker_loop, this);
   RCLCPP_INFO(
-    get_logger(), "PX4 adapter uses %s; flight actions are %s.",
+    get_logger(), "PX4 adapter uses %s with %s commands; flight actions are %s.",
     normalize_px4_topic_prefix(topic_prefix).c_str(),
+    command_transport.c_str(),
     flight_capabilities_.enabled ? "enabled" : "disabled");
   RCLCPP_INFO(
     get_logger(), "Flight capability profile: %s, configured native takeoff height: %.2f m",
@@ -935,7 +945,7 @@ CommandOutcome VehicleControlNode::request_transition(
   } else {
     failure_message = describe_command_outcome(transition_name, command.command, outcome);
     if (exchange->publication_error) {
-      failure_message += ". Local DDS publication reported an error";
+      failure_message += ". Local PX4 command send reported an error";
     }
     RCLCPP_WARN(get_logger(), "%s", failure_message.c_str());
   }
