@@ -10,9 +10,11 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 #include <json/json.h>
 #include <mavsdk/mavlink_include.hpp>
+#include <mavsdk/plugins/param/param.hpp>
 
 namespace vehicle_control
 {
@@ -342,6 +344,19 @@ void OnboardMission::discover(const std::function<bool()> & is_cancelled)
     std::this_thread::sleep_for(protocol_poll_interval);
   }
   throw std::runtime_error("Mission MAVLink discovery interrupted or timed out for configured system ID");
+}
+
+float OnboardMission::read_takeoff_height(const std::function<bool()> & is_cancelled)
+{
+  discover(is_cancelled);
+  const mavsdk::Param parameters(system_);
+  const std::pair<mavsdk::Param::Result, float> height = parameters.get_param_float("MIS_TAKEOFF_ALT");
+  if (is_cancelled() || !system_->is_connected() || height.first != mavsdk::Param::Result::Success ||
+    !std::isfinite(height.second) || height.second <= 0.0F)
+  {
+    throw std::runtime_error("Cannot verify live PX4 MIS_TAKEOFF_ALT");
+  }
+  return height.second;
 }
 
 std::uint32_t OnboardMission::upload(const OnboardPlan & plan, const std::function<bool()> & is_cancelled)

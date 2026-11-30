@@ -37,9 +37,10 @@ constexpr std::uint8_t command_requester_component = 1;
 constexpr std::uint8_t autopilot_component = 1;
 using Px4Command = px4_msgs::msg::VehicleCommand;
 using Px4Acknowledgement = px4_msgs::msg::VehicleCommandAck;
-constexpr std::array<std::uint32_t, 4> supported_commands{
+constexpr std::array<std::uint32_t, 5> supported_commands{
   Px4Command::VEHICLE_CMD_COMPONENT_ARM_DISARM, Px4Command::VEHICLE_CMD_DO_SET_MODE,
-  Px4Command::VEHICLE_CMD_NAV_LAND, Px4Command::VEHICLE_CMD_DO_ORBIT};
+  Px4Command::VEHICLE_CMD_NAV_LAND, Px4Command::VEHICLE_CMD_DO_ORBIT,
+  Px4Command::VEHICLE_CMD_NAV_TAKEOFF};
 
 struct PendingCommand
 {
@@ -230,6 +231,7 @@ struct Px4Adapter::Implementation
           (message.arming_state == px4_msgs::msg::VehicleStatus::ARMING_STATE_DISARMED ||
           message.arming_state == px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED) &&
           message.nav_state < px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_MAX;
+        telemetry.preflight_checks_pass = message.pre_flight_checks_pass;
         telemetry.armed = message.arming_state == px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
         telemetry.offboard = message.nav_state ==
           px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_OFFBOARD;

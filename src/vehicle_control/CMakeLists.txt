@@ -19,6 +19,7 @@ add_library(vehicle_control_core
   src/coordinates.cpp
   src/local_supervisor.cpp
   src/local_authority.cpp
+  src/native_takeoff.cpp
   src/orbit_progress.cpp
   src/onboard_mission.cpp
   src/onboard_mission_execution.cpp
@@ -55,6 +56,12 @@ if(BUILD_TESTING)
   enable_project_cpp_diagnostics(test_local_authority)
   ament_target_dependencies(test_local_authority SYSTEM px4_msgs)
   target_link_libraries(test_local_authority vehicle_control_core)
+
+  ament_add_gtest(test_native_takeoff test/test_native_takeoff.cpp)
+  target_compile_features(test_native_takeoff PRIVATE cxx_std_17)
+  enable_project_cpp_diagnostics(test_native_takeoff)
+  ament_target_dependencies(test_native_takeoff SYSTEM px4_msgs swarm_interfaces)
+  target_link_libraries(test_native_takeoff vehicle_control_core)
 
   ament_add_gtest(test_onboard_mission test/test_onboard_mission.cpp)
   target_compile_features(test_onboard_mission PRIVATE cxx_std_17)

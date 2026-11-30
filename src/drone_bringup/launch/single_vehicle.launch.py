@@ -20,6 +20,9 @@ def generate_launch_description() -> LaunchDescription:
         'flight_capability_profile': ParameterValue(
             LaunchConfiguration('flight_capability_profile'), value_type=str
         ),
+        'native_takeoff_altitude_m': ParameterValue(
+            LaunchConfiguration('native_takeoff_altitude_m'), value_type=float
+        ),
         'local_supervisor_socket': ParameterValue(
             LaunchConfiguration('local_supervisor_socket'), value_type=str
         ),
@@ -70,6 +73,11 @@ def generate_launch_description() -> LaunchDescription:
             'local_supervisor_socket',
             default_value='',
             description='Private local socket required by the enabled Offboard simulation profile',
+        ),
+        DeclareLaunchArgument(
+            'native_takeoff_altitude_m',
+            default_value='0.0',
+            description='Commissioned native takeoff height matching PX4 MIS_TAKEOFF_ALT',
         ),
         DeclareLaunchArgument('mission_connection_url', default_value='udpin://0.0.0.0:14540'),
         DeclareLaunchArgument('setpoint_rate_hz', default_value='20.0'),

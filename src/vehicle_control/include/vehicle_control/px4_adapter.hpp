@@ -46,6 +46,7 @@ struct VehicleTelemetry
   bool status_valid{false};
   bool land_state_valid{false};
   bool armed{false};
+  bool preflight_checks_pass{false};
   bool offboard{false};
   bool failsafe{false};
   bool in_transition_mode{false};
