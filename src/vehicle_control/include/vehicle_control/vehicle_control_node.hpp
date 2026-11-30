@@ -90,6 +90,8 @@ private:
   /// Checks fresh control telemetry and optional landing-state telemetry.
   bool has_fresh_control_telemetry(
     const VehicleTelemetry & telemetry, bool require_land_state) const;
+  /// Checks the fresh commissioned DDS identity and the bound MAVLink autopilot.
+  bool has_verified_px4_identity(const VehicleTelemetry & telemetry) const;
   /// Waits for a telemetry predicate while checking cancellation and deadline.
   bool wait_until(
     const std::function<bool(const VehicleTelemetry &)> & predicate,
@@ -173,6 +175,7 @@ private:
   std::unique_ptr<OnboardMission> onboard_mission_;
   swarm_interfaces::FlightCapabilities flight_capabilities_;
   bool require_explicit_landing_{false};
+  bool require_verified_px4_identity_{false};
   double setpoint_rate_hz_{20.0};
   double telemetry_timeout_sec_{1.0};
   double default_navigation_timeout_sec_{30.0};

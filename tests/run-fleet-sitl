@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+if [[ ! -f /.dockerenv || ! -d /artifacts || "${ROS_DOMAIN_ID:-}" != 42 ||
+    ! -e /sys/class/net/lo ]] || (( $(find /sys/class/net -mindepth 1 -maxdepth 1 | wc -l) != 1 )); then
+    printf 'Fleet SITL requires the networkless test container and ROS domain 42.\n' >&2
+    exit 2
+fi
+
+test_workspace="$(pwd)"
+px4_root=/opt/PX4-Autopilot
+[[ /workspace/worlds -ef "$test_workspace/worlds" ]] ||
+    ln -s "$test_workspace/worlds" /workspace/worlds
+mkdir -p /artifacts/runs
+[[ /workspace/run-logs -ef /artifacts/runs ]] || ln -s /artifacts/runs /workspace/run-logs
+simulator_world="$px4_root/Tools/simulation/gz/worlds/vip_windy.sdf"
+[[ "$simulator_world" -ef /workspace/worlds/vip_windy.sdf ]] ||
+    ln -s /workspace/worlds/vip_windy.sdf "$simulator_world"
+cp -- "$test_workspace/px4/server.config" "$px4_root/src/modules/simulation/gz_bridge/server.config"
+
+export DRONE_RUN_ID DRONE_RUN_DIR ROS_LOG_DIR
+DRONE_RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
+DRONE_RUN_DIR="/workspace/run-logs/$DRONE_RUN_ID"
+ROS_LOG_DIR="$DRONE_RUN_DIR/ros"
+mkdir -p "$ROS_LOG_DIR" "$DRONE_RUN_DIR/console"
+export HEADLESS=1 GZ_IP=127.0.0.1 LIBGL_ALWAYS_SOFTWARE=1 QT_QPA_PLATFORM=offscreen
+export PX4_GZ_STANDALONE=1 PX4_GZ_WORLD=vip_windy PX4_GZ_MODEL=vip_x500
+export PX4_GZ_MODELS=/workspace/worlds/models/px4-vip-x500
+source "$test_workspace/px4/gz_env.sh"
+
+sha256sum "$px4_root/build/px4_sitl_default/bin/px4" > "$DRONE_RUN_DIR/px4-executable.sha256"
+declare -A processes=()
+
+start() {
+    local name="$1"
+    shift
+    printf '%q ' "$@" > "$DRONE_RUN_DIR/console/$name.command"
+    printf '\n' >> "$DRONE_RUN_DIR/console/$name.command"
+    env --default-signal=INT,TERM,QUIT setsid "$@" > "$DRONE_RUN_DIR/console/$name.log" 2>&1 &
+    processes["$name"]="$!"
+}
+
+stop() {
+    local name="$1"
+    local process_id="${processes[$name]}"
+    local status=0
+    if [[ "$name" == application-* ]]; then
+        kill -INT "$process_id" 2>/dev/null || true
+    else
+        kill -INT -- "-$process_id" 2>/dev/null || true
+    fi
+    local deadline=$((SECONDS + 10))
+    while kill -0 -- "-$process_id" 2>/dev/null && ((SECONDS < deadline)); do
+        sleep 0.05
+    done
+    if kill -KILL -- "-$process_id" 2>/dev/null; then
+        touch "$DRONE_RUN_DIR/console/$name.forced-stop"
+    fi
+    wait "$process_id" || status="$?"
+    printf '%s\n' "$status" > "$DRONE_RUN_DIR/console/$name.status"
+    unset 'processes[$name]'
+}
+
+cleanup() {
+    local status="$?"
+    trap - EXIT
+    local name
+    for name in "${!processes[@]}"; do
+        stop "$name"
+    done
+    if compgen -G "$DRONE_RUN_DIR/console/*.forced-stop" > /dev/null && ((status == 0)); then
+        status=2
+    fi
+    local instance
+    for instance in 1 2; do
+        if ((status == 0)) && ! find "$DRONE_RUN_DIR/px4/instance-$instance/log" \
+            -type f -name '*.ulg' -size +0c -print -quit | grep -q .; then
+            printf 'Controller instance %s recorded no ULog.\n' "$instance" >&2
+            status=2
+        fi
+    done
+    printf '%s\n' "$status" > "$DRONE_RUN_DIR/qualification.status"
+    exit "$status"
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+start_simulators() {
+    local suffix="$1"
+    start "gazebo$suffix" gz sim -r -s /workspace/worlds/vip_windy.sdf
+    start "agent-alpha$suffix" env PX4_XRCE_AGENT_PORT=8888 "$test_workspace/scripts/xrce-agent"
+    start "agent-bravo$suffix" env PX4_XRCE_AGENT_PORT=8889 "$test_workspace/scripts/xrce-agent"
+    start "px4-alpha$suffix" env PX4_UXRCE_DDS_NS=fleet_sim_px4/alpha PX4_UXRCE_DDS_PORT=8888 \
+        PX4_GZ_MODEL_POSE=-25,0,0.2 "$test_workspace/scripts/px4-sitl" --daemon --instance 1
+    start "px4-bravo$suffix" env PX4_UXRCE_DDS_NS=fleet_sim_px4/bravo PX4_UXRCE_DDS_PORT=8889 \
+        PX4_GZ_MODEL_POSE=25,0,0.2 "$test_workspace/scripts/px4-sitl" --daemon --instance 2
+}
+
+start_simulators ''
+
+lock_path="$px4_root/build/px4_sitl_default/instance_1/.drone-sitl.lock"
+lock_deadline=$((SECONDS + 10))
+while ! [[ -f "$lock_path" ]] && ((SECONDS < lock_deadline)); do
+    sleep 0.05
+done
+while flock -n "$lock_path" true && ((SECONDS < lock_deadline)); do
+    sleep 0.05
+done
+lock_status=0
+timeout 3 "$test_workspace/scripts/px4-sitl" --daemon --instance 1 \
+    > "$DRONE_RUN_DIR/console/duplicate-instance.log" 2>&1 || lock_status="$?"
+printf '%s\n' "$lock_status" > "$DRONE_RUN_DIR/console/duplicate-instance.status"
+if ((lock_status != 75)); then
+    printf 'Duplicate simulator instance returned %s, expected lock rejection 75.\n' "$lock_status" >&2
+    exit 1
+fi
+
+manifest="$test_workspace/src/drone_bringup/config/simulated_fleet.json"
+python3 "$test_workspace/tests/fleet_sitl_checks.py" generate "$manifest" "$DRONE_RUN_DIR"
+for scenario in crossed-dds crossed-mavlink matched concurrent; do
+    if [[ "$scenario" == matched ]]; then
+        start gcs-heartbeat python3 "$test_workspace/tests/gcs_heartbeat.py"
+    elif [[ "$scenario" == concurrent ]]; then
+        # The previous stored missions ended in Auto Mission after touchdown.
+        for process in px4-alpha px4-bravo agent-alpha agent-bravo gazebo; do
+            stop "$process"
+        done
+        start_simulators '-concurrent'
+    fi
+    start "application-$scenario" ros2 launch drone_bringup fleet_observe.launch.py \
+        "manifest:=$DRONE_RUN_DIR/$scenario.json" enable_sitl_flight_commands:=true
+    timeout --signal=TERM --kill-after=10s 260s python3 "$test_workspace/tests/fleet_sitl_checks.py" \
+        "$scenario" "$manifest" "$DRONE_RUN_DIR" 2>&1 |
+        tee "$DRONE_RUN_DIR/console/$scenario.log"
+    stop "application-$scenario"
+    if [[ "$(cat "$DRONE_RUN_DIR/console/application-$scenario.status")" != 0 ]]; then
+        printf 'Fleet application exited unsuccessfully in %s.\n' "$scenario" >&2
+        exit 1
+    fi
+done

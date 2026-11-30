@@ -1,5 +1,9 @@
 # mission_execution
 
+The native fleet profile sets `require_verified_px4_identity`. Public flight admission requires a
+fresh `VehicleState` with `px4_identity_verified=true`. Stored routes in the fleet profile also
+require a [fixed landing destination](../../docs/architecture/JSON-FLIGHT-PLANS.md).
+
 `mission_execution` is the sole application command authority for `vehicle_control`. Mission callers and the flight-test runner submit flight intent here. The node selects operations using fresh `VehicleState` and owns all application clients for vehicle-control actions. PX4 messages, DDS topics, and frame conversion remain inside `vehicle_control`.
 
 | Public endpoint | Action type | Behavior |

@@ -92,7 +92,9 @@ void VehicleControlNode::execute_onboard_mission(
     const std::optional<GlobalPosition> after_upload_global = after_upload.geographic_position;
     const std::optional<Position> movement = after_upload_global ? global_to_enu(
       *after_upload_global, swarm_geometry::from_message(goal->starting_position)) : std::nullopt;
-    if (is_cancelled() || !after_upload.status_valid || !after_upload.land_state_valid || after_upload.failsafe ||
+    if (is_cancelled() || !after_upload.status_valid || !after_upload.land_state_valid ||
+      (require_verified_px4_identity_ && !has_verified_px4_identity(after_upload)) ||
+      after_upload.failsafe ||
       after_upload.connection_epoch != reference.connection_epoch ||
       after_upload.navigation_state != reference.navigation_state ||
       !movement || after_upload.armed || !after_upload.landed ||
@@ -145,6 +147,7 @@ void VehicleControlNode::execute_onboard_mission(
     while (!is_cancelled()) {
       const VehicleTelemetry telemetry = px4_adapter_->telemetry();
       if (!telemetry.status_valid || !telemetry.land_state_valid ||
+        (require_verified_px4_identity_ && !has_verified_px4_identity(telemetry)) ||
         telemetry.connection_epoch != reference.connection_epoch || telemetry.failsafe ||
         !telemetry.geographic_position)
       {

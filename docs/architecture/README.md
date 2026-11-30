@@ -81,7 +81,7 @@ All relative mission waypoints use one captured starting position. Earlier waypo
 
 These settings are independent. A ROS namespace configures neither the PX4 DDS namespace nor a MAVLink destination. Multiple vehicles require matching identities and separate mission endpoints. The [JSON flow](JSON-FLIGHT-PLANS.md) explains relative, shared-origin, and geographic assignments.
 
-The [fleet observation launch](../../src/drone_bringup/README.md#fleet-observation-launch) reads these settings from a validated manifest. Each manifest row also records the airframe ID, XRCE client key, and capability profile. The launcher runs with localhost discovery and the flight command gate disabled.
+The [fleet observation launch](../../src/drone_bringup/README.md#fleet-observation-launch) reads these settings from a validated manifest. Each manifest row also records the airframe ID, XRCE client key, and capability profile. Fleet flight admission requires matching DDS and MAVLink controller identity and an explicit landing position for stored routes. The launcher uses localhost discovery and defaults to flight commands disabled.
 
 ## Supported scope
 

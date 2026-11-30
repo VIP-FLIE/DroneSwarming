@@ -32,6 +32,8 @@ The `native` capability profile selects the flight capability set independently 
 Both mission nodes require a [fixed landing destination](../../docs/architecture/JSON-FLIGHT-PLANS.md).
 Each aircraft has a local [peer observation publisher](../swarm_coordination/README.md) with a
 fresh boot ID for the launch. PX4, Gazebo, and XRCE-DDS agents have separate lifecycles.
+Fleet launch settings require both controller links to match the configured identity.
+The published `px4_identity_verified` flag is true when this gate has current evidence.
 
 | Aircraft field | Version 1 validation |
 | --- | --- |
@@ -47,6 +49,12 @@ fresh boot ID for the launch. PX4, Gazebo, and XRCE-DDS agents have separate lif
 The manifest binds launch-time settings. Physical controller identity, cross-link checks, and verified
 peer access require the [fleet qualification procedure](../../docs/implementation/10-fleet-identity-and-peer-transport.md#acceptance-tests).
 Use `single_vehicle.launch.py` for the single-aircraft procedure.
+
+`scripts/test-workspace fleet-sitl` starts and verifies two PX4 instances in the networkless image.
+It explicitly enables native flight commands in that environment. Each aircraft retains its own
+PX4 [root filesystem and ULog directory](../../docs/simulation/HOW-IT-WORKS.md#fleet-sitl).
+Use the [Pi configuration template](config/pi_aircraft.env.example) and the
+[commissioning procedure](../../docs/setup/pi-desktop-sim.md#fleet-commissioning) for onboard bindings.
 
 
 For experimental Offboard trials in isolated SITL, create a private runtime directory in the same OS and container as both nodes.

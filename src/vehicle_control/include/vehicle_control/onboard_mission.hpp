@@ -63,7 +63,9 @@ class OnboardMission
 {
 public:
   /// Binds a MAVLink endpoint and selects only the configured PX4 system ID.
-  OnboardMission(const std::string & connection_url, std::uint8_t system_id);
+  OnboardMission(
+    const std::string & connection_url, std::uint8_t system_id,
+    bool require_unique_autopilot = false);
   /// Stops callbacks before destroying the SDK connection.
   ~OnboardMission();
   /// Verifies targeted acceptance, readback, and first-item selection before arming.
@@ -76,6 +78,8 @@ public:
   std::int32_t current_item() const;
   /// Discards route callbacks without modifying the stored PX4 mission.
   void end_execution();
+  /// Checks for exactly one connected autopilot with the commissioned system ID.
+  bool has_verified_mavlink_identity() const;
 
 private:
   struct RouteObservation;
@@ -86,6 +90,7 @@ private:
   const mavsdk::Mavsdk::Configuration sdk_configuration_{mavsdk::ComponentType::CompanionComputer};
   mavsdk::Mavsdk sdk_{sdk_configuration_};
   const std::uint8_t system_id_;
+  const bool require_unique_autopilot_;
   std::shared_ptr<mavsdk::System> system_;
   std::unique_ptr<mavsdk::MissionRaw> mission_;
   std::unique_ptr<mavsdk::MavlinkDirect> listener_;

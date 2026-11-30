@@ -23,6 +23,9 @@ def generate_launch_description() -> LaunchDescription:
         'require_explicit_landing': ParameterValue(
             LaunchConfiguration('require_explicit_landing'), value_type=bool
         ),
+        'require_verified_px4_identity': ParameterValue(
+            LaunchConfiguration('require_verified_px4_identity'), value_type=bool
+        ),
         'local_supervisor_socket': ParameterValue(
             LaunchConfiguration('local_supervisor_socket'), value_type=str
         ),
@@ -73,6 +76,11 @@ def generate_launch_description() -> LaunchDescription:
             'require_explicit_landing',
             default_value='false',
             description='Require a fixed recovery position for stored waypoint missions',
+        ),
+        DeclareLaunchArgument(
+            'require_verified_px4_identity',
+            default_value='false',
+            description='Require matching PX4 DDS and MAVLink controller identities',
         ),
         DeclareLaunchArgument(
             'local_supervisor_socket',

@@ -31,18 +31,22 @@ class FleetManifestTest(unittest.TestCase):
                 'namespace': '/fleet_sim/alpha',
                 'vehicle_id': 'uav_alpha',
                 'px4_topic_prefix': '/fleet_sim_px4/alpha/fmu',
-                'px4_system_id': '11',
+                'px4_system_id': '2',
                 'mission_connection_url': 'udpin://127.0.0.1:14541',
                 'flight_capability_profile': 'native',
                 'require_explicit_landing': 'true',
+                'require_verified_px4_identity': 'true',
                 'enable_flight_commands': 'false',
             },
         )
         self.assertEqual(bravo.launch_arguments()['enable_flight_commands'], 'false')
         self.assertEqual(alpha.airframe_id, 'synthetic-airframe-alpha')
-        self.assertEqual(alpha.xrce_client_key, 101)
+        self.assertEqual(alpha.xrce_client_key, 2)
         self.assertEqual(bravo.airframe_id, 'synthetic-airframe-bravo')
-        self.assertEqual(bravo.xrce_client_key, 102)
+        self.assertEqual(bravo.xrce_client_key, 3)
+        self.assertEqual(
+            bravo.launch_arguments(enable_flight_commands=True)['enable_flight_commands'], 'true'
+        )
 
     def test_rejects_duplicate_bindings(self) -> None:
         """Reject each field that must identify exactly one fleet member."""

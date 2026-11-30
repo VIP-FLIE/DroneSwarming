@@ -1,6 +1,8 @@
 // Copyright 2026 DroneSwarming maintainers.
 #include "vehicle_control/px4_adapter.hpp"
 
+#include "vehicle_control/controller_identity.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -150,9 +152,11 @@ struct Px4Adapter::Implementation
   /// Creates publishers and subscriptions under the normalized PX4 prefix.
   Implementation(
     rclcpp::Node & node, const std::string & prefix,
-    const std::uint8_t configured_system_id, const Timeout configured_timeout)
+    const std::uint8_t configured_system_id, const Timeout configured_timeout,
+    const bool require_verified_identity)
   : timeout(configured_timeout), slow_timeout(std::max(timeout, Timeout(slow_stream_timeout))),
-    system_id(configured_system_id)
+    system_id(configured_system_id), require_verified_status_identity(require_verified_identity),
+    logger(node.get_logger())
   {
     // A reconnecting PX4 reader must never receive a retained control target.
     const rclcpp::QoS setpoint_qos = rclcpp::QoS(rclcpp::KeepLast(1)).best_effort().durability_volatile();
@@ -225,6 +229,24 @@ struct Px4Adapter::Implementation
             status_history, telemetry.status_observation, message.timestamp, 0U, info, timeout))
         {
           return;
+        }
+        if (require_verified_status_identity) {
+          const ControllerIdentity identity = classify_px4_status_identity(
+            system_id, message.system_id, message.component_id);
+          if (identity == ControllerIdentity::Conflict) {
+            status_identity_conflict = true;
+            pending_command.reset();
+            RCLCPP_ERROR(
+              logger, "DDS controller identity conflict: expected system %u, received system %u "
+              "component %u", static_cast<unsigned int>(system_id),
+              static_cast<unsigned int>(message.system_id),
+              static_cast<unsigned int>(message.component_id));
+          }
+          if (identity != ControllerIdentity::Verified) {
+            telemetry.status_valid = false;
+            return;
+          }
+          bound_status_publisher = status_history.accepted->publisher;
         }
         telemetry.status_valid =
           (message.arming_state == px4_msgs::msg::VehicleStatus::ARMING_STATE_DISARMED ||
@@ -339,8 +361,20 @@ struct Px4Adapter::Implementation
     {
       return false;
     }
+    if (require_verified_status_identity && is_status) {
+      if (status_identity_conflict) {
+        return false;
+      }
+      if (bound_status_publisher && *bound_status_publisher != incoming.publisher) {
+        status_identity_conflict = true;
+        pending_command.reset();
+        RCLCPP_ERROR(logger, "DDS status publisher changed for the commissioned controller");
+        return false;
+      }
+    }
 
-    const bool is_connection_pending = status_history.accepted && status_history.candidate;
+    const bool is_connection_pending = (status_history.accepted && status_history.candidate) ||
+      (require_verified_status_identity && (!bound_status_publisher || status_identity_conflict));
     const SteadyClock::time_point now = incoming.timing.received;
     const bool has_connection_gap = status_history.accepted &&
       !telemetry.status_observation.is_fresh(now, timeout) &&
@@ -430,13 +464,16 @@ struct Px4Adapter::Implementation
   VehicleTelemetry snapshot_at(const SteadyClock::time_point now) const
   {
     VehicleTelemetry result = telemetry;
-    const bool is_connection_pending = status_history.accepted && status_history.candidate;
+    result.status_valid &= result.status_observation.is_fresh(now, timeout);
+    const bool is_connection_pending = (status_history.accepted && status_history.candidate) ||
+      (require_verified_status_identity &&
+      (!bound_status_publisher || status_identity_conflict || !result.status_valid));
     const bool has_fresh_local = !is_connection_pending &&
       result.local_observation.is_fresh(now, timeout);
     result.position_valid &= has_fresh_local;
     result.velocity_valid &= has_fresh_local;
     result.yaw_valid &= has_fresh_local;
-    result.status_valid &= !is_connection_pending && result.status_observation.is_fresh(now, timeout);
+    result.status_valid &= !is_connection_pending;
     result.land_state_valid = !is_connection_pending &&
       result.land_observation.is_fresh(now, slow_timeout);
     result.battery_available &= !is_connection_pending &&
@@ -590,6 +627,10 @@ struct Px4Adapter::Implementation
   std::optional<PendingCommand> pending_command;
   std::array<bool, supported_commands.size()> command_was_sent{};
   std::uint8_t system_id;
+  const bool require_verified_status_identity;
+  const rclcpp::Logger logger;
+  std::optional<PublisherId> bound_status_publisher;
+  bool status_identity_conflict{false};
   rclcpp::Publisher<px4_msgs::msg::OffboardControlMode>::SharedPtr offboard_mode_publisher;
   rclcpp::Publisher<px4_msgs::msg::TrajectorySetpoint>::SharedPtr setpoint_publisher;
   rclcpp::Publisher<px4_msgs::msg::VehicleCommand>::SharedPtr command_publisher;
@@ -603,9 +644,10 @@ struct Px4Adapter::Implementation
 
 Px4Adapter::Px4Adapter(
   rclcpp::Node & node, std::string topic_prefix, const std::uint8_t system_id,
-  const Timeout telemetry_timeout)
+  const Timeout telemetry_timeout, const bool require_verified_identity)
 : implementation_(std::make_shared<Implementation>(
-    node, normalize_px4_topic_prefix(topic_prefix), system_id, telemetry_timeout))
+    node, normalize_px4_topic_prefix(topic_prefix), system_id, telemetry_timeout,
+    require_verified_identity))
 {
 }
 

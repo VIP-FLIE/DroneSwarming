@@ -61,8 +61,8 @@ class AircraftIdentity:
     mission_listener: MavlinkListener
     flight_capability_profile: Literal['native']
 
-    def launch_arguments(self) -> dict[str, str]:
-        """Configure the namespaced single-vehicle stack with flight commands disabled."""
+    def launch_arguments(self, *, enable_flight_commands: bool = False) -> dict[str, str]:
+        """Configure the namespaced native stack to verify both commissioned controller links."""
         return {
             'namespace': self.namespace,
             'vehicle_id': self.vehicle_id,
@@ -71,7 +71,8 @@ class AircraftIdentity:
             'mission_connection_url': self.mission_listener.url,
             'flight_capability_profile': self.flight_capability_profile,
             'require_explicit_landing': 'true',
-            'enable_flight_commands': 'false',
+            'require_verified_px4_identity': 'true',
+            'enable_flight_commands': 'true' if enable_flight_commands else 'false',
         }
 
 

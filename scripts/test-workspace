@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 if (($# < 1)); then
-    printf 'Usage: %s {packages|blind|seeing|sitl} [runner arguments]\n' "${0##*/}" >&2
+    printf 'Usage: %s {packages|blind|seeing|sitl|fleet-sitl} [runner arguments]\n' "${0##*/}" >&2
     exit 2
 fi
 tier="$1"
@@ -12,12 +12,13 @@ case "$tier" in
     blind) domain=213 ;;
     seeing) domain=83 ;;
     sitl) domain=41 ;;
+    fleet-sitl) domain=42 ;;
     *)
         printf 'Unknown test tier: %s\n' "$tier" >&2
         exit 2
         ;;
 esac
-if [[ "$tier" == packages ]] && (($# > 0)); then
+if [[ "$tier" == packages || "$tier" == fleet-sitl ]] && (($# > 0)); then
     printf 'The %s tier takes no arguments.\n' "$tier" >&2
     exit 2
 fi
@@ -53,7 +54,7 @@ image_id="$(docker image inspect --format '{{.Id}}' "$image")"
 printf 'image_id=%s\n' "$image_id" >> "$artifact_directory/run-info.txt"
 
 resources=(--cpus 2 --memory 3g --pids-limit 256)
-if [[ "$tier" == sitl ]]; then
+if [[ "$tier" == sitl || "$tier" == fleet-sitl ]]; then
     resources=(--cpus 4 --memory 5g --pids-limit 512)
 fi
 exec docker run --rm --init --network none --ipc private "${resources[@]}" \
@@ -77,7 +78,7 @@ mkdir /test-workspace
 cd /test-workspace
 cp -a /source/src /source/tests .
 snapshot=(src tests)
-if [[ "$tier" == sitl ]]; then
+if [[ "$tier" == sitl || "$tier" == fleet-sitl ]]; then
     cp -a /source/scripts /source/px4 /source/worlds .
     snapshot+=(scripts px4 worlds)
 fi
@@ -112,7 +113,7 @@ if [[ "$tier" == packages ]]; then
             exit "$status"
         fi
     done
-elif [[ "$tier" == sitl ]]; then
+elif [[ "$tier" == sitl || "$tier" == fleet-sitl ]]; then
     colcon --log-base /artifacts/colcon-build build --symlink-install --parallel-workers 2 \
         --packages-up-to drone_bringup flight_test 2>&1 | tee /artifacts/build.log
     source install/setup.bash
@@ -124,6 +125,9 @@ elif [[ "$requires_build" == true ]]; then
 fi
 if [[ "$tier" == sitl ]]; then
     exec bash tests/run-headless-sitl "${2:-FT-01}"
+fi
+if [[ "$tier" == fleet-sitl ]]; then
+    exec bash tests/run-fleet-sitl
 fi
 for argument in "$@"; do
     if [[ "$argument" == --trace-rmw ]]; then
