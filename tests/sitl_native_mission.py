@@ -318,6 +318,38 @@ def confirm_idle(run: RecoveryRun, station: MissionStation) -> None:
     run.event('ground-state-retained', seconds=IDLE_OBSERVATION_SEC)
 
 
+def verify_busy_upload_denial(
+    run: RecoveryRun, station: MissionStation, client: ActionClient
+) -> None:
+    """Confirm PX4 refuses a second uploader while the ground station owns a transfer."""
+    count = len(WAYPOINTS) + 2
+    stored = station.download(run, count)
+    station.responses.clear()
+    station.link.mav.mission_count_send(*TARGET, count, MISSION_TYPE)
+    request = station.receive(run, 'ground station owns the pending upload')
+    if not isinstance(request, mavlink.MAVLink_mission_request_int_message) or request.seq != 0:
+        raise RuntimeError('PX4 did not admit an ordinary operator upload on the ground')
+    try:
+        goal = submit(run, client, lands=True)
+        terminal = goal.get_result_async()
+        run.wait(terminal.done, 9.0, 'bounded rejection of the competing mission upload')
+        result = terminal.result()
+        if (
+            result.status != GoalStatus.STATUS_ABORTED
+            or result.result.success
+            or result.result.completed_waypoints != 0
+            or 'Mission upload failed' not in result.result.message
+        ):
+            raise RuntimeError(f'unexpected competing uploader outcome: {result.result.message}')
+        run.event('upload-denied', diagnostic=result.result.message)
+    finally:
+        station.link.mav.mission_ack_send(
+            *TARGET, mavlink.MAV_MISSION_OPERATION_CANCELLED, MISSION_TYPE
+        )
+    if station.download(run, count) != stored:
+        raise RuntimeError('rejected competing upload changed the stored mission')
+
+
 def exercise_denials(run: RecoveryRun, station: MissionStation, client: ActionClient) -> None:
     """Check PX4 mission feasibility and explicit arming restriction without changing either."""
     for name in ('COM_ARMABLE', 'MIS_TKO_LAND_REQ'):
@@ -338,6 +370,7 @@ def exercise_denials(run: RecoveryRun, station: MissionStation, client: ActionCl
         ):
             raise RuntimeError(f'unexpected mission denial: {result.result.message}')
         run.event('start-denied', stage=stage, diagnostic=result.result.message)
+    verify_busy_upload_denial(run, station, client)
     confirm_idle(run, station)
 
 
