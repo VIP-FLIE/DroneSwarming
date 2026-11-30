@@ -103,6 +103,15 @@ ros2 action send_goal /execute_waypoint_mission \
 
 The native profile supports uploaded routes and native landing. Experimental standalone maneuvers require the `offboard_simulation` profile in controlled simulation. The mission climbs 3 m, flies a 3 m square at 3 m relative to the position captured at mission start, then lands through an uploaded PX4 mission. Every waypoint offset uses the same captured geographic start. The mission executor sends fixed geographic destinations to `vehicle_control`, which encodes them directly into mission items. PX4 owns takeoff, waypoint progression, and landing; the Pi publishes no Offboard setpoint stream for this route.
 
+Use the public Land action for an explicit simulation landing request.
+
+```bash
+ros2 action send_goal /uav_1/mission_execution/land swarm_interfaces/action/Land \
+  "{timeout_sec: 30.0}" --feedback
+```
+
+`LAND_LANDED_DISARMED` confirms touchdown and disarm. `LAND_NOT_SENT` or `LAND_UNCONFIRMED` requires checking PX4 state and using the independent recovery procedure if required. [Flight readiness and recovery](docs/testing/SINGLE-DRONE-READINESS.md)
+
 Press `Ctrl-b`, then `d` to detach from tmux. Run `tmux attach-session -t drone-swarming` to return to the session.
 
 ## JSON flight plans

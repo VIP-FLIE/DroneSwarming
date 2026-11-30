@@ -118,3 +118,9 @@ typed worker teardown, restart reconciliation, SITL recovery, and Mac and Pi shu
   Invalid telemetry timeout at startup preserved exit code 1. The
   `run-logs/plan-06-worker-shutdown-d3d3b33/` artifacts identify command lines, inputs, binaries, and
   verdicts from the networkless Jazzy image.
+- The explicit landing checkpoint passed the affected package, three synthetic confirmation runs,
+  three contradictory child result runs, and the uncooperative-child case. The blind preemption and
+  unconfirmed-child cases also passed. The contradictory child reported touchdown while telemetry
+  showed the vehicle was airborne. The executor returned `LAND_UNCONFIRMED` and `landed=false`.
+  The blocked landing returned `LAND_NOT_SENT`. See
+  `run-logs/plan-06-landing-evidence-d93468d/` for commands, source hashes, and reports.
