@@ -123,11 +123,14 @@ class RecoveryRun:
         events: TextIO,
         directory: Path,
         case_id: str,
+        *,
+        observe_message: Callable[[mavutil.mavlink.MAVLink_message], None] | None = None,
     ) -> None:
         self.node = node
         self.link = link
         self.events = events
         self.directory = directory
+        self.observe_message = observe_message
         self.simulated_parameters = SIMULATED_PARAMETERS.get(case_id, {})
         self.parameter_names = (*PARAMETERS, *self.simulated_parameters)
         self.latest_state: VehicleState | None = None
@@ -185,6 +188,8 @@ class RecoveryRun:
             ):
                 continue
             received_sec = time.monotonic()
+            if self.observe_message is not None:
+                self.observe_message(message)
             match message.get_type():
                 case 'HEARTBEAT':
                     self.last_mode_sec = received_sec

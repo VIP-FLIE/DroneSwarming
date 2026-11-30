@@ -27,13 +27,13 @@ if [[ "$tier" == fleet-sitl ]] && { (($# > 1)) || { (($# == 1)) && [[ "$1" != --
     exit 2
 fi
 if [[ "$tier" == sitl ]] && (($# > 0)); then
-    if (($# != 2 && $# != 4)) || [[ "$1" != --case || ! "$2" =~ ^(FT-0[0-7]|RECOVERY-0[1-6])$ ]] ||
+    if (($# != 2 && $# != 4)) || [[ "$1" != --case || ! "$2" =~ ^(FT-0[0-7]|RECOVERY-0[1-6]|NATIVE-0[1-2])$ ]] ||
         { (($# == 4)) && [[ "$3" != --command-transport || ! "$4" =~ ^(topic|service)$ ]]; }; then
         printf 'Usage: %s sitl [--case CASE [--command-transport topic|service]]\n' "${0##*/}" >&2
         exit 2
     fi
-    if [[ "$2" == RECOVERY-* && "${4:-topic}" != topic ]]; then
-        printf 'Recovery cases use the topic command transport.\n' >&2
+    if [[ "$2" != FT-* && "${4:-topic}" != topic ]]; then
+        printf 'Recovery and native fault cases use the topic command transport.\n' >&2
         exit 2
     fi
 fi

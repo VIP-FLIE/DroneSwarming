@@ -11,14 +11,14 @@ if [[ ! -d /artifacts || "${ROS_DOMAIN_ID:-}" != 41 ]]; then
 fi
 case_id="${1:-FT-01}"
 command_transport="${2:-topic}"
-if (($# > 2)) || [[ ! "$case_id" =~ ^(FT-0[0-7]|RECOVERY-0[1-6])$ ||
+if (($# > 2)) || [[ ! "$case_id" =~ ^(FT-0[0-7]|RECOVERY-0[1-6]|NATIVE-0[1-2])$ ||
     ! "$command_transport" =~ ^(topic|service)$ ||
-    ( "$case_id" == RECOVERY-* && "$command_transport" != topic ) ]]; then
-    printf 'Expected one flight or recovery case and an optional PX4 command transport.\n' >&2
+    ( "$case_id" != FT-* && "$command_transport" != topic ) ]]; then
+    printf 'Expected one flight or fault case. Flight cases accept an optional PX4 command transport.\n' >&2
     exit 2
 fi
 profile=offboard_simulation
-if [[ "$case_id" == FT-01 || "$case_id" == RECOVERY-* ]]; then
+if [[ "$case_id" == FT-01 || "$case_id" == RECOVERY-* || "$case_id" == NATIVE-* ]]; then
     profile=native
 fi
 application_arguments=(
@@ -125,6 +125,24 @@ if [[ "$case_id" == RECOVERY-* ]]; then
     printf 'Headless %s run: %s\n' "$case_id" "$DRONE_RUN_ID"
     timeout --signal=TERM --kill-after=10s 270s python3 "$test_workspace/tests/sitl_recovery.py" \
         "$case_id" "$DRONE_RUN_DIR" 2>&1 | tee "$DRONE_RUN_DIR/console/recovery.log"
+    exit
+fi
+
+if [[ "$case_id" == NATIVE-* ]]; then
+    if [[ "$case_id" == NATIVE-02 ]]; then
+        export PX4_PARAM_COM_ARMABLE=0 PX4_PARAM_MIS_TKO_LAND_REQ=3
+    fi
+    mavgen.py --lang=Python3 --wire-protocol=2.0 --no-validate \
+        --output "$test_workspace/tests/sitl_mavlink.py" \
+        "$px4_root/src/modules/mavlink/mavlink/message_definitions/v1.0/common.xml" \
+        > "$DRONE_RUN_DIR/console/mavgen.log" 2>&1
+    start agent "$test_workspace/scripts/xrce-agent"
+    start px4 "$test_workspace/scripts/px4-sitl" --daemon
+    start telemetry ros2 bag record -o "$DRONE_RUN_DIR/vehicle-state-bag" --topics /vehicle_state
+    printf 'Headless %s run: %s\n' "$case_id" "$DRONE_RUN_ID"
+    MAVLINK20=1 timeout --signal=TERM --kill-after=10s 240s \
+        python3 "$test_workspace/tests/sitl_native_mission.py" "$case_id" "$DRONE_RUN_DIR" \
+        2>&1 | tee "$DRONE_RUN_DIR/console/native-mission.log"
     exit
 fi
 
