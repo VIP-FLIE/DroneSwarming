@@ -27,8 +27,8 @@ if [[ "$tier" == fleet-sitl ]] && { (($# > 1)) || { (($# == 1)) && [[ "$1" != --
     exit 2
 fi
 if [[ "$tier" == sitl ]] && (($# > 0)); then
-    if (($# != 2)) || [[ "$1" != --case || ! "$2" =~ ^(FT-0[0-7]|RECOVERY-0[1-6])$ ]]; then
-        printf 'Usage: %s sitl [--case FT-00..FT-07 or RECOVERY-01..RECOVERY-06]\n' "${0##*/}" >&2
+    if (($# != 2)) || [[ "$1" != --case || ! "$2" =~ ^(FT-0[0-7]|RECOVERY-0[1-6]|NATIVE-0[1-2])$ ]]; then
+        printf 'Usage: %s sitl [--case FT-00..FT-07, RECOVERY-01..RECOVERY-06, or NATIVE-01..NATIVE-02]\n' "${0##*/}" >&2
         exit 2
     fi
 fi
