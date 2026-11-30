@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -128,6 +129,9 @@ public:
   {
     std::shared_ptr<typename ActionT::Result> result = std::make_shared<typename ActionT::Result>();
     result->success = true;
+    if constexpr (std::is_same_v<ActionT, Land>) {
+      result->landed = true;
+    }
     result->message = "Child completed";
     goal(index)->succeed(result);
   }
@@ -223,6 +227,14 @@ protected:
       state_.offboard = true;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  }
+
+  void set_landed()
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    state_.armed = false;
+    state_.offboard = false;
+    state_.landed = true;
   }
 
   template<typename ActionT>
@@ -424,6 +436,7 @@ TEST_F(CommandAuthority, ExplicitLandingInterruptsNavigationAfterChildTerminates
   navigation_->finish_canceled();
   ASSERT_TRUE(wait_until([this]() {return land_->count() == 1U;}));
   EXPECT_EQ(action_client->async_get_result(handle).get().code, rclcpp_action::ResultCode::ABORTED);
+  set_landed();
   land_->succeed();
   EXPECT_TRUE(land_client->async_get_result(landing).get().result->success);
 }
@@ -496,6 +509,7 @@ TEST_F(CommandAuthority, InvalidActiveStatusCancelsAndDrainsBeforeLanding)
   ASSERT_NE(navigation_result.result, nullptr);
   EXPECT_NE(navigation_result.result->message.find("state became unknown"), std::string::npos);
   ASSERT_TRUE(wait_until([this]() {return land_->count() == 1U;}));
+  set_landed();
   land_->succeed();
   ASSERT_EQ(landing_outcome.wait_for(test_timeout), std::future_status::ready) <<
     "Landing did not return a result after the child succeeded";
@@ -597,6 +611,7 @@ TEST_F(CommandAuthority, ExplicitLandingPreemptsWaypointMission)
   ASSERT_TRUE(wait_until([this]() {return onboard_->cancellations.load() == 1U;}));
   onboard_->finish_canceled();
   ASSERT_TRUE(wait_until([this]() {return land_->count() == 1U;}));
+  set_landed();
   land_->succeed();
   ASSERT_EQ(mission_outcome.wait_for(test_timeout), std::future_status::ready) <<
     "Waypoint mission did not return a result after the child canceled";
@@ -635,6 +650,7 @@ TEST_F(CommandAuthority, LateAcceptanceIsCanceledAndBlocksOverlappingLanding)
   const rclcpp_action::ClientGoalHandle<Land>::SharedPtr landing = send<Land>(land_client, Land::Goal());
   ASSERT_NE(landing, nullptr);
   ASSERT_TRUE(wait_until([this]() {return land_->count() == 1U;}));
+  set_landed();
   land_->succeed();
   EXPECT_TRUE(land_client->async_get_result(landing).get().result->success);
 }

@@ -549,6 +549,10 @@ class VehiclePeer:
                 result.completed_waypoints = len(handle.request.waypoint_positions)
             if isinstance(result, Land.Result):
                 result.landed = result.success
+                if result.success:
+                    self.case.state.armed = False
+                    self.case.state.offboard = False
+                    self.case.state.landed = True
             if result.success:
                 handle.succeed()
             else:
