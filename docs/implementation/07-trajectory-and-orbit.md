@@ -88,6 +88,12 @@ controller confirmed Offboard recovery hold, and the runner landed afterward. Th
 geometry, error assertions and 2 second endpoint dwells. FT-04 records elapsed time, measured speed
 and sampled acceleration.
 
+At clean `2d0a7fc`, FT-04 passed all five ordered endpoint assertions, with a maximum endpoint
+error of 0.731 m and maximum moving cross-track error of 0.731 m. The 54.4 second trajectory reached
+1.105 m/s and 0.725 m/s² sampled acceleration. The case observed landing and disarm. Seven
+synthetic regressions passed for the missed visit, frame and heading loss, measured cancellation
+and orbit progress.
+
 ## Repository changes
 
 - Update `vehicle_control/src/trajectory.cpp`, `orbit_progress.cpp`, the action implementations and source
