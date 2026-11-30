@@ -97,6 +97,7 @@ type FeedbackMessage = (
 )
 type EventMessage = (
     VehicleState | TrajectorySetpoint | VehicleCommand | Goal | Result | FeedbackMessage
+    | FlyMission.Feedback
 )
 type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
 POLL_INTERVAL_SEC = 0.01
@@ -216,6 +217,7 @@ class Harness:
         self.states: list[VehicleState] = []
         self.setpoints: list[TrajectorySetpoint] = []
         self.commands: list[VehicleCommand] = []
+        self.public_feedback: list[FeedbackMessage] = []
         self.stopping = threading.Event()
         self.spin_errors: list[BaseException] = []
         self.spin_thread = threading.Thread(target=self.spin, daemon=True)
@@ -322,6 +324,7 @@ class Harness:
         self.record('goal', goal)
 
         def record_feedback(message: FeedbackMessage) -> None:
+            self.public_feedback.append(message)
             self.record('feedback', message)
 
         return resolve(client.send_goal_async(goal, feedback_callback=record_feedback))
@@ -584,6 +587,9 @@ class ControlledAction:
         self.success = True
         self.status = 'succeed'
         self.completed_waypoints = 1
+        self.active_goal: ServerGoalHandle | None = None
+        self.completed_revolutions = 0.0
+        self.landed = False
         self.received: list[Goal] = []
         self.cancellations = 0
         self.started = threading.Event()
@@ -612,19 +618,38 @@ class ControlledAction:
         self.cancellations += 1
         return CancelResponse.REJECT if self.ignore_cancel else CancelResponse.ACCEPT
 
+    def publish_mission_feedback(self, current_waypoint: int, completed_waypoints: int) -> None:
+        """Send a chosen feedback count after the synthetic child has started."""
+        assert self.active_goal is not None
+        feedback = FlyMission.Feedback(
+            current_waypoint=current_waypoint, completed_waypoints=completed_waypoints
+        )
+        self.active_goal.publish_feedback(feedback)
+        self.harness.record('child_feedback', feedback)
+
     def execute(self, handle: ServerGoalHandle) -> Result:
         """Return an independently chosen ROS status and application success field."""
+        self.active_goal = handle
         self.started.set()
         while self.hold and not self.release.is_set() and not self.harness.stopping.is_set():
             if handle.is_cancel_requested and not self.ignore_cancel:
                 handle.canceled()
-                return self.action_type.Result(success=False, message='Synthetic Hold confirmed')
+                result: Result = self.action_type.Result(
+                    success=False, message='Synthetic Hold confirmed'
+                )
+                if isinstance(result, FlyMission.Result):
+                    result.completed_waypoints = self.completed_waypoints
+                return result
             time.sleep(POLL_INTERVAL_SEC)
-        result: Result = self.action_type.Result(
+        result = self.action_type.Result(
             success=self.success, message='Injected child result'
         )
         if isinstance(result, FlyMission.Result):
             result.completed_waypoints = self.completed_waypoints
+        if isinstance(result, OrbitPoint.Result):
+            result.completed_revolutions = self.completed_revolutions
+        if isinstance(result, Land.Result):
+            result.landed = self.landed
         if self.status == 'abort' or self.harness.stopping.is_set():
             handle.abort()
         else:

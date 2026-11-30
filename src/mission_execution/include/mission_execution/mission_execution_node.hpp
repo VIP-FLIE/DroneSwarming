@@ -46,6 +46,7 @@ private:
   using PlanFlight = swarm_interfaces::srv::PlanFlight;
 
   enum class ChildOperation {Takeoff, LocalFlight, Orbit, NativeMission, Landing};
+  enum class MissionHandoff {NativeHold, OffboardHold, Landed};
 
   /// Reserves one command or schedules landing ahead of the interrupted command.
   bool reserve_command(bool is_goal_valid, bool is_landing = false);
@@ -58,6 +59,9 @@ private:
   /// Checks the state required during child execution in its original connection epoch.
   std::string active_state_error(
     ChildOperation operation, std::uint64_t connection_epoch, bool requires_yaw = false);
+  /// Captures fresh state in the original epoch when it confirms the requested phase.
+  std::optional<swarm_interfaces::msg::VehicleState> mission_handoff_state(
+    MissionHandoff phase, std::uint64_t connection_epoch, bool requires_local_position = false);
   /// Captures fresh local and fused geographic positions for one mission start.
   swarm_interfaces::msg::VehicleState starting_state(
     const std::function<bool()> & is_interrupted);
