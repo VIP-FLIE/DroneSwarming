@@ -106,7 +106,7 @@ ros2 action send_goal /execute_waypoint_mission \
 The command endpoints use the configured `px4_topic_prefix`. The application uses the PX4 command and
 acknowledgment topics while the firmware service awaits separate qualification.
 
-The native profile supports uploaded routes and native landing. Experimental standalone maneuvers require the `offboard_simulation` profile in controlled simulation. The mission climbs 3 m, flies a 3 m square at 3 m relative to the position captured at mission start, then lands through an uploaded PX4 mission. Every waypoint offset uses the same captured geographic start. The mission executor sends fixed geographic destinations to `vehicle_control`, which encodes them directly into mission items. PX4 owns takeoff, waypoint progression, and landing; the Pi publishes no Offboard setpoint stream for this route.
+The native profile supports uploaded routes and native landing. Experimental standalone maneuvers require the [supervised Offboard simulation profile](src/drone_bringup/README.md). The mission climbs 3 m, flies a 3 m square at 3 m relative to the position captured at mission start, then lands through an uploaded PX4 mission. Every waypoint offset uses the same captured geographic start. The mission executor sends fixed geographic destinations to `vehicle_control`, which encodes them directly into mission items. PX4 owns takeoff, waypoint progression, and landing; the Pi publishes no Offboard setpoint stream for this route.
 
 Use the public Land action for an explicit simulation landing request.
 

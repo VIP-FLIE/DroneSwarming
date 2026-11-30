@@ -37,7 +37,7 @@ Project geographic positions through one explicit site anchor before calculating
 
 ## Navigation commands
 
-Build and source the entire workspace after changing ROS interfaces. Launch a controlled simulation with `enable_flight_commands:=true` and `flight_capability_profile:=offboard_simulation`. Standalone navigation requires an armed, airborne vehicle in application-owned Offboard hold or native Hold. The application-owned hold expires after 2 seconds. Takeoff and navigation are separate commands:
+Build and source the entire workspace after changing ROS interfaces. Start [supervised Offboard simulation](../../src/drone_bringup/README.md) with the local supervisor socket configured. Standalone navigation requires an armed, airborne vehicle in application-owned Offboard hold or native Hold. The application-owned hold expires 500 milliseconds after the last accepted supervisor renewal. Takeoff and navigation are separate commands:
 
 ```bash
 ros2 action send_goal /mission_execution/takeoff swarm_interfaces/action/Takeoff \
@@ -74,7 +74,7 @@ JSON examples include [relative ENU](../../src/mission_planner/examples/relative
 
 ## Navigation cancellation
 
-Navigation cancellation confirms position within the configured default tolerance and horizontal and vertical speeds at most 0.3 m/s for 0.5 seconds. Braking can move the vehicle beyond the position where cancellation was requested. The action reports canceled after hold confirmation, with a 12-second confirmation deadline. It reports aborted if hold is unconfirmed, telemetry is invalid, the local frame changes, or PX4 selects another mode. The Offboard stream continues while authority remains valid during hold confirmation. The confirmed hold expires after 2 seconds. A takeover revokes publication.
+Navigation cancellation confirms position within the configured default tolerance and horizontal and vertical speeds at most 0.3 m/s for 0.5 seconds. Braking can move the vehicle beyond the position where cancellation was requested. The action reports canceled after hold confirmation, with a 12-second confirmation deadline. It reports aborted if hold is unconfirmed, telemetry is invalid, the local frame changes, or PX4 selects another mode. The Offboard stream continues while authority remains valid during hold confirmation. The confirmed hold continues while the same local supervisor renews its lease. A takeover revokes publication.
 
 ## Localization and sensing limits
 

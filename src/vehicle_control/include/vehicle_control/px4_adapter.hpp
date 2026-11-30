@@ -133,7 +133,9 @@ public:
 
   /// Returns one synchronized snapshot with validity evaluated at a common monotonic instant.
   VehicleTelemetry telemetry() const;
-  /// Publishes an ENU position target as a PX4 NED Offboard setpoint.
+  /// Announces support for position control before entering Offboard.
+  void publish_offboard_heartbeat(std::int64_t timestamp_us);
+  /// Publishes the heartbeat and ENU position target after Offboard authority is confirmed.
   void publish_position_setpoint(
     const Position & position_enu, std::int64_t timestamp_us,
     std::optional<double> yaw_enu_rad = std::nullopt);

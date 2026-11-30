@@ -13,6 +13,7 @@ find_package(swarm_geometry REQUIRED)
 
 add_executable(mission_execution_node
   src/geometry.cpp
+  src/local_supervisor_client.cpp
   src/main.cpp
   src/mission_execution_node.cpp
 )
@@ -36,8 +37,18 @@ if(BUILD_TESTING)
   ament_target_dependencies(test_geometry SYSTEM geometry_msgs swarm_interfaces swarm_geometry)
   target_include_directories(test_geometry PRIVATE include)
 
+  ament_add_gtest(test_local_supervisor_client
+    test/test_local_supervisor_client.cpp src/local_supervisor_client.cpp
+    TIMEOUT 12
+  )
+  target_compile_features(test_local_supervisor_client PRIVATE cxx_std_17)
+  target_include_directories(test_local_supervisor_client PRIVATE include)
+  enable_project_cpp_diagnostics(test_local_supervisor_client)
+  ament_target_dependencies(test_local_supervisor_client SYSTEM swarm_interfaces)
+
   ament_add_gtest(test_command_authority
     test/test_command_authority.cpp src/mission_execution_node.cpp src/geometry.cpp
+    src/local_supervisor_client.cpp
     TIMEOUT 90
   )
   target_compile_features(test_command_authority PRIVATE cxx_std_17)

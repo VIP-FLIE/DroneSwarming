@@ -21,6 +21,7 @@ namespace mission_execution
 namespace
 {
 
+namespace supervision = swarm_interfaces::local_supervision;
 constexpr std::chrono::milliseconds callback_poll_interval(100);
 constexpr double minimum_child_result_timeout_sec = 60.0;
 constexpr std::chrono::seconds cancellation_grace_period(15);
@@ -162,7 +163,9 @@ ChildActionOutcome run_child_action(
   FeedbackCallback feedback_callback,
   const std::function<void(rclcpp_action::ResultCode, const typename ActionT::Result &)> &
   copy_result = [](rclcpp_action::ResultCode, const typename ActionT::Result &) {},
-  const std::function<void(ChildDispatch)> & observe_dispatch = [](ChildDispatch) {})
+  const std::function<void(ChildDispatch)> & observe_dispatch = [](ChildDispatch) {},
+  const std::function<std::string(const rclcpp_action::GoalUUID &)> & activate_child =
+  [](const rclcpp_action::GoalUUID &) {return std::string{};})
 {
   using Client = rclcpp_action::Client<ActionT>;
   using GoalHandle = rclcpp_action::ClientGoalHandle<ActionT>;
@@ -286,7 +289,8 @@ ChildActionOutcome run_child_action(
 
   bool cancellation_sent = false;
   bool child_timed_out = false;
-  std::string execution_failure;
+  std::string execution_failure = parent_is_canceling() ?
+    std::string{} : activate_child(child_goal->get_goal_id());
   std::chrono::steady_clock::time_point cancel_deadline = result_deadline;
   std::optional<std::chrono::steady_clock::time_point> shutdown_deadline;
   for (;;) {
@@ -476,6 +480,8 @@ std::chrono::steady_clock::time_point deadline_after(const double duration_sec)
 MissionExecutionNode::MissionExecutionNode(const rclcpp::NodeOptions & options)
 : Node("mission_execution", options)
 {
+  const std::string supervisor_socket =
+    declare_parameter<std::string>(supervision::socket_parameter, "");
   rcl_interfaces::msg::ParameterDescriptor startup_setting;
   startup_setting.read_only = true;
   startup_setting.description = "Master switch for public flight commands";
@@ -632,6 +638,12 @@ MissionExecutionNode::MissionExecutionNode(const rclcpp::NodeOptions & options)
     [this](const std::shared_ptr<FlightPlanHandle> handle) {
       enqueue_goal<FlightPlan>(handle, [this, handle]() {execute_flight_plan(handle);});
     });
+  if (flight_capabilities_.allows(true) && !supervisor_socket.empty()) {
+    local_supervisor_ = std::make_unique<LocalSupervisorClient>(supervisor_socket);
+    supervision_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    supervision_timer_ = create_wall_timer(
+      supervision::renewal_period, [this]() {renew_supervision();}, supervision_group_);
+  }
   worker_thread_ = std::thread(&MissionExecutionNode::worker_loop, this);
 }
 
@@ -643,6 +655,9 @@ MissionExecutionNode::~MissionExecutionNode()
 void MissionExecutionNode::stop()
 {
   stopping_.store(true);
+  if (local_supervisor_) {
+    local_supervisor_->close();
+  }
   {
     std::lock_guard<std::mutex> lock(worker_mutex_);
     worker_stopping_ = true;
@@ -662,6 +677,10 @@ bool MissionExecutionNode::reserve_command(
       get_logger(), "Rejecting command: %s",
       flight_capabilities_.enabled ? "operation excluded by the flight capability profile" :
       "flight commands are disabled");
+    return false;
+  }
+  if (requires_simulation_profile && !local_supervisor_) {
+    RCLCPP_WARN(get_logger(), "Rejecting Offboard operation without a configured local supervisor");
     return false;
   }
   if (!is_goal_valid) {
@@ -832,6 +851,7 @@ void MissionExecutionNode::execute_operation(
   }
   const std::shared_ptr<const typename ActionT::Goal> goal = goal_handle->get_goal();
   ChildDispatch dispatch = ChildDispatch::NotAttempted;
+  std::optional<rclcpp_action::GoalUUID> supervised_goal;
   try {
     const std::function<bool()> is_interrupted = [this, goal_handle, is_landing]() {
         return goal_handle->is_canceling() || stopping_.load() || !rclcpp::ok() ||
@@ -879,11 +899,22 @@ void MissionExecutionNode::execute_operation(
       is_interrupted,
       [this]() {return stopping_.load();},
       [this, is_landing, requires_yaw]() {
-        return state_error(
+        const std::string failure = state_error(
           std::is_same_v<ActionT, swarm_interfaces::action::Takeoff>, is_landing, requires_yaw);
+        if (!failure.empty()) {
+          return failure;
+        }
+        return is_landing || local_supervisor_->prepare() ?
+          std::string{} : "Local supervisor is unavailable before Offboard dispatch";
       },
-      [this, operation, connection_epoch = snapshot.connection_epoch, requires_active_yaw]() {
-        return active_state_error(operation, connection_epoch, requires_active_yaw);
+      [this, operation, connection_epoch = snapshot.connection_epoch, requires_active_yaw,
+      &supervised_goal]() {
+        const std::string failure = active_state_error(operation, connection_epoch, requires_active_yaw);
+        if (!failure.empty()) {
+          return failure;
+        }
+        return !supervised_goal || local_supervisor_->owns(*supervised_goal, connection_epoch) ?
+          std::string{} : "Local supervisor no longer owns the accepted child";
       },
       [goal_handle](const typename ActionT::Feedback & feedback) {
         if constexpr (std::is_same_v<ActionT, Land>) {
@@ -897,14 +928,30 @@ void MissionExecutionNode::execute_operation(
       [result](rclcpp_action::ResultCode, const typename ActionT::Result & child_result) {
         *result = child_result;
       },
-      [&dispatch, goal_handle](const ChildDispatch phase) {
+      [this, &dispatch, goal_handle](const ChildDispatch phase) {
         dispatch = phase;
         if constexpr (std::is_same_v<ActionT, Land>) {
-          if (phase == ChildDispatch::Sent) {
+          if (phase == ChildDispatch::Attempted && local_supervisor_) {
+            local_supervisor_->release();
+          } else if (phase == ChildDispatch::Sent) {
             publish_landing_status(goal_handle, landing_sent);
           }
         }
+      },
+      [this, is_landing, &supervised_goal, &is_interrupted,
+      epoch = snapshot.connection_epoch](const rclcpp_action::GoalUUID & child_id) {
+        if (is_landing) {
+          return std::string{};
+        }
+        const std::string failure = claim_supervision(child_id, epoch, is_interrupted);
+        if (failure.empty()) {
+          supervised_goal = child_id;
+        }
+        return failure;
       });
+    if (supervised_goal && !outcome.succeeded && !outcome.cancellation_completed) {
+      local_supervisor_->close();
+    }
     result->success = outcome.succeeded && !is_interrupted();
     result->message = outcome.message;
     if constexpr (std::is_same_v<ActionT, Land>) {
@@ -948,6 +995,9 @@ void MissionExecutionNode::execute_operation(
       finish_unsuccessful<ActionT>(goal_handle, result, outcome.cancellation_completed);
     }
   } catch (const std::exception & exception) {
+    if (supervised_goal) {
+      local_supervisor_->close();
+    }
     result->message = exception.what();
     if constexpr (std::is_same_v<ActionT, Land>) {
       const char * const status = dispatch == ChildDispatch::NotAttempted ?
@@ -1081,6 +1131,45 @@ std::string MissionExecutionNode::global_state_error(const std::uint64_t connect
   return {};
 }
 
+std::string MissionExecutionNode::claim_supervision(
+  const rclcpp_action::GoalUUID & child_id, const std::uint64_t epoch,
+  const std::function<bool()> & is_interrupted)
+{
+  const supervision::Clock::time_point deadline = supervision::Clock::now() + supervision::lease_duration;
+  while (!is_interrupted() && supervision::Clock::now() < deadline) {
+    const SupervisorClaim decision = local_supervisor_->claim(child_id, epoch);
+    if (decision == SupervisorClaim::Owned) {
+      return {};
+    }
+    if (decision == SupervisorClaim::Failed) {
+      return "Local supervisor denied or could not confirm the accepted child";
+    }
+    std::this_thread::sleep_for(supervision::renewal_period);
+  }
+  local_supervisor_->close();
+  return "Local supervisor claim was interrupted or expired";
+}
+
+void MissionExecutionNode::renew_supervision()
+{
+  std::uint64_t observed_epoch = 0;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    const swarm_interfaces::msg::VehicleState & state = latest_vehicle_state_;
+    if (!stopping_.load() && has_fresh_state() && state.status_valid &&
+      state.land_state_valid && state.position_valid && is_finite_point(state.position) &&
+      !state.failsafe)
+    {
+      observed_epoch = state.connection_epoch;
+    }
+  }
+  if (observed_epoch == 0U) {
+    local_supervisor_->close();
+  } else if (!local_supervisor_->renew(observed_epoch)) {
+    RCLCPP_WARN(get_logger(), "Local supervisor renewal failed; the session was closed");
+  }
+}
+
 void MissionExecutionNode::execute_flight_plan(
   const std::shared_ptr<FlightPlanHandle> & goal_handle)
 {
@@ -1200,7 +1289,10 @@ void MissionExecutionNode::execute_mission(
     swarm_interfaces::action::FlyMission::Goal onboard_goal;
     onboard_goal.starting_position = initial_state.geographic_position;
     onboard_goal.takeoff_position = validate_mission(
-      *goal, initial_state, mission_limits_, flight_capabilities_.allows(true));
+      *goal, initial_state, mission_limits_, flight_capabilities_.allows(true) && local_supervisor_);
+    if (goal->orbit_after_waypoints && !local_supervisor_->prepare()) {
+      throw std::runtime_error("Local supervisor is unavailable before mission orbit dispatch");
+    }
     const MissionBudget budget = mission_budget(
       goal->waypoint_positions.size(), static_cast<double>(goal->waypoint_timeout_sec),
       default_waypoint_timeout_sec_, child_result_timeout_sec_ + result_timeout_margin_sec,
@@ -1332,19 +1424,26 @@ void MissionExecutionNode::execute_mission(
       const double orbit_result_timeout = std::max(
         child_result_timeout_sec_, static_cast<double>(goal->orbit_timeout_sec) + 30.0);
       float completed_revolutions = 0.0F;
+      std::optional<rclcpp_action::GoalUUID> supervised_orbit;
       const ChildActionOutcome orbit_outcome = run_child_action<swarm_interfaces::action::OrbitPoint>(
         orbit_client_, child_pending_, goal_handle->get_goal_id(), orbit_goal,
         deadline_after(action_server_timeout_sec_), deadline_after(orbit_result_timeout),
         parent_is_canceling,
         [this]() {return stopping_.load();},
         [this, connection_epoch]() {
-          return mission_handoff_state(MissionHandoff::NativeHold, connection_epoch, true) ?
+          return mission_handoff_state(MissionHandoff::NativeHold, connection_epoch, true) &&
+                 local_supervisor_->prepare() ?
             std::string{} : "Fresh vehicle state lost native Hold before orbit dispatch";
         },
-        [this, handoff_state]() {
+        [this, handoff_state, &supervised_orbit]() {
           const std::string state_failure =
             active_state_error(ChildOperation::Orbit, handoff_state.connection_epoch);
-          return state_failure.empty() ? frame_error(handoff_state) : state_failure;
+          if (!state_failure.empty()) {
+            return state_failure;
+          }
+          return !supervised_orbit ||
+                 local_supervisor_->owns(*supervised_orbit, handoff_state.connection_epoch) ?
+            frame_error(handoff_state) : "Local supervisor no longer owns the accepted orbit";
         },
         [goal_handle, completed_waypoints](const swarm_interfaces::action::OrbitPoint::Feedback & child_feedback) {
           std::shared_ptr<typename ActionT::Feedback> feedback =
@@ -1360,8 +1459,20 @@ void MissionExecutionNode::execute_mission(
         [&completed_revolutions](rclcpp_action::ResultCode,
           const swarm_interfaces::action::OrbitPoint::Result & orbit_result) {
           completed_revolutions = orbit_result.completed_revolutions;
+        },
+        [](ChildDispatch) {},
+        [this, connection_epoch, &parent_is_canceling, &supervised_orbit](
+          const rclcpp_action::GoalUUID & child_id) {
+          const std::string failure = claim_supervision(child_id, connection_epoch, parent_is_canceling);
+          if (failure.empty()) {
+            supervised_orbit = child_id;
+          }
+          return failure;
         });
       if (!orbit_outcome.succeeded) {
+        if (supervised_orbit && !orbit_outcome.cancellation_completed) {
+          local_supervisor_->close();
+        }
         result->message = "Orbit failed: " + orbit_outcome.message;
         RCLCPP_ERROR(get_logger(), "%s", result->message.c_str());
         finish_unsuccessful<ActionT>(goal_handle, result, orbit_outcome.cancellation_completed);
@@ -1397,6 +1508,11 @@ void MissionExecutionNode::execute_mission(
         },
         [&has_landed](rclcpp_action::ResultCode, const swarm_interfaces::action::Land::Result & land_result) {
           has_landed = land_result.landed;
+        },
+        [this](const ChildDispatch phase) {
+          if (phase == ChildDispatch::Attempted) {
+            local_supervisor_->release();
+          }
         });
       if (!land_outcome.succeeded) {
         result->message = "Landing failed: " + land_outcome.message;

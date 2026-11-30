@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import tempfile
 import time
 
 from px4_msgs.msg import (
@@ -44,6 +45,10 @@ class VehicleTorture(WireCase):
             parameters['enable_flight_commands'] = enabled
             if enabled:
                 parameters['flight_capability_profile'] = 'offboard_simulation'
+                supervisor_directory = self.enterContext(
+                    tempfile.TemporaryDirectory(prefix='drone-blind-lease-')
+                )
+                parameters['local_supervisor_socket'] = f'{supervisor_directory}/vehicle.sock'
         self.launch('vehicle_control', **parameters)
         self.until(lambda: bool(self.samples), 12.0)
         for message_type, suffix in [
