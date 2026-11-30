@@ -16,6 +16,8 @@ find_package(MAVSDK 4.2.0 EXACT REQUIRED)
 add_library(vehicle_control_core
   src/command_transition.cpp
   src/coordinates.cpp
+  src/local_supervisor.cpp
+  src/local_authority.cpp
   src/orbit_progress.cpp
   src/onboard_mission.cpp
   src/onboard_mission_execution.cpp
@@ -46,6 +48,12 @@ install(DIRECTORY include/ DESTINATION include)
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+
+  ament_add_gtest(test_local_authority test/test_local_authority.cpp)
+  target_compile_features(test_local_authority PRIVATE cxx_std_17)
+  enable_project_cpp_diagnostics(test_local_authority)
+  ament_target_dependencies(test_local_authority SYSTEM px4_msgs)
+  target_link_libraries(test_local_authority vehicle_control_core)
 
   ament_add_gtest(test_onboard_mission test/test_onboard_mission.cpp)
   target_compile_features(test_onboard_mission PRIVATE cxx_std_17)

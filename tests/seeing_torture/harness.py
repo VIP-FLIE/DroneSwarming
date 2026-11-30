@@ -7,7 +7,10 @@ import copy
 import json
 import os
 import signal
+import socket
+import struct
 import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -203,6 +206,84 @@ def trajectory_goal() -> FollowTrajectory.Goal:
     )
 
 
+class DirectLocalSupervisor:
+    """Claim accepted internal ROS UUIDs over an isolated test socket."""
+
+    def __init__(self, pathname: Path) -> None:
+        """Start an observer that renews one exact accepted test goal."""
+        self.pathname = pathname
+        self.socket: socket.socket | None = None
+        self.sequence = 0
+        self.goal_id: bytes | None = None
+        self.renewal_paused = threading.Event()
+        self.stopping = threading.Event()
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self.refresh, daemon=True)
+        self.thread.start()
+
+    def prepare(self) -> None:
+        """Connect before sending the internal goal to the vehicle action server."""
+        with self.lock:
+            if self.socket is None:
+                connected = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                connected.settimeout(0.2)
+                try:
+                    connected.connect(str(self.pathname))
+                except OSError:
+                    connected.close()
+                    raise
+                self.socket = connected
+                self.sequence = 0
+
+    def exchange(self, operation: int, goal_id: bytes) -> int:
+        """Send one exact packet and return the verified response phase."""
+        if self.socket is None:
+            raise ConnectionError('Local test supervisor disconnected')
+        self.sequence += 1
+        self.socket.sendall(struct.pack('!BBQ16s', 1, operation, self.sequence, goal_id))
+        version, phase, sequence, epoch = struct.unpack('!BBQQ', self.socket.recv(18))
+        if version != 1 or sequence != self.sequence or epoch == 0:
+            raise RuntimeError('Malformed test supervisor response')
+        return phase
+
+    def claim(self, handle: ClientGoalHandle) -> None:
+        """Transfer authority to the exact UUID returned by the ROS action server."""
+        with self.lock:
+            goal_id = bytes(handle.goal_id.uuid)
+            if self.exchange(1, goal_id) != 3:
+                raise RuntimeError('Controller denied its accepted local test goal')
+            self.goal_id = goal_id
+
+    def refresh(self) -> None:
+        """Stop holding a grant when the controller reports revoke or disconnect."""
+        while not self.stopping.wait(0.1):
+            if self.renewal_paused.is_set():
+                continue
+            with self.lock:
+                if self.goal_id is None:
+                    continue
+                try:
+                    if self.exchange(2, self.goal_id) in (3, 4):
+                        continue
+                except (OSError, RuntimeError, struct.error):
+                    pass
+                self.disconnect()
+
+    def disconnect(self) -> None:
+        """Close the descriptor and drop the test grant with the lock held."""
+        if self.socket is not None:
+            self.socket.close()
+        self.socket = None
+        self.goal_id = None
+
+    def close(self) -> None:
+        """Stop the periodic test renewals and close the authenticated connection."""
+        self.stopping.set()
+        self.thread.join(timeout=1.0)
+        with self.lock:
+            self.disconnect()
+
+
 class Harness:
     """Own real-node processes, a concurrent ROS peer, and per-case evidence."""
 
@@ -220,6 +301,11 @@ class Harness:
         self.processes: list[subprocess.Popen[bytes]] = []
         self.logs: list[IO[bytes]] = []
         self.clients: list[ActionClient] = []
+        self.direct_local_clients: set[ActionClient] = set()
+        self.expected_process_exits: set[int] = set()
+        self.supervision_directory = tempfile.TemporaryDirectory(prefix='drone-lease-')
+        self.supervisor_socket = Path(self.supervision_directory.name) / 'vehicle.sock'
+        self.direct_supervisor: DirectLocalSupervisor | None = None
         self.servers: list[ControlledAction] = []
         self.states: list[VehicleState] = []
         self.heartbeats: list[OffboardControlMode] = []
@@ -301,6 +387,7 @@ class Harness:
         use_sim_time: bool = False,
         starts_in_offboard: bool = False,
         capability_profile: str = 'offboard_simulation',
+        direct_supervision: bool = True,
     ) -> Px4Source:
         """Enable commands only against synthetic PX4 inside the networkless container."""
         source = Px4Source(self, starts_in_offboard=starts_in_offboard)
@@ -310,6 +397,7 @@ class Harness:
                 'enable_flight_commands': str(enabled).lower(),
                 'flight_capability_profile': capability_profile if enabled else 'native',
                 'use_sim_time': str(use_sim_time).lower(),
+                'local_supervisor_socket': str(self.supervisor_socket),
                 'px4_topic_prefix': PX4_PREFIX,
                 'mission_connection_url': 'udpin://127.0.0.1:14683',
                 'telemetry_timeout_sec': '0.3',
@@ -328,19 +416,27 @@ class Harness:
             ),
             DISCOVERY_TIMEOUT_SEC,
         )
+        if enabled and capability_profile == 'offboard_simulation' and direct_supervision:
+            self.direct_supervisor = DirectLocalSupervisor(self.supervisor_socket)
         return source
 
     def client(self, action_type: ActionType, name: str) -> ActionClient:
         """Discover an action and retain its client until process cleanup."""
         client = ActionClient(self.node, action_type, name, callback_group=self.group)
         self.clients.append(client)
+        if name.startswith('vehicle_control/') and action_type in (
+            Takeoff, NavigateTo, FollowTrajectory, OrbitPoint
+        ):
+            self.direct_local_clients.add(client)
         if not client.wait_for_server(timeout_sec=DISCOVERY_TIMEOUT_SEC):
             self.assert_alive()
             message: str = f'Action server unavailable: {name}'
             raise RuntimeError(message)
         return client
 
-    def send(self, client: ActionClient, goal: Goal) -> ClientGoalHandle:
+    def send(
+        self, client: ActionClient, goal: Goal, *, claim_local: bool = True
+    ) -> ClientGoalHandle:
         """Record ingress and await the server's acceptance decision."""
         self.record('goal', goal)
 
@@ -348,7 +444,13 @@ class Harness:
             self.public_feedback.append(message)
             self.record('feedback', message)
 
-        return resolve(client.send_goal_async(goal, feedback_callback=record_feedback))
+        supervisor = self.direct_supervisor if client in self.direct_local_clients else None
+        if supervisor is not None:
+            supervisor.prepare()
+        handle = resolve(client.send_goal_async(goal, feedback_callback=record_feedback))
+        if supervisor is not None and claim_local and handle.accepted:
+            supervisor.claim(handle)
+        return handle
 
     def result(self, handle: ClientGoalHandle, timeout_sec: float = 3.0) -> ActionOutcome:
         """Preserve the public terminal result and status in the wire-evidence log."""
@@ -365,13 +467,15 @@ class Harness:
             message = 'Fault injector executor failed'
             raise RuntimeError(message) from self.spin_errors[0]
         for process in self.processes:
-            if process.poll() is not None:
+            if process.poll() is not None and process.pid not in self.expected_process_exits:
                 message = f'Real node exited unexpectedly: {process.returncode}'
                 raise AssertionError(message)
 
     def close(self) -> None:
         """Terminate real nodes before stopping their peers, including faulted actions."""
         self.stopping.set()
+        if self.direct_supervisor is not None:
+            self.direct_supervisor.close()
         shutdown_signals: dict[int, signal.Signals] = {}
         failed_shutdowns: dict[int, int | None] = {}
         for process in self.processes:
@@ -391,7 +495,7 @@ class Harness:
                 exit_code=process.returncode,
                 shutdown_signal=shutdown_signals.get(process.pid),
             )
-            if process.returncode != 0:
+            if process.returncode != 0 and process.pid not in self.expected_process_exits:
                 failed_shutdowns[process.pid] = process.returncode
         self.executor.shutdown(timeout_sec=2.0)
         self.spin_thread.join(timeout=2.0)
@@ -402,6 +506,7 @@ class Harness:
         self.node.destroy_node()
         rclpy.shutdown()
         self.events.close()
+        self.supervision_directory.cleanup()
         for log in self.logs:
             log.close()
         if failed_shutdowns or self.spin_thread.is_alive():

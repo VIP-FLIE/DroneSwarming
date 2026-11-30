@@ -66,6 +66,7 @@ digraph CurrentSystem {
   control -> tests [label="read-only vehicle state"];
   mission -> control [label="vehicle_control/* actions"];
   control -> mission [label="vehicle state"];
+  mission -> control [dir=both, label="local Offboard supervision"];
   bringup -> mission [label="launch + flight profile", style=dashed, color="#94a3b8"];
   bringup -> control [label="launch + flight profile", style=dashed, color="#94a3b8"];
   mission -> interfaces [style=dotted, dir=none, color="#facc15"];

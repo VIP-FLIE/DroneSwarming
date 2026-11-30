@@ -21,13 +21,14 @@ class PipelineFaults(unittest.TestCase):
         """Connect the real executor to telemetry published by the real PX4 adapter."""
         self.harness = Harness()
         self.addCleanup(self.harness.close)
-        self.source = self.harness.vehicle_control()
+        self.source = self.harness.vehicle_control(direct_supervision=False)
         self.harness.launch(
             'mission_execution',
             {
                 'vehicle_id': 'uav_1',
                 'enable_flight_commands': 'true',
                 'flight_capability_profile': 'offboard_simulation',
+                'local_supervisor_socket': str(self.harness.supervisor_socket),
                 'telemetry_timeout_sec': '0.3',
                 'starting_position_timeout_sec': '0.5',
                 'action_server_timeout_sec': '0.8',
@@ -95,6 +96,25 @@ class PipelineFaults(unittest.TestCase):
         result = self.harness.result(handle)
         self.assertEqual(result.status, GoalStatus.STATUS_CANCELED)
         self.assertFalse(result.result.success)
+
+    def test_executor_death_withdraws_owned_offboard(self) -> None:
+        """Killing the real executor closes its grant with fresh PX4 telemetry and ROS links."""
+        handle = self.harness.send(self.client, navigation_goal())
+        self.assertTrue(handle.accepted)
+        wait_for(lambda: self.harness.setpoints and self.harness.setpoints[-1].position[1] == 3.0)
+        executor = self.harness.processes[-1]
+        self.harness.expected_process_exits.add(executor.pid)
+        executor.kill()
+        executor.wait(timeout=2.0)
+        time.sleep(0.2)
+        current_count = len(self.harness.heartbeats)
+        setpoint_count = len(self.harness.setpoints)
+        time.sleep(0.4)
+        self.assertEqual(len(self.harness.heartbeats), current_count)
+        self.assertEqual(len(self.harness.setpoints), setpoint_count)
+        self.assertTrue(self.harness.states[-1].offboard)
+        self.assertTrue(self.harness.states[-1].status_valid)
+        self.harness.assert_alive()
 
     def test_trajectory_frame_reset_propagates_public_failure(self) -> None:
         """An estimator revision change must abort the public estimator-local trajectory."""

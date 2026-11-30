@@ -168,6 +168,9 @@ class VehicleFaults(unittest.TestCase):
         client = self.harness.client(NavigateTo, 'vehicle_control/navigate_to')
         handle = self.harness.send(client, navigation_goal())
         self.assertTrue(handle.accepted)
+        wait_for(lambda: bool(self.harness.heartbeats))
+        self.assertFalse(self.harness.setpoints)
+        self.assertEqual(source.status.nav_state, VehicleStatus.NAVIGATION_STATE_AUTO_LOITER)
         wait_for(
             lambda: any(abs(point.position[1] - 3.0) < 0.01 for point in self.harness.setpoints)
         )
@@ -266,18 +269,67 @@ class VehicleFaults(unittest.TestCase):
         self.assertEqual(len(self.harness.commands), 1)
 
     def test_retained_hold_expires_with_fresh_offboard_telemetry(self) -> None:
-        """An authorized local result provides only a bounded position hold."""
+        """The retained stream follows supervisor renewal and its receiver-local expiry."""
         self.harness.vehicle_control()
         client = self.harness.client(NavigateTo, 'vehicle_control/navigate_to')
         handle = self.harness.send(client, navigation_goal(east_m=0.0))
         self.assertTrue(handle.accepted)
         self.assertTrue(self.harness.result(handle).result.success)
         retained_count = len(self.harness.heartbeats)
-        wait_for(lambda: len(self.harness.heartbeats) > retained_count)
-        time.sleep(2.1)
+        time.sleep(0.7)
+        self.assertGreater(len(self.harness.heartbeats), retained_count)
+        supervisor = self.harness.direct_supervisor
+        assert supervisor is not None
+        supervisor.renewal_paused.set()
+        time.sleep(0.55)
         self.assertTrue(self.harness.states[-1].offboard)
         self.assertTrue(self.harness.states[-1].status_valid)
         self.assert_stream_stopped()
+        supervisor.renewal_paused.clear()
+        self.assert_stream_stopped()
+
+    def test_unclaimed_internal_goal_produces_no_output(self) -> None:
+        """An unrelated ROS client cannot authorize a pending goal through actuation topics."""
+        self.harness.vehicle_control()
+        client = self.harness.client(NavigateTo, 'vehicle_control/navigate_to')
+        handle = self.harness.send(client, navigation_goal(), claim_local=False)
+        self.assertTrue(handle.accepted)
+        self.assertEqual(self.harness.result(handle).status, GoalStatus.STATUS_ABORTED)
+        self.assertFalse(self.harness.heartbeats)
+        self.assertFalse(self.harness.setpoints)
+        self.assertFalse(self.harness.commands)
+
+    def test_next_local_goal_transfers_the_current_supervised_hold(self) -> None:
+        """Only the already-connected supervisor transfers an intact Offboard hold."""
+        source = self.harness.vehicle_control()
+        client = self.harness.client(NavigateTo, 'vehicle_control/navigate_to')
+        first = self.harness.send(client, navigation_goal(east_m=0.0))
+        self.assertTrue(self.harness.result(first).result.success)
+        second = self.harness.send(client, navigation_goal())
+        self.assertTrue(second.accepted)
+        wait_for(lambda: self.harness.setpoints and self.harness.setpoints[-1].position[1] == 3.0)
+        with self.harness.lock:
+            source.local.y = 3.0
+        self.assertTrue(self.harness.result(second).result.success)
+        self.assertEqual(len(self.harness.commands), 1)
+
+    def test_cancel_during_prestream_closes_the_stream_without_arming(self) -> None:
+        """Cancel a claimed takeoff before its Offboard transition command."""
+        source = self.harness.vehicle_control()
+        with self.harness.lock:
+            source.status.arming_state = VehicleStatus.ARMING_STATE_DISARMED
+            source.land.landed = True
+            source.local.z = 0.0
+        wait_for(lambda: self.harness.states[-1].landed and not self.harness.states[-1].armed)
+        client = self.harness.client(Takeoff, 'vehicle_control/takeoff')
+        handle = self.harness.send(client, Takeoff.Goal(altitude_m=3.0))
+        self.assertTrue(handle.accepted)
+        wait_for(lambda: bool(self.harness.heartbeats))
+        resolve(handle.cancel_goal_async())
+        self.assertEqual(self.harness.result(handle).status, GoalStatus.STATUS_CANCELED)
+        self.assert_stream_stopped()
+        self.assertFalse(self.harness.setpoints)
+        self.assertFalse(self.harness.commands)
 
     def assert_stream_stopped(self) -> None:
         """Check subscriber counts after allowing already-delivered samples to drain."""

@@ -20,6 +20,7 @@ namespace vehicle_control
 {
 namespace
 {
+namespace supervision = swarm_interfaces::local_supervision;
 constexpr double maximum_navigation_distance_m = 1000.0;
 constexpr double maximum_navigation_height_change_m = 120.0;
 
@@ -83,7 +84,8 @@ constexpr float maximum_takeoff_height_m = 120.0F;
 constexpr double minimum_land_state_timeout_sec = 2.0;
 constexpr std::chrono::seconds prestream_duration(1);
 constexpr std::chrono::seconds maximum_prestream_duration(8);
-constexpr std::chrono::seconds retained_hold_duration(2);
+constexpr std::chrono::milliseconds supervisor_poll_period(20);
+constexpr std::chrono::seconds supervisor_claim_timeout(2);
 constexpr double minimum_trajectory_settle_duration_sec = 0.5;
 constexpr double minimum_navigation_yaw_settle_duration_sec = 0.5;
 constexpr double navigation_cancel_hold_timeout_sec = 12.0;
@@ -247,6 +249,13 @@ VehicleControlNode::VehicleControlNode()
     "flight_capability_profile", swarm_interfaces::native_flight_profile, startup_setting);
   flight_capabilities_ = swarm_interfaces::FlightCapabilities::from_profile(
     enable_flight_commands, capability_profile);
+  startup_setting.description = "Absolute path to the authenticated local Offboard supervisor";
+  startup_setting.additional_constraints = "Socket in a directory owned by the node UID with mode 0700";
+  const std::string supervisor_path =
+    declare_parameter<std::string>(supervision::socket_parameter, "", startup_setting);
+  if (flight_capabilities_.allows(true)) {
+    local_supervisor_ = std::make_unique<LocalSupervisor>(supervisor_path);
+  }
   const std::string topic_prefix = declare_parameter<std::string>("px4_topic_prefix", "/fmu");
   const std::int64_t configured_system_id = declare_parameter<std::int64_t>("px4_system_id", 1);
   setpoint_rate_hz_ = declare_parameter<double>("setpoint_rate_hz", 20.0);
@@ -305,10 +314,16 @@ VehicleControlNode::VehicleControlNode()
     std::bind(&VehicleControlNode::publish_control_setpoint, this));
   state_timer_ = create_wall_timer(
     std::chrono::milliseconds(100), std::bind(&VehicleControlNode::publish_state, this));
+  if (local_supervisor_) {
+    supervision_timer_ = create_wall_timer(supervisor_poll_period, [this]() {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        service_local_supervision(px4_adapter_->telemetry(), std::chrono::steady_clock::now());
+      });
+  }
 
   takeoff_server_ = rclcpp_action::create_server<Takeoff>(
     this, "vehicle_control/takeoff",
-    [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const Takeoff::Goal> goal) {
+    [this](const rclcpp_action::GoalUUID & goal_id, std::shared_ptr<const Takeoff::Goal> goal) {
       if (!std::isfinite(goal->altitude_m) || goal->altitude_m <= 0.0F ||
         goal->altitude_m > maximum_takeoff_height_m)
       {
@@ -318,7 +333,7 @@ VehicleControlNode::VehicleControlNode()
           static_cast<double>(goal->altitude_m));
         return rclcpp_action::GoalResponse::REJECT;
       }
-      return reserve_goal(GoalKind::Takeoff) ?
+      return reserve_goal(GoalKind::Takeoff, goal_id) ?
         rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE : rclcpp_action::GoalResponse::REJECT;
     },
     [](const std::shared_ptr<TakeoffHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
@@ -328,7 +343,7 @@ VehicleControlNode::VehicleControlNode()
 
   navigation_server_ = rclcpp_action::create_server<NavigateTo>(
     this, "vehicle_control/navigate_to",
-    [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const NavigateTo::Goal> goal) {
+    [this](const rclcpp_action::GoalUUID & goal_id, std::shared_ptr<const NavigateTo::Goal> goal) {
       const std::optional<NavigateTo::Goal> resolved = local_navigation_goal(*goal, px4_adapter_->telemetry());
       if (!resolved) {
         return rclcpp_action::GoalResponse::REJECT;
@@ -360,7 +375,7 @@ VehicleControlNode::VehicleControlNode()
           look_at_position[1] - target_position[1]), static_cast<double>(goal->timeout_sec));
         return rclcpp_action::GoalResponse::REJECT;
       }
-      return reserve_goal(GoalKind::Navigate, goal->look_at_target) ?
+      return reserve_goal(GoalKind::Navigate, goal_id, goal->look_at_target) ?
         rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE : rclcpp_action::GoalResponse::REJECT;
     },
     [](const std::shared_ptr<NavigateHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
@@ -370,7 +385,7 @@ VehicleControlNode::VehicleControlNode()
 
   follow_trajectory_server_ = rclcpp_action::create_server<FollowTrajectory>(
     this, "vehicle_control/follow_trajectory",
-    [this](const rclcpp_action::GoalUUID &,
+    [this](const rclcpp_action::GoalUUID & goal_id,
     std::shared_ptr<const FollowTrajectory::Goal> goal) {
       std::string validation_error;
       const double timeout_sec = goal->timeout_sec == 0.0F ? default_navigation_timeout_sec_ :
@@ -420,7 +435,7 @@ VehicleControlNode::VehicleControlNode()
           static_cast<double>(goal->points.back().time_from_start_sec), timeout_sec);
         return rclcpp_action::GoalResponse::REJECT;
       }
-      return reserve_goal(GoalKind::FollowTrajectory, goal->control_yaw) ?
+      return reserve_goal(GoalKind::FollowTrajectory, goal_id, goal->control_yaw) ?
         rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE : rclcpp_action::GoalResponse::REJECT;
     },
     [](const std::shared_ptr<FollowTrajectoryHandle>) {
@@ -432,7 +447,7 @@ VehicleControlNode::VehicleControlNode()
 
   orbit_server_ = rclcpp_action::create_server<OrbitPoint>(
     this, "vehicle_control/orbit_point",
-    [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const OrbitPoint::Goal> goal) {
+    [this](const rclcpp_action::GoalUUID & goal_id, std::shared_ptr<const OrbitPoint::Goal> goal) {
       const double radius_m = static_cast<double>(goal->radius_m);
       const double speed_mps = static_cast<double>(goal->tangential_speed_mps);
       const double center_distance_m = std::hypot(
@@ -465,7 +480,7 @@ VehicleControlNode::VehicleControlNode()
           static_cast<double>(goal->timeout_sec));
         return rclcpp_action::GoalResponse::REJECT;
       }
-      return reserve_goal(GoalKind::Orbit, goal->face_center) ?
+      return reserve_goal(GoalKind::Orbit, goal_id, goal->face_center) ?
         rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE : rclcpp_action::GoalResponse::REJECT;
     },
     [](const std::shared_ptr<OrbitHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
@@ -475,7 +490,7 @@ VehicleControlNode::VehicleControlNode()
 
   land_server_ = rclcpp_action::create_server<Land>(
     this, "vehicle_control/land",
-    [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const Land::Goal> goal) {
+    [this](const rclcpp_action::GoalUUID & goal_id, std::shared_ptr<const Land::Goal> goal) {
       if (!std::isfinite(goal->timeout_sec) || goal->timeout_sec < 0.0F ||
         static_cast<double>(goal->timeout_sec) > maximum_timeout_sec) {
         RCLCPP_WARN(
@@ -483,7 +498,7 @@ VehicleControlNode::VehicleControlNode()
           "(timeout=%.2f s)", static_cast<double>(goal->timeout_sec));
         return rclcpp_action::GoalResponse::REJECT;
       }
-      return reserve_goal(GoalKind::Land) ?
+      return reserve_goal(GoalKind::Land, goal_id) ?
         rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE : rclcpp_action::GoalResponse::REJECT;
     },
     [this](const std::shared_ptr<LandHandle>) {
@@ -497,14 +512,14 @@ VehicleControlNode::VehicleControlNode()
 
   onboard_server_ = rclcpp_action::create_server<FlyMission>(
     this, "vehicle_control/fly_mission",
-    [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const FlyMission::Goal> goal) {
+    [this](const rclcpp_action::GoalUUID & goal_id, std::shared_ptr<const FlyMission::Goal> goal) {
       try {
         static_cast<void>(build_onboard_plan(*goal, px4_adapter_->telemetry(), default_position_tolerance_m_));
       } catch (const std::exception & exception) {
         RCLCPP_WARN(get_logger(), "Rejecting onboard mission: %s", exception.what());
         return rclcpp_action::GoalResponse::REJECT;
       }
-      return reserve_goal(GoalKind::OnboardMission) ?
+      return reserve_goal(GoalKind::OnboardMission, goal_id) ?
         rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE : rclcpp_action::GoalResponse::REJECT;
     },
     [](const std::shared_ptr<FlyMissionHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
@@ -533,7 +548,7 @@ VehicleControlNode::~VehicleControlNode()
 }
 
 bool VehicleControlNode::reserve_goal(
-  const GoalKind kind, const bool require_yaw)
+  const GoalKind kind, const rclcpp_action::GoalUUID & goal_id, const bool require_yaw)
 {
   [[maybe_unused]] const char * goal_name = "flight";
   switch (kind) {
@@ -620,12 +635,20 @@ bool VehicleControlNode::reserve_goal(
     RCLCPP_WARN(get_logger(), "Rejecting %s goal: another flight goal is active", goal_name);
     return false;
   }
-  const bool owns_offboard = local_control_ && local_control_->phase == LocalPhase::Hold &&
-    validate_local_control(telemetry, std::chrono::steady_clock::now());
+  const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+  const bool owns_offboard = validate_local_control(telemetry, now) &&
+    local_control_->authority.phase == LocalPhase::Hold;
+  if (requires_local_control &&
+    (!local_supervisor_ || local_supervisor_->connection_id() == 0U ||
+    telemetry.connection_epoch == 0U || goal_id == supervision::GoalId{}))
+  {
+    RCLCPP_WARN(get_logger(), "Rejecting %s goal: no authenticated local supervisor", goal_name);
+    return false;
+  }
   const bool can_enter_offboard = owns_offboard || telemetry.navigation_state ==
     px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
   if (((kind == GoalKind::Takeoff || kind == GoalKind::OnboardMission) &&
-    (telemetry.armed || !telemetry.landed)) ||
+    (telemetry.armed || !telemetry.landed)) || (kind == GoalKind::Takeoff && telemetry.offboard) ||
     (kind == GoalKind::OnboardMission && (telemetry.in_transition_mode ||
     telemetry.vehicle_type != px4_msgs::msg::VehicleStatus::VEHICLE_TYPE_ROTARY_WING)) ||
     (kind == GoalKind::Navigate && (!telemetry.armed || !can_enter_offboard || telemetry.landed)) ||
@@ -646,23 +669,31 @@ bool VehicleControlNode::reserve_goal(
   }
 
   active_goal_ = kind;
+  active_goal_id_ = goal_id;
   ++active_operation_;
   active_connection_epoch_ = telemetry.connection_epoch;
-  local_control_.reset();
   if (requires_local_control) {
-    local_control_.emplace();
-    LocalControl & control = *local_control_;
-    control.entry_mode = telemetry.navigation_state;
-    control.connection_epoch = telemetry.connection_epoch;
-    control.frame_revision = telemetry.local_frame_revision;
-    control.operation_deadline = std::chrono::steady_clock::time_point::max();
-    control.requires_armed = kind != GoalKind::Takeoff;
-    control.requires_airborne = kind != GoalKind::Takeoff;
-    control.requires_velocity = kind == GoalKind::Orbit;
+    LocalAuthority authority;
+    authority.entry_mode = telemetry.navigation_state;
+    authority.connection_epoch = telemetry.connection_epoch;
+    authority.frame_revision = telemetry.local_frame_revision;
+    authority.operation_deadline = std::chrono::steady_clock::time_point::max();
+    authority.requires_armed = kind != GoalKind::Takeoff;
+    authority.requires_airborne = kind != GoalKind::Takeoff;
+    authority.requires_velocity = kind == GoalKind::Orbit;
+    authority.starts_disarmed = kind == GoalKind::Takeoff;
     if (require_yaw) {
-      control.heading_revision = telemetry.heading_revision;
+      authority.heading_revision = telemetry.heading_revision;
     }
+    LocalControl control{};
+    control.authority = authority;
+    control.goal_id = goal_id;
+    pending_local_control_ = PendingLocalControl{
+      control, local_supervisor_->connection_id(), now + supervisor_claim_timeout};
     reserved_start_position_ = telemetry.position_enu;
+  } else {
+    revoke_local_lease();
+    local_control_.reset();
   }
   RCLCPP_INFO(
     get_logger(), "Accepted ROS %s goal; PX4 state: armed=%s, offboard=%s, landed=%s, "
@@ -744,10 +775,12 @@ CommandOutcome VehicleControlNode::wait_for_command_result(
       has_authority = active_goal_ != GoalKind::None && active_operation_ == exchange.operation;
       if (has_authority && local_phase) {
         has_authority = validate_local_control(telemetry, std::chrono::steady_clock::now()) &&
-          (local_control_->phase == *local_phase || (has_postcondition &&
-          ((*local_phase == LocalPhase::Entering && local_control_->phase == LocalPhase::Motion) ||
+          local_control_->goal_id == active_goal_id_ &&
+          (local_control_->authority.phase == *local_phase || (has_postcondition &&
+          ((*local_phase == LocalPhase::OffboardHandoff &&
+          local_control_->authority.phase == LocalPhase::Motion) ||
           (*local_phase == LocalPhase::OrbitHandoff &&
-          local_control_->phase == LocalPhase::NativeOrbit))));
+          local_control_->authority.phase == LocalPhase::NativeOrbit))));
       }
     }
     const std::optional<CommandAcknowledgement> acknowledgement =
@@ -794,7 +827,8 @@ CommandOutcome VehicleControlNode::request_transition(
     if (active_goal_ == GoalKind::None || !flight_capabilities_.enabled ||
       (handoff_phase && !required_local_phase) ||
       (required_local_phase &&
-      (!validate_local_control(telemetry, now) || local_control_->phase != *required_local_phase)))
+      (!validate_local_control(telemetry, now) || local_control_->goal_id != active_goal_id_ ||
+      local_control_->authority.phase != *required_local_phase)))
     {
       failure_message = "Flight authority was lost before " + transition_name;
       return {CommandOutcomeKind::Unavailable, CommandInterruption::AuthorityLost};
@@ -811,9 +845,9 @@ CommandOutcome VehicleControlNode::request_transition(
       return {CommandOutcomeKind::Unavailable, CommandInterruption::AuthorityLost};
     }
     if (required_local_phase) {
-      operation_deadline = std::min(operation_deadline, local_control_->operation_deadline);
+      operation_deadline = std::min(operation_deadline, local_control_->authority.operation_deadline);
       if (*required_local_phase == LocalPhase::Entering) {
-        operation_deadline = std::min(operation_deadline, local_control_->prestream_deadline);
+        operation_deadline = std::min(operation_deadline, local_control_->authority.prestream_deadline);
       }
     }
     if (now >= operation_deadline) {
@@ -831,13 +865,16 @@ CommandOutcome VehicleControlNode::request_transition(
       failure_message = "Goal canceled before " + transition_name;
       return {CommandOutcomeKind::Unavailable, CommandInterruption::Canceled};
     }
-    if (handoff_phase) {
+    if (handoff_phase == LocalPhase::OrbitHandoff) {
       local_control_->target_position.reset();
-      local_control_->phase = *handoff_phase;
+      local_control_->authority.phase = *handoff_phase;
     }
     exchange = px4_adapter_->begin_command(
       command, get_clock()->now().nanoseconds() / 1000, active_operation_, telemetry,
       acknowledgement_deadline, transition_deadline);
+    if (handoff_phase == LocalPhase::OffboardHandoff && exchange && !exchange->publication_error) {
+      local_control_->authority.phase = *handoff_phase;
+    }
   }
   if (!exchange) {
     failure_message = "PX4 command transport or send preconditions unavailable for " + transition_name;
@@ -868,15 +905,15 @@ bool VehicleControlNode::wait_for_prestream(
       std::lock_guard<std::mutex> lock(control_mutex_);
       const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
       if (!validate_local_control(px4_adapter_->telemetry(), now) ||
-        local_control_->phase != LocalPhase::Prestream)
+        local_control_->authority.phase != LocalPhase::Prestream)
       {
         failure_message = "Offboard prestream lost authority or reached its deadline";
         return false;
       }
-      if (local_control_->first_setpoint_at != std::chrono::steady_clock::time_point{} &&
-        now - local_control_->first_setpoint_at >= prestream_duration)
+      if (local_control_->first_heartbeat_at != std::chrono::steady_clock::time_point{} &&
+        now - local_control_->first_heartbeat_at >= prestream_duration)
       {
-        local_control_->phase = LocalPhase::Entering;
+        local_control_->authority.phase = LocalPhase::Entering;
         return true;
       }
     }
@@ -889,86 +926,119 @@ bool VehicleControlNode::wait_for_prestream(
 bool VehicleControlNode::validate_local_control(
   const VehicleTelemetry & telemetry, const std::chrono::steady_clock::time_point now)
 {
-  if (!local_control_ || local_control_->phase == LocalPhase::Revoked) {
-    return false;
+  service_local_supervision(telemetry, now);
+  return local_control_ && local_control_->authority.phase != LocalPhase::Revoked;
+}
+
+void VehicleControlNode::revoke_local_lease()
+{
+  local_lease_.reset();
+  if (local_control_) {
+    local_control_->authority.phase = LocalPhase::Revoked;
+    local_control_->target_position.reset();
   }
-  LocalControl & control = *local_control_;
-  bool has_expected_mode = false;
-  switch (control.phase) {
-    case LocalPhase::Pending:
-    case LocalPhase::Prestream:
-      has_expected_mode = telemetry.navigation_state == control.entry_mode;
-      break;
-    case LocalPhase::Entering:
-      has_expected_mode = telemetry.navigation_state == control.entry_mode || telemetry.offboard;
-      break;
-    case LocalPhase::Motion:
-    case LocalPhase::Hold:
-      has_expected_mode = telemetry.offboard;
-      break;
-    case LocalPhase::OrbitHandoff:
-      has_expected_mode = telemetry.offboard ||
-        telemetry.navigation_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_ORBIT;
-      break;
-    case LocalPhase::NativeOrbit:
-      has_expected_mode =
-        telemetry.navigation_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_ORBIT;
-      break;
-    case LocalPhase::Revoked:
-      break;
+}
+
+void VehicleControlNode::service_local_supervision(
+  const VehicleTelemetry & telemetry, const std::chrono::steady_clock::time_point now)
+{
+  if (!local_supervisor_) {
+    return;
   }
-  const bool is_prestream = control.phase == LocalPhase::Prestream ||
-    control.phase == LocalPhase::Entering;
-  if (!has_expected_mode || !has_fresh_control_telemetry(telemetry, true) ||
-    telemetry.failsafe || telemetry.in_transition_mode ||
-    (control.requires_armed && !telemetry.armed) ||
-    (active_goal_ == GoalKind::Takeoff && telemetry.armed &&
-    (control.phase == LocalPhase::Pending || is_prestream)) ||
-    (control.requires_airborne && telemetry.landed) ||
-    (control.requires_velocity && !telemetry.velocity_valid) ||
-    telemetry.connection_epoch != control.connection_epoch ||
-    telemetry.local_frame_revision != control.frame_revision ||
-    (control.heading_revision &&
-    (!telemetry.yaw_valid || telemetry.heading_revision != *control.heading_revision)) ||
-    now >= control.operation_deadline || (is_prestream && now >= control.prestream_deadline))
+  const std::uint64_t prior_connection_id = local_supervisor_->connection_id();
+  const std::optional<supervision::Request> request = local_supervisor_->receive();
+  const std::uint64_t connection_id = local_supervisor_->connection_id();
+  if (connection_id != prior_connection_id) {
+    last_supervisor_sequence_ = 0;
+    if (prior_connection_id != 0U) {
+      pending_local_control_.reset();
+      revoke_local_lease();
+    }
+  }
+  if (local_control_ && local_control_->authority.phase != LocalPhase::Revoked) {
+    LocalControl & control = *local_control_;
+    const bool owns_current_goal = local_lease_ && local_lease_->goal == control.goal_id &&
+      supervision::is_lease_current(*local_lease_, connection_id, telemetry.connection_epoch, now);
+    const LocalPhase next_phase =
+      evaluate_local_authority(control.authority, telemetry, owns_current_goal, now);
+    if (next_phase == LocalPhase::Revoked) {
+      revoke_local_lease();
+      pending_local_control_.reset();
+      local_supervisor_->disconnect();
+      return;
+    }
+    control.authority.phase = next_phase;
+  }
+  if (!request) {
+    return;
+  }
+  const bool can_consider_claim = pending_local_control_ &&
+    pending_local_control_->supervisor_connection_id == connection_id &&
+    now < pending_local_control_->claim_deadline;
+  const std::optional<supervision::GoalId> pending_goal = can_consider_claim ?
+    std::optional<supervision::GoalId>(pending_local_control_->control.goal_id) : std::nullopt;
+  const bool can_claim = can_consider_claim &&
+    evaluate_local_authority(
+      pending_local_control_->control.authority, telemetry, true, now) == LocalPhase::Pending;
+  const bool is_retained_hold = local_control_ && local_control_->authority.phase == LocalPhase::Hold;
+  const supervision::LeaseDecision decision = supervision::decide(
+    {connection_id, last_supervisor_sequence_, telemetry.connection_epoch, pending_goal,
+      local_lease_, can_claim, is_retained_hold}, *request, now);
+  if (!local_supervisor_->respond(decision.response) || decision.should_close) {
+    local_supervisor_->disconnect();
+    pending_local_control_.reset();
+    revoke_local_lease();
+    return;
+  }
+  last_supervisor_sequence_ = request->sequence;
+  if (!decision.lease) {
+    revoke_local_lease();
+    return;
+  }
+  local_lease_ = decision.lease;
+  if (request->operation == supervision::Operation::Claim &&
+    decision.response.phase == supervision::Phase::Owned && pending_local_control_)
   {
-    control.phase = LocalPhase::Revoked;
-    control.target_position.reset();
-    return false;
+    local_control_ = std::move(pending_local_control_->control);
+    pending_local_control_.reset();
   }
-  if (control.phase == LocalPhase::Entering && telemetry.offboard) {
-    control.phase = LocalPhase::Motion;
-  } else if (control.phase == LocalPhase::OrbitHandoff &&
-    telemetry.navigation_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_ORBIT)
-  {
-    control.phase = LocalPhase::NativeOrbit;
-  }
-  return true;
 }
 
 bool VehicleControlNode::start_local_control(
-  const std::chrono::steady_clock::time_point & deadline, std::string & failure_message)
+  const std::chrono::steady_clock::time_point & deadline, const std::function<bool()> & is_interrupted,
+  std::string & failure_message)
 {
-  std::lock_guard<std::mutex> lock(control_mutex_);
-  const VehicleTelemetry telemetry = px4_adapter_->telemetry();
-  const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
-  if (!validate_local_control(telemetry, now) ||
-    (local_control_->phase != LocalPhase::Pending && local_control_->phase != LocalPhase::NativeOrbit))
-  {
-    failure_message = "PX4 state changed before the local operation could begin";
-    return false;
+  while (!is_interrupted()) {
+    {
+      std::lock_guard<std::mutex> lock(control_mutex_);
+      const VehicleTelemetry telemetry = px4_adapter_->telemetry();
+      const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+      if (validate_local_control(telemetry, now) && local_control_->goal_id == active_goal_id_) {
+        LocalControl & control = *local_control_;
+        if (control.authority.phase != LocalPhase::Pending &&
+          control.authority.phase != LocalPhase::NativeOrbit)
+        {
+          break;
+        }
+        control.target_position = telemetry.position_enu;
+        control.target_yaw_rad.reset();
+        control.look_at_position.reset();
+        control.authority.entry_mode = telemetry.navigation_state;
+        control.authority.operation_deadline = std::min(control.authority.operation_deadline, deadline);
+        control.authority.prestream_deadline = now + maximum_prestream_duration;
+        control.first_heartbeat_at = {};
+        control.authority.phase = telemetry.offboard && active_goal_ != GoalKind::Takeoff ?
+          LocalPhase::Motion : LocalPhase::Prestream;
+        return true;
+      }
+      if (!pending_local_control_ || now >= deadline || now >= pending_local_control_->claim_deadline) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(worker_poll_interval);
   }
-  LocalControl & control = *local_control_;
-  control.target_position = telemetry.position_enu;
-  control.target_yaw_rad.reset();
-  control.look_at_position.reset();
-  control.entry_mode = telemetry.navigation_state;
-  control.operation_deadline = std::min(control.operation_deadline, deadline);
-  control.prestream_deadline = now + maximum_prestream_duration;
-  control.first_setpoint_at = {};
-  control.phase = telemetry.offboard && active_goal_ != GoalKind::Takeoff ?
-    LocalPhase::Motion : LocalPhase::Prestream;
-  return true;
+  failure_message = "No current supervisor claim or PX4 authority for this local goal";
+  return false;
 }
 
 bool VehicleControlNode::read_local_control(VehicleTelemetry & telemetry)
@@ -981,7 +1051,10 @@ bool VehicleControlNode::read_local_control(VehicleTelemetry & telemetry)
 void VehicleControlNode::release_local_control()
 {
   std::lock_guard<std::mutex> lock(control_mutex_);
-  local_control_.reset();
+  pending_local_control_.reset();
+  if (local_control_ && local_control_->goal_id == active_goal_id_) {
+    revoke_local_lease();
+  }
 }
 
 bool VehicleControlNode::retain_local_hold()
@@ -989,19 +1062,19 @@ bool VehicleControlNode::retain_local_hold()
   std::lock_guard<std::mutex> lock(control_mutex_);
   const VehicleTelemetry telemetry = px4_adapter_->telemetry();
   const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
-  if (!validate_local_control(telemetry, now) || local_control_->phase != LocalPhase::Motion ||
-    !local_control_->target_position || !telemetry.armed || telemetry.landed ||
+  if (!validate_local_control(telemetry, now) || local_control_->goal_id != active_goal_id_ ||
+    local_control_->authority.phase != LocalPhase::Motion || !local_control_->target_position || !telemetry.armed || telemetry.landed ||
     !telemetry.velocity_valid)
   {
     return false;
   }
   LocalControl & control = *local_control_;
-  control.phase = LocalPhase::Hold;
-  control.requires_armed = true;
-  control.requires_airborne = true;
-  control.requires_velocity = true;
-  control.operation_deadline = now + retained_hold_duration;
-  control.heading_revision.reset();
+  control.authority.phase = LocalPhase::Hold;
+  control.authority.requires_armed = true;
+  control.authority.requires_airborne = true;
+  control.authority.requires_velocity = true;
+  control.authority.operation_deadline = std::chrono::steady_clock::time_point::max();
+  control.authority.heading_revision.reset();
   control.target_yaw_rad.reset();
   control.look_at_position.reset();
   return true;
@@ -1073,9 +1146,12 @@ void VehicleControlNode::publish_control_setpoint()
     return;
   }
   LocalControl & control = *local_control_;
+  const bool is_prestream = control.authority.phase == LocalPhase::Prestream ||
+    control.authority.phase == LocalPhase::Entering ||
+    control.authority.phase == LocalPhase::OffboardHandoff;
   if (!control.target_position ||
-    (control.phase != LocalPhase::Prestream && control.phase != LocalPhase::Entering &&
-    control.phase != LocalPhase::Motion && control.phase != LocalPhase::Hold))
+    (!is_prestream && control.authority.phase != LocalPhase::Motion &&
+    control.authority.phase != LocalPhase::Hold))
   {
     return;
   }
@@ -1085,8 +1161,7 @@ void VehicleControlNode::publish_control_setpoint()
         return !std::isfinite(coordinate) || std::abs(coordinate) > maximum_wire_coordinate_m;
       }))
   {
-    control.phase = LocalPhase::Revoked;
-    control.target_position.reset();
+    revoke_local_lease();
     return;
   }
   if (control.look_at_position && control.target_yaw_rad) {
@@ -1106,24 +1181,34 @@ void VehicleControlNode::publish_control_setpoint()
     }
   }
   const std::int64_t timestamp_us = get_clock()->now().nanoseconds() / 1000;
-  if (timestamp_us <= 0) {
-    control.phase = LocalPhase::Revoked;
-    control.target_position.reset();
+  if (timestamp_us <= 0 || !local_lease_ ||
+    !supervision::is_lease_current(
+      *local_lease_, local_supervisor_->connection_id(), telemetry.connection_epoch,
+      std::chrono::steady_clock::now()))
+  {
+    revoke_local_lease();
+    return;
+  }
+  if (is_prestream) {
+    px4_adapter_->publish_offboard_heartbeat(timestamp_us);
+    if (control.first_heartbeat_at == std::chrono::steady_clock::time_point{}) {
+      control.first_heartbeat_at = now;
+    }
     return;
   }
   px4_adapter_->publish_position_setpoint(
     *control.target_position, timestamp_us, control.target_yaw_rad);
-  if (control.first_setpoint_at == std::chrono::steady_clock::time_point{}) {
-    control.first_setpoint_at = now;
-  }
 }
 
 void VehicleControlNode::finish_goal()
 {
   std::lock_guard<std::mutex> lock(control_mutex_);
   active_goal_ = GoalKind::None;
+  active_goal_id_ = {};
   landing_command_started_ = false;
-  if (local_control_ && local_control_->phase != LocalPhase::Hold) {
+  pending_local_control_.reset();
+  if (local_control_ && local_control_->authority.phase != LocalPhase::Hold) {
+    revoke_local_lease();
     local_control_.reset();
   }
 }
@@ -1177,35 +1262,21 @@ void VehicleControlNode::execute_takeoff(const std::shared_ptr<TakeoffHandle> & 
       std::lock_guard<std::mutex> lock(control_mutex_);
       start_position = reserved_start_position_;
     }
-    if (!start_local_control(goal_deadline, failure_message) ||
+    if (!start_local_control(goal_deadline, is_cancelled, failure_message) ||
       !wait_for_prestream(is_cancelled, failure_message))
     {
       throw std::runtime_error(failure_message);
     }
 
-    VehicleTelemetry mode_telemetry = px4_adapter_->telemetry();
-    if (!has_fresh_control_telemetry(mode_telemetry, false)) {
-      throw std::runtime_error("PX4 telemetry became stale after Offboard prestream");
-    }
-    if (mode_telemetry.offboard) {
-      RCLCPP_INFO(get_logger(), "PX4 is already in Offboard after the one-second prestream");
-      if (!wait_until(
-          [](const VehicleTelemetry & current) {return current.offboard;},
-          deadline_after(transition_timeout_sec_), is_cancelled, false, failure_message))
-      {
-        throw std::runtime_error("Offboard confirmation failed: " + failure_message);
-      }
-    } else {
-      const CommandOutcome offboard = request_transition(
-        "Offboard mode",
-        {px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE,
-          custom_mode_enabled, offboard_custom_mode},
-        [](const VehicleTelemetry & current) {return current.offboard;},
-        is_cancelled, failure_message, LocalPhase::Entering);
-      command_effect_uncertain = offboard.has_uncertain_effect();
-      if (!offboard.succeeded()) {
-        throw std::runtime_error(failure_message);
-      }
+    const CommandOutcome offboard = request_transition(
+      "Offboard mode",
+      {px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE,
+        custom_mode_enabled, offboard_custom_mode},
+      [](const VehicleTelemetry & current) {return current.offboard;},
+      is_cancelled, failure_message, LocalPhase::Entering, goal_deadline, LocalPhase::OffboardHandoff);
+    command_effect_uncertain = offboard.has_uncertain_effect();
+    if (!offboard.succeeded()) {
+      throw std::runtime_error(failure_message);
     }
 
     const CommandOutcome arming = request_transition(
@@ -1223,7 +1294,7 @@ void VehicleControlNode::execute_takeoff(const std::shared_ptr<TakeoffHandle> & 
     target_position[2] += static_cast<double>(goal->altitude_m);
     {
       std::lock_guard<std::mutex> lock(control_mutex_);
-      local_control_->requires_armed = true;
+      local_control_->authority.requires_armed = true;
       local_control_->target_position = target_position;
     }
 
@@ -1328,7 +1399,7 @@ void VehicleControlNode::execute_navigation(const std::shared_ptr<NavigateHandle
     if (!resolved) {
       throw std::runtime_error("Navigation geographic position or reference is unavailable");
     }
-    if (is_cancelled() || !start_local_control(deadline, failure_message)) {
+    if (is_cancelled() || !start_local_control(deadline, is_cancelled, failure_message)) {
       throw std::runtime_error(is_cancelled() ? "goal canceled before navigation" : failure_message);
     }
     if (!reference_telemetry.offboard && !establish_offboard_hold(failure_message, is_cancelled)) {
@@ -1338,7 +1409,7 @@ void VehicleControlNode::execute_navigation(const std::shared_ptr<NavigateHandle
       std::lock_guard<std::mutex> lock(control_mutex_);
       const VehicleTelemetry current = px4_adapter_->telemetry();
       if (!validate_local_control(current, std::chrono::steady_clock::now()) ||
-        local_control_->phase != LocalPhase::Motion ||
+        local_control_->authority.phase != LocalPhase::Motion ||
         current.connection_epoch != reference_telemetry.connection_epoch ||
         current.local_frame_revision != reference_telemetry.local_frame_revision)
       {
@@ -1535,7 +1606,7 @@ void VehicleControlNode::execute_follow_trajectory(
 
   try {
     const VehicleTelemetry reference = px4_adapter_->telemetry();
-    if (is_cancelled() || !start_local_control(deadline, failure_message)) {
+    if (is_cancelled() || !start_local_control(deadline, is_cancelled, failure_message)) {
       throw std::runtime_error(is_cancelled() ? "goal canceled before trajectory" : failure_message);
     }
     if (!reference.offboard && !establish_offboard_hold(failure_message, is_cancelled)) {
@@ -1850,8 +1921,8 @@ bool VehicleControlNode::establish_offboard_hold(
     std::lock_guard<std::mutex> lock(control_mutex_);
     const VehicleTelemetry telemetry = px4_adapter_->telemetry();
     if (!validate_local_control(telemetry, std::chrono::steady_clock::now()) ||
-      (local_control_->phase != LocalPhase::Motion &&
-      (!allow_mode_transition || local_control_->phase != LocalPhase::Prestream)) ||
+      (local_control_->authority.phase != LocalPhase::Motion &&
+      (!allow_mode_transition || local_control_->authority.phase != LocalPhase::Prestream)) ||
       !telemetry.armed || telemetry.landed || !telemetry.velocity_valid)
     {
       failure_message = "Current authority and telemetry do not support Offboard hold";
@@ -1862,8 +1933,8 @@ bool VehicleControlNode::establish_offboard_hold(
     control.target_position = hold_position;
     control.target_yaw_rad.reset();
     control.look_at_position.reset();
-    control.requires_velocity = true;
-    needs_mode_transition = control.phase == LocalPhase::Prestream;
+    control.authority.requires_velocity = true;
+    needs_mode_transition = control.authority.phase == LocalPhase::Prestream;
   }
   if (needs_mode_transition) {
     RCLCPP_INFO(get_logger(), "Establishing Offboard hold at current position");
@@ -1872,7 +1943,8 @@ bool VehicleControlNode::establish_offboard_hold(
         "Offboard hold", {px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE,
           custom_mode_enabled, offboard_custom_mode},
         [](const VehicleTelemetry & current) {return current.offboard;},
-        is_interrupted, failure_message, LocalPhase::Entering).succeeded())
+        is_interrupted, failure_message, LocalPhase::Entering,
+        std::chrono::steady_clock::time_point::max(), LocalPhase::OffboardHandoff).succeeded())
     {
       return false;
     }
@@ -1959,7 +2031,7 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
   goal_handle->publish_feedback(initial_feedback);
 
   try {
-    if (is_cancelled() || !start_local_control(goal_deadline, failure_message)) {
+    if (is_cancelled() || !start_local_control(goal_deadline, is_cancelled, failure_message)) {
       throw std::runtime_error(is_cancelled() ? "goal canceled before OrbitPoint" : failure_message);
     }
     if (!px4_adapter_->telemetry().offboard &&
@@ -2131,7 +2203,7 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
         feedback->yaw_error_rad = static_cast<float>(yaw_error_rad);
         feedback->status = feedback_status;
         goal_handle->publish_feedback(feedback);
-        if (!start_local_control(goal_deadline, failure_message) ||
+        if (!start_local_control(goal_deadline, is_shutdown, failure_message) ||
           !establish_offboard_hold(failure_message, is_shutdown) || !retain_local_hold())
         {
           throw std::runtime_error(
@@ -2167,7 +2239,7 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
     bool cancellation_requested = is_cancelled();
     if (cancellation_requested && !recovery_attempted) {
       std::string recovery_failure;
-      recovery_confirmed = start_local_control(goal_deadline, recovery_failure) &&
+      recovery_confirmed = start_local_control(goal_deadline, is_shutdown, recovery_failure) &&
         establish_offboard_hold(recovery_failure, is_shutdown) && retain_local_hold();
       if (!recovery_confirmed) {
         failure_message += "; " + recovery_failure;

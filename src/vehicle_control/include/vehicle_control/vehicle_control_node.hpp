@@ -13,6 +13,8 @@
 #include <thread>
 
 #include "vehicle_control/command_transition.hpp"
+#include "vehicle_control/local_authority.hpp"
+#include "vehicle_control/local_supervisor.hpp"
 #include "vehicle_control/trajectory.hpp"
 #include "vehicle_control/onboard_mission.hpp"
 
@@ -63,39 +65,26 @@ private:
     OnboardMission
   };
 
-  enum class LocalPhase : std::uint8_t
-  {
-    Pending,
-    Prestream,
-    Entering,
-    Motion,
-    OrbitHandoff,
-    NativeOrbit,
-    Hold,
-    Revoked
-  };
-
   struct LocalControl
   {
-    LocalPhase phase{LocalPhase::Pending};
-    std::uint8_t entry_mode{0};
-    std::uint64_t connection_epoch{0};
-    std::uint64_t frame_revision{0};
-    std::optional<std::uint64_t> heading_revision;
-    std::chrono::steady_clock::time_point operation_deadline{};
-    std::chrono::steady_clock::time_point prestream_deadline{};
-    std::chrono::steady_clock::time_point first_setpoint_at{};
+    LocalAuthority authority;
+    swarm_interfaces::local_supervision::GoalId goal_id;
+    std::chrono::steady_clock::time_point first_heartbeat_at{};
     std::optional<Position> target_position;
     std::optional<double> target_yaw_rad;
     std::optional<Position> look_at_position;
     std::chrono::steady_clock::time_point look_at_updated_at{};
-    bool requires_armed{true};
-    bool requires_airborne{true};
-    bool requires_velocity{false};
   };
 
-  /// Reserves a validated flight goal and optionally requires valid yaw telemetry.
-  bool reserve_goal(GoalKind kind, bool require_yaw = false);
+  struct PendingLocalControl
+  {
+    LocalControl control;
+    std::uint64_t supervisor_connection_id;
+    std::chrono::steady_clock::time_point claim_deadline;
+  };
+
+  /// Reserves a validated flight goal for the current supervisor when local control is required.
+  bool reserve_goal(GoalKind kind, const rclcpp_action::GoalUUID & goal_id, bool require_yaw = false);
   /// Checks whether position telemetry is valid, finite, and recent.
   bool has_fresh_position(const VehicleTelemetry & telemetry) const;
   /// Checks fresh control telemetry and optional landing-state telemetry.
@@ -132,9 +121,15 @@ private:
   /// Checks the current phase and revokes control on invalid evidence. Requires the control mutex.
   bool validate_local_control(
     const VehicleTelemetry & telemetry, std::chrono::steady_clock::time_point now);
-  /// Starts the bounded prestream or continues an already-owned Offboard stream.
+  /// Processes nonblocking session events and applies decisions under the control mutex.
+  void service_local_supervision(
+    const VehicleTelemetry & telemetry, std::chrono::steady_clock::time_point now);
+  /// Revokes the current local target and lease while the control mutex is held.
+  void revoke_local_lease();
+  /// Starts the bounded prestream or continues an already-owned Offboard stream after the claim.
   bool start_local_control(
-    const std::chrono::steady_clock::time_point & deadline, std::string & failure_message);
+    const std::chrono::steady_clock::time_point & deadline, const std::function<bool()> & is_interrupted,
+    std::string & failure_message);
   /// Captures the telemetry snapshot that confirms continuing local authority.
   bool read_local_control(VehicleTelemetry & telemetry);
   /// Closes the local publication gate before reporting failure.
@@ -194,6 +189,11 @@ private:
   std::uint64_t active_operation_{0};
   std::uint64_t active_connection_epoch_{0};
   std::optional<LocalControl> local_control_;
+  std::optional<PendingLocalControl> pending_local_control_;
+  std::unique_ptr<LocalSupervisor> local_supervisor_;
+  std::optional<swarm_interfaces::local_supervision::Lease> local_lease_;
+  rclcpp_action::GoalUUID active_goal_id_{};
+  std::uint64_t last_supervisor_sequence_{0};
   bool landing_command_started_{false};
   std::mutex control_mutex_;
   std::mutex worker_mutex_;
@@ -204,6 +204,7 @@ private:
 
   rclcpp::Publisher<swarm_interfaces::msg::VehicleState>::SharedPtr state_publisher_;
   rclcpp::TimerBase::SharedPtr control_timer_;
+  rclcpp::TimerBase::SharedPtr supervision_timer_;
   rclcpp::TimerBase::SharedPtr state_timer_;
   rclcpp_action::Server<Takeoff>::SharedPtr takeoff_server_;
   rclcpp_action::Server<NavigateTo>::SharedPtr navigation_server_;
