@@ -1,8 +1,9 @@
-# At least two points are required. Times start at zero and increase strictly.
+# At least two timed reference points are required. Each is a measured checkpoint.
+# Times start at zero and increase strictly. The schedule starts at the Offboard handoff.
 swarm_interfaces/TrajectoryPoint[] points
 # Set true to command each point's yaw. False leaves yaw control to PX4.
 bool control_yaw
-# Zero selects the configured default. Units are meters.
+# Maximum checkpoint and final position error. Zero selects the configured default. Units are meters.
 float32 position_tolerance_m
 # Used when control_yaw is true. Zero selects the configured default. Units are radians.
 float32 yaw_tolerance_rad
@@ -19,4 +20,5 @@ float32 elapsed_sec
 float32 distance_to_target_m
 # NaN when control_yaw is false.
 float32 yaw_error_rad
+# Scheduled phase and measured checkpoint count.
 string status

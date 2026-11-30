@@ -66,6 +66,28 @@ time plus 0.10 meters, or exceeding 90 degrees, fail the action before crediting
 The position allowance is provisional. Measured estimator uncertainty, velocity consistency, pinned
 PX4 SITL ground truth, and trajectory coverage remain open acceptance work.
 
+## Timed trajectory checkpoint
+
+The simulation action treats every input point as a timed reference and a required checkpoint. It
+credits at most one checkpoint from each advancing estimator sample. The measured position must be
+within the action's position tolerance from 0.5 seconds before to 1.5 seconds after the scheduled
+time. The schedule starts after PX4 grants Offboard authority. The outer action timeout still
+includes the authority handoff.
+
+The trajectory fails after a missed checkpoint, a gap above 250 ms between estimator samples, or
+tracking error above 2 m for 0.5 seconds. A missed checkpoint or sustained tracking error attempts
+a measured recovery hold only within existing Offboard authority. Final success requires all
+checkpoints and 0.5 seconds of advancing samples within the position, velocity and requested
+yaw tolerances. Cancellation uses the same measured hold criteria as navigation. Feedback shows
+scheduled elapsed time and the measured checkpoint count.
+
+FT-04 uses the existing 0.75 m endpoint and 1.5 m cross-track assertions. The 2 m/s, 2 second dwell
+schedule at `16d83cc` triggered the measured 2 m tracking-error limit on the first leg. The
+controller confirmed Offboard recovery hold, and the runner landed afterward. The earlier 3 m/s,
+1 second dwell result remains in the test history. The bounded 1 m/s schedule keeps the same
+geometry, error assertions and 2 second endpoint dwells. FT-04 records elapsed time, measured speed
+and sampled acceleration.
+
 ## Repository changes
 
 - Update `vehicle_control/src/trajectory.cpp`, `orbit_progress.cpp`, the action implementations and source

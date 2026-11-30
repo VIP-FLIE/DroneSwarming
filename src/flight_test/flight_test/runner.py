@@ -1161,26 +1161,49 @@ class FlightTestRunner(Node):
         self._assert_case_boundary(origin, targets)
         schedule: tuple[tuple[float, int], ...] = (
             (0.0, 0),
-            (4.0, 1),
-            (5.0, 1),
-            (7.0, 2),
-            (8.0, 2),
-            (12.0, 3),
-            (13.0, 3),
-            (15.0, 4),
-            (16.0, 4),
-            (20.0, 5),
-            (22.0, 5),
+            (12.0, 1),
+            (14.0, 1),
+            (18.0, 2),
+            (20.0, 2),
+            (32.0, 3),
+            (34.0, 3),
+            (38.0, 4),
+            (40.0, 4),
+            (52.0, 5),
+            (54.0, 5),
         )
         goal: FollowTrajectory.Goal = FollowTrajectory.Goal()
-        goal.position_tolerance_m = 0.5
-        goal.timeout_sec = 45.0
+        goal.position_tolerance_m = 0.75
+        goal.timeout_sec = 70.0
         for time_from_start_sec, target_index in schedule:
             self._record_trajectory_point(goal, targets[target_index], time_from_start_sec, None)
         self._run_trajectory(goal)
         samples: list[FlightSample] = self._samples_since(start_index)
         if not samples:
             raise FlightTestFailure('search-lane trajectory recorded no state samples')
+        motion_samples = [
+            sample
+            for sample in samples
+            if sample.velocity_valid
+            and sample.received_monotonic_sec >= self.last_trajectory_started_monotonic_sec
+        ]
+        if len(motion_samples) < 2:
+            raise FlightTestFailure('search-lane trajectory recorded too few velocity samples')
+        self.measurements['trajectory_elapsed_sec'] = (
+            motion_samples[-1].received_monotonic_sec - motion_samples[0].received_monotonic_sec
+        )
+        self.measurements['trajectory_maximum_speed_mps'] = max(
+            math.hypot(*sample.velocity_enu) for sample in motion_samples
+        )
+        acceleration_steps = [
+            distance_3d(current.velocity_enu, previous.velocity_enu)
+            / ((current.local_sample_timestamp_us - previous.local_sample_timestamp_us) / 1e6)
+            for previous, current in pairwise(motion_samples)
+            if current.local_sample_timestamp_us > previous.local_sample_timestamp_us > 0
+        ]
+        if not acceleration_steps:
+            raise FlightTestFailure('search-lane trajectory recorded no advancing velocity samples')
+        self.measurements['trajectory_maximum_sampled_acceleration_mps2'] = max(acceleration_steps)
         endpoint_indices: list[int] = self._ordered_target_indices(samples, targets[1:], 0.75)
         endpoint_errors_m: list[float] = [
             distance_3d(samples[sample_index].position_enu, target)

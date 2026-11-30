@@ -16,6 +16,7 @@ from px4_msgs.msg import VehicleCommand, VehicleLocalPosition, VehicleStatus
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rosgraph_msgs.msg import Clock
 from swarm_interfaces.action import FollowTrajectory, Land, NavigateTo, OrbitPoint, Takeoff
+from swarm_interfaces.msg import TrajectoryPoint
 
 from burst import OfferedLoad, offered_burst
 from harness import (
@@ -482,6 +483,23 @@ class VehicleFaults(unittest.TestCase):
         result = resolve(future)
         self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
         self.assertFalse(result.result.success)
+
+    def test_shared_trajectory_endpoint_does_not_make_a_missed_visit_succeed(self) -> None:
+        """Hold synthetic telemetry at the common start and finish of an out-and-back route."""
+        self.harness.vehicle_control()
+        client = self.harness.client(FollowTrajectory, 'vehicle_control/follow_trajectory')
+        goal = trajectory_goal()
+        goal.points.insert(
+            1, TrajectoryPoint(position=Point(x=1.0, z=3.0), time_from_start_sec=1.0)
+        )
+        goal.timeout_sec = 7.0
+        handle = self.harness.send(client, goal)
+        self.assertTrue(handle.accepted)
+        result = self.harness.result(handle, timeout_sec=8.0)
+        self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assertFalse(result.result.success)
+        self.assertIn('Missed trajectory checkpoint 2', result.result.message)
+        self.assertIn('Offboard recovery hold confirmed', result.result.message)
 
     def test_frame_reset_aborts_navigation_and_revokes_stream(self) -> None:
         """A reset revokes the old target and forbids recapturing Offboard authority."""
