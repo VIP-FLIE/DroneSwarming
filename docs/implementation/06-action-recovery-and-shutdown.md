@@ -161,6 +161,12 @@ boundary. Action bodies report their outcomes. The worker aborts an unfinished g
 returns unexpectedly and clears that goal's command reservation. It withdraws local control
 before reporting an unexpected worker failure.
 
+Jazzy permits abort from executing and canceling. The action handle enters its terminal state
+before result publication. If publication throws after that transition, the worker releases the
+reservation and preserves the existing terminal state. A caller that receives no result resolves
+the operation as uncertain at its deadline.
+[Jazzy action state transitions](https://github.com/ros2/rcl/blob/jazzy/rcl_action/src/rcl_action/goal_state_machine.c#L80-L88)
+
 The executor and controller share the same signal drain. On SIGINT or SIGTERM the controller
 stops admission, withdraws Offboard authority and interrupts its worker while ROS can still
 deliver the result. Active native operations report the observed interruption to their caller.
@@ -172,3 +178,12 @@ command, and exited with status zero. The run also passed executor and planner S
 expiry, settled cancellation, and prestream stop. The same exact revision passed the two
 scoped packages and FT-00. Both C++ nodes exited cleanly when the simulator launcher
 sent SIGINT after the aircraft landed and disarmed.
+
+The worker fault checkpoint over `26b9472` passed eight deterministic cases and 40 repetitions
+of their suite. The cases inject pre-execution and body exceptions, an unexpected return,
+and exceptions after terminal transitions. They verify authority withdrawal, one reservation
+release, and absence of a second terminal transition. The affected `vehicle_control` package
+reported 80 tests, zero errors, zero failures, and zero skips. The networkless project image was
+`sha256:cc5ca5037f4ad316e67d2c0c6ffac47b4959cdfdf48222d37a1e11a1bbf0003b`.
+`run-logs/plan-06-vehicle-worker-faults-26b9472/` contains `run.sh`, source hashes, package results,
+and repetition logs.

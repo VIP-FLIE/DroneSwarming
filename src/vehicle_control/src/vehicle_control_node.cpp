@@ -17,6 +17,7 @@
 
 #include "vehicle_control/native_takeoff.hpp"
 #include "vehicle_control/orbit_progress.hpp"
+#include "accepted_goal_work.hpp"
 
 namespace vehicle_control
 {
@@ -1320,43 +1321,25 @@ void VehicleControlNode::enqueue_goal(
   std::function<void()> job)
 {
   std::function<void()> accepted_work = [this, handle, job = std::move(job)]() {
-      const char * fallback_failure = "Vehicle worker returned without completing the goal";
-      std::string failure;
-      bool worker_failed = false;
-      try {
-        if (command_worker_stopping()) {
-          throw std::runtime_error("Vehicle controller is stopping");
-        }
-        job();
-      } catch (const std::exception & exception) {
-        worker_failed = true;
-        failure = exception.what();
-      } catch (...) {
-        worker_failed = true;
-        fallback_failure = "Vehicle worker threw a nonstandard exception";
-      }
-      try {
-        const bool unfinished = handle->is_active();
-        if (unfinished || worker_failed) {
+      run_accepted_goal<typename ActionT::Result>(
+        *handle, job, [this]() {return command_worker_stopping();}, []() {return rclcpp::ok();},
+        [this]() {
           release_local_control();
           if constexpr (std::is_same_v<ActionT, FlyMission>) {
             if (onboard_mission_) {
               onboard_mission_->end_execution();
             }
           }
-        }
-        if (unfinished && rclcpp::ok()) {
-          auto result = std::make_shared<typename ActionT::Result>();
-          result->success = false;
-          result->message = failure.empty() ? fallback_failure : std::move(failure);
-          handle->abort(result);
-        }
-      } catch (const std::exception & exception) {
-        RCLCPP_ERROR(get_logger(), "Could not complete accepted vehicle goal: %s", exception.what());
-      } catch (...) {
-        RCLCPP_ERROR(get_logger(), "Could not complete accepted vehicle goal due to an unknown error");
-      }
-      finish_goal();
+        },
+        [this](const char * failure) {
+          if (failure) {
+            RCLCPP_ERROR(get_logger(), "Could not complete accepted vehicle goal: %s", failure);
+          } else {
+            RCLCPP_ERROR(
+              get_logger(), "Could not complete accepted vehicle goal due to an unknown error");
+          }
+        },
+        [this]() {finish_goal();});
     };
   {
     std::lock_guard<std::mutex> lock(worker_mutex_);

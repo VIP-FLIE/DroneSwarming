@@ -51,6 +51,11 @@ install(DIRECTORY include/ DESTINATION include)
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
 
+  ament_add_gtest(test_accepted_goal_work test/test_accepted_goal_work.cpp)
+  target_compile_features(test_accepted_goal_work PRIVATE cxx_std_17)
+  target_include_directories(test_accepted_goal_work PRIVATE src)
+  enable_project_cpp_diagnostics(test_accepted_goal_work)
+
   ament_add_gtest(test_local_authority test/test_local_authority.cpp)
   target_compile_features(test_local_authority PRIVATE cxx_std_17)
   enable_project_cpp_diagnostics(test_local_authority)
