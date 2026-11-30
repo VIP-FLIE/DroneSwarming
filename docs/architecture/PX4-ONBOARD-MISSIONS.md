@@ -45,6 +45,9 @@ ros2 launch drone_bringup single_vehicle.launch.py \
 - DDS carries position, command acknowledgments, and the independent PX4 status used to confirm mode
   changes, arming, disarming, and stopping. An unconfirmed startup command leaves the mission outcome
   uncertain until a physical effect or recovery transition is observed.
+- The command topic is the default transport. The opt-in service resolves to
+  `<px4_topic_prefix>/vehicle_command` when launched with `px4_command_transport:=service`.
+  MAVLink still carries stored-route uploads and progress.
 - A valid global reference is required even when public input uses relative ENU offsets. Local-only waypoint execution is unsupported by these mission endpoints.
 - Use one uploader per aircraft during a run. A changed plan ID, an unexpected item selection, or a MAVLink disconnect invalidates the active ROS mission.
 - Hardware needs a configured MAVLink link in addition to DDS. The [Pi setup](../setup/HITL-PI-SETUP.md) describes the native build and serial-link requirements. The [remote simulation guide](../setup/pi-desktop-sim.md#configure-the-mission-link) describes desktop-to-Pi routing.

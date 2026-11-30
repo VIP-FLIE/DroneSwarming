@@ -16,6 +16,10 @@ The orbit action limits can be configured with the `max_orbit_radius_m`, `max_or
 
 `mission_connection_url` configures the MAVLink mission connection and defaults to `udpin://0.0.0.0:14540`. Each vehicle requires its own connection endpoint and a matching `px4_system_id`; application namespaces do not configure MAVLink routing. Flight-disabled launches do not bind a MAVLink socket. See the [connection procedure](../../docs/architecture/PX4-ONBOARD-MISSIONS.md).
 
+`single_vehicle.launch.py` accepts the startup-only `px4_command_transport` argument. The default
+is `topic`. The `service` selection uses `<px4_topic_prefix>/vehicle_command` for PX4 commands.
+[PX4 command transports](../vehicle_control/README.md#px4-command-acknowledgments)
+
 ## Fleet observation launch
 
 Use a dedicated ROS domain in an isolated simulation environment. `fleet_observe.launch.py` loads

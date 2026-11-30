@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <future>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -19,6 +20,7 @@
 #include <px4_msgs/msg/vehicle_land_detected.hpp>
 #include <px4_msgs/msg/vehicle_local_position.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
+#include <px4_msgs/srv/vehicle_command.hpp>
 
 #include "swarm_geometry/geography.hpp"
 
@@ -41,6 +43,8 @@ constexpr std::uint8_t command_requester_component = 1;
 constexpr std::uint8_t autopilot_component = 1;
 using Px4Command = px4_msgs::msg::VehicleCommand;
 using Px4Acknowledgement = px4_msgs::msg::VehicleCommandAck;
+using Px4CommandService = px4_msgs::srv::VehicleCommand;
+using Px4CommandClient = rclcpp::Client<Px4CommandService>;
 constexpr std::array<std::uint32_t, 5> supported_commands{
   Px4Command::VEHICLE_CMD_COMPONENT_ARM_DISARM, Px4Command::VEHICLE_CMD_DO_SET_MODE,
   Px4Command::VEHICLE_CMD_NAV_LAND, Px4Command::VEHICLE_CMD_DO_ORBIT,
@@ -52,6 +56,7 @@ struct PendingCommand
   CommandExchange exchange;
   bool has_previous_send;
   std::optional<CommandAcknowledgement> acknowledgement;
+  std::optional<Px4CommandClient::FutureAndRequestId> service_request{};
 };
 
 bool fits_px4_float(const double value)
@@ -161,7 +166,7 @@ struct Px4Adapter::Implementation
   Implementation(
     rclcpp::Node & node, const std::string & prefix,
     const std::uint8_t configured_system_id, const Timeout configured_timeout,
-    const bool require_verified_identity)
+    const bool require_verified_identity, const Px4CommandTransport command_transport)
   : timeout(configured_timeout), slow_timeout(std::max(timeout, Timeout(slow_stream_timeout))),
     system_id(configured_system_id), require_verified_status_identity(require_verified_identity),
     logger(node.get_logger())
@@ -172,9 +177,6 @@ struct Px4Adapter::Implementation
       prefix + "/in/offboard_control_mode", setpoint_qos);
     setpoint_publisher = node.create_publisher<px4_msgs::msg::TrajectorySetpoint>(
       prefix + "/in/trajectory_setpoint", setpoint_qos);
-    command_publisher = node.create_publisher<px4_msgs::msg::VehicleCommand>(
-      prefix + "/in/vehicle_command", px4_command_qos());
-
     local_position_subscription = node.create_subscription<px4_msgs::msg::VehicleLocalPosition>(
       prefix + "/out/vehicle_local_position_v1", px4_stream_qos(),
       [this](const px4_msgs::msg::VehicleLocalPosition & message, const rclcpp::MessageInfo & info) {
@@ -243,7 +245,7 @@ struct Px4Adapter::Implementation
             system_id, message.system_id, message.component_id);
           if (identity == ControllerIdentity::Conflict) {
             status_identity_conflict = true;
-            pending_command.reset();
+            finish_pending_command();
             RCLCPP_ERROR(
               logger, "DDS controller identity conflict: expected system %u, received system %u "
               "component %u", static_cast<unsigned int>(system_id),
@@ -318,7 +320,13 @@ struct Px4Adapter::Implementation
         telemetry.battery_percentage = message.remaining * 100.0F;
       });
 
-    acknowledgement_subscription = node.create_subscription<px4_msgs::msg::VehicleCommandAck>(
+    if (command_transport == Px4CommandTransport::Service) {
+      command_client = node.create_client<Px4CommandService>(prefix + "/vehicle_command");
+      return;
+    }
+    command_publisher = node.create_publisher<Px4Command>(
+      prefix + "/in/vehicle_command", px4_command_qos());
+    acknowledgement_subscription = node.create_subscription<Px4Acknowledgement>(
       prefix + "/out/vehicle_command_ack",
       rclcpp::QoS(rclcpp::KeepLast(acknowledgement_history_depth)).best_effort().durability_volatile(),
       [this](const px4_msgs::msg::VehicleCommandAck & message, const rclcpp::MessageInfo & info) {
@@ -350,6 +358,13 @@ struct Px4Adapter::Implementation
       });
   }
 
+  /// Releases any outstanding client request when the adapter is destroyed.
+  ~Implementation()
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    finish_pending_command();
+  }
+
   /// Accepts ordered samples and requires paced status evidence to replace a connection epoch.
   bool accept(
     StreamHistory & history, TelemetryObservation & observation, const std::uint64_t timestamp_us,
@@ -376,7 +391,7 @@ struct Px4Adapter::Implementation
       }
       if (bound_status_publisher && *bound_status_publisher != incoming.publisher) {
         status_identity_conflict = true;
-        pending_command.reset();
+        finish_pending_command();
         RCLCPP_ERROR(logger, "DDS status publisher changed for the commissioned controller");
         return false;
       }
@@ -459,7 +474,7 @@ struct Px4Adapter::Implementation
     global_history = {};
     land_history = {};
     battery_history = {};
-    pending_command.reset();
+    finish_pending_command();
   }
 
   /// Evaluates all stream ages at one instant while holding the telemetry mutex.
@@ -596,8 +611,7 @@ struct Px4Adapter::Implementation
       current.in_transition_mode || current.connection_epoch != expected.connection_epoch ||
       current.navigation_state != expected.navigation_state || current.armed != expected.armed ||
       current.landed != expected.landed || current.local_frame_revision != expected.local_frame_revision ||
-      current.heading_revision != expected.heading_revision ||
-      command_publisher->get_subscription_count() == 0U)
+      current.heading_revision != expected.heading_revision || !is_command_transport_ready())
     {
       return std::nullopt;
     }
@@ -610,14 +624,73 @@ struct Px4Adapter::Implementation
         acknowledgement_deadline, transition_deadline, send_wall_time_ns,
         current.status_observation.source_timestamp_us, current.navigation_state, false},
       command_was_sent[command_index], std::nullopt};
-    command_was_sent[command_index] = true;
     try {
-      command_publisher->publish(message);
+      if (command_client) {
+        const Px4CommandClient::SharedRequest service_message =
+          std::make_shared<Px4CommandService::Request>();
+        service_message->request = message;
+        pending_command->service_request.emplace(command_client->async_send_request(service_message));
+      } else {
+        command_was_sent[command_index] = true;
+        command_publisher->publish(message);
+      }
     } catch (const rclcpp::exceptions::RCLError & error) {
       pending_command->exchange.publication_error = true;
-      RCLCPP_ERROR(rclcpp::get_logger("px4_adapter"), "PX4 command publication error: %s", error.what());
+      RCLCPP_ERROR(logger, "PX4 command send error: %s", error.what());
     }
     return pending_command->exchange;
+  }
+
+  /// Checks availability for the selected transport without waiting for discovery.
+  bool is_command_transport_ready() const
+  {
+    return command_client ? command_client->service_is_ready() :
+           command_publisher->get_subscription_count() != 0U;
+  }
+
+  /// Polls a request-correlated reply without waiting on the ROS executor.
+  void collect_service_reply()
+  {
+    if (!pending_command->service_request) {
+      return;
+    }
+    if (SteadyClock::now() >= pending_command->exchange.acknowledgement_deadline ||
+      telemetry.connection_epoch != pending_command->exchange.connection_epoch ||
+      status_history.candidate)
+    {
+      remove_service_request();
+      return;
+    }
+    if (pending_command->service_request->wait_for(std::chrono::seconds(0)) !=
+      std::future_status::ready)
+    {
+      return;
+    }
+    const Px4CommandClient::SharedResponse response = pending_command->service_request->get();
+    pending_command->service_request.reset();
+    const Px4Acknowledgement & reply = response->reply;
+    const bool matches_command = reply.command == pending_command->command &&
+      reply.target_system == command_requester_system &&
+      reply.target_component == command_requester_component;
+    pending_command->acknowledgement = CommandAcknowledgement{
+      matches_command ? acknowledgement_kind(reply.result) : CommandAcknowledgementKind::Unknown,
+      reply.result, reply.result_param1, reply.result_param2, !matches_command};
+  }
+
+  /// Releases Jazzy's pending response state while retaining the transition observation window.
+  void remove_service_request()
+  {
+    if (pending_command && pending_command->service_request) {
+      command_client->remove_pending_request(*pending_command->service_request);
+      pending_command->service_request.reset();
+    }
+  }
+
+  /// Retires the exchange after removing any pending response from the ROS client.
+  void finish_pending_command()
+  {
+    remove_service_request();
+    pending_command.reset();
   }
 
   /// Checks identity without relying on a topic reply or a recycled operation.
@@ -650,6 +723,7 @@ struct Px4Adapter::Implementation
   rclcpp::Publisher<px4_msgs::msg::OffboardControlMode>::SharedPtr offboard_mode_publisher;
   rclcpp::Publisher<px4_msgs::msg::TrajectorySetpoint>::SharedPtr setpoint_publisher;
   rclcpp::Publisher<px4_msgs::msg::VehicleCommand>::SharedPtr command_publisher;
+  Px4CommandClient::SharedPtr command_client;
   rclcpp::Subscription<px4_msgs::msg::VehicleLocalPosition>::SharedPtr local_position_subscription;
   rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr status_subscription;
   rclcpp::Subscription<px4_msgs::msg::VehicleLandDetected>::SharedPtr land_state_subscription;
@@ -660,10 +734,11 @@ struct Px4Adapter::Implementation
 
 Px4Adapter::Px4Adapter(
   rclcpp::Node & node, std::string topic_prefix, const std::uint8_t system_id,
-  const Timeout telemetry_timeout, const bool require_verified_identity)
+  const Timeout telemetry_timeout, const bool require_verified_identity,
+  const Px4CommandTransport command_transport)
 : implementation_(std::make_shared<Implementation>(
     node, normalize_px4_topic_prefix(topic_prefix), system_id, telemetry_timeout,
-    require_verified_identity))
+    require_verified_identity, command_transport))
 {
 }
 
@@ -726,15 +801,18 @@ std::optional<CommandAcknowledgement> Px4Adapter::command_acknowledgement(
   const CommandExchange & exchange) const
 {
   std::lock_guard<std::mutex> lock(implementation_->mutex);
-  return implementation_->owns_command(exchange) ? implementation_->pending_command->acknowledgement :
-         std::nullopt;
+  if (!implementation_->owns_command(exchange)) {
+    return std::nullopt;
+  }
+  implementation_->collect_service_reply();
+  return implementation_->pending_command->acknowledgement;
 }
 
 void Px4Adapter::finish_command(const CommandExchange & exchange)
 {
   std::lock_guard<std::mutex> lock(implementation_->mutex);
   if (implementation_->owns_command(exchange)) {
-    implementation_->pending_command.reset();
+    implementation_->finish_pending_command();
   }
 }
 

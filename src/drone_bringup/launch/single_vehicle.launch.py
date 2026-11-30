@@ -57,6 +57,12 @@ def generate_launch_description() -> LaunchDescription:
             'px4_topic_prefix', default_value='/fmu', description='PX4 DDS topic prefix'
         ),
         DeclareLaunchArgument(
+            'px4_command_transport',
+            default_value='topic',
+            choices=['topic', 'service'],
+            description='Startup-only PX4 command transport',
+        ),
+        DeclareLaunchArgument(
             'log_level',
             default_value='info',
             description='Runtime ROS log threshold for all application nodes',
@@ -124,6 +130,9 @@ def generate_launch_description() -> LaunchDescription:
             {
                 'mission_connection_url': LaunchConfiguration('mission_connection_url'),
                 'px4_topic_prefix': px4_topic_prefix,
+                'px4_command_transport': ParameterValue(
+                    LaunchConfiguration('px4_command_transport'), value_type=str
+                ),
                 'px4_system_id': ParameterValue(
                     LaunchConfiguration('px4_system_id'), value_type=int
                 ),

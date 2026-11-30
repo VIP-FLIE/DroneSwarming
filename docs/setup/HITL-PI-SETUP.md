@@ -184,7 +184,10 @@ ros2 topic info /fmu/in/vehicle_command --verbose
 ros2 topic info /fmu/out/vehicle_command_ack --verbose
 ```
 
-The firmware command service requires separate transport qualification. [PX4 command exchanges](../implementation/03-px4-command-transactions.md)
+Record the startup value of `px4_command_transport`. It defaults to `topic`. For a separately
+qualified service deployment, record discovery of `<px4_topic_prefix>/vehicle_command` with
+`ros2 service list -t` while flight commands are disabled.
+[PX4 command exchanges](../implementation/03-px4-command-transactions.md)
 
 ## Record the aircraft deployment
 

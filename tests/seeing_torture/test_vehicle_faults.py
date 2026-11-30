@@ -12,7 +12,7 @@ from itertools import pairwise
 
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import Point
-from px4_msgs.msg import VehicleCommand, VehicleLocalPosition, VehicleStatus
+from px4_msgs.msg import VehicleCommand, VehicleCommandAck, VehicleLocalPosition, VehicleStatus
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rosgraph_msgs.msg import Clock
 from swarm_interfaces.action import FollowTrajectory, Land, NavigateTo, OrbitPoint, Takeoff
@@ -278,6 +278,39 @@ class VehicleFaults(unittest.TestCase):
         self.assertFalse(self.harness.heartbeats)
         self.assertFalse(self.harness.setpoints)
         self.assertEqual(self.harness.commands[0].command, VehicleCommand.VEHICLE_CMD_NAV_LAND)
+
+    def test_service_command_exchange_confirms_native_landing(self) -> None:
+        """Confirm native landing through service replies and independent PX4 status."""
+        source = self.harness.vehicle_control(
+            capability_profile='native', command_transport='service'
+        )
+        landing = self.harness.client(Land, 'vehicle_control/land')
+        handle = self.harness.send(landing, Land.Goal(timeout_sec=3.0))
+        self.assertTrue(handle.accepted)
+        result = self.harness.result(handle)
+        self.assertEqual(result.status, GoalStatus.STATUS_SUCCEEDED)
+        self.assertTrue(result.result.landed)
+        self.assertEqual(source.service_request_count, 3)
+        self.assertEqual(len(self.harness.commands), source.service_request_count)
+        self.assertFalse(self.harness.setpoints)
+
+    def test_service_command_exchange_reports_denial_without_retry(self) -> None:
+        """Preserve a matched rejection and the previous physical state."""
+        source = self.harness.vehicle_control(
+            capability_profile='native', command_transport='service'
+        )
+        with self.harness.lock:
+            source.acknowledgement_result = VehicleCommandAck.VEHICLE_CMD_RESULT_DENIED
+            source.apply_command_transitions = False
+        landing = self.harness.client(Land, 'vehicle_control/land')
+        handle = self.harness.send(landing, Land.Goal(timeout_sec=3.0))
+        self.assertTrue(handle.accepted)
+        result = self.harness.result(handle)
+        self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assertIn('was rejected', result.result.message)
+        self.assertFalse(result.result.landed)
+        self.assertEqual(source.service_request_count, 1)
+        self.assertEqual(len(self.harness.commands), 1)
 
     def test_command_exchange_confirms_landing_without_acknowledgments(self) -> None:
         """Use post-send PX4 state to reconcile landing, disarm, and Hold."""

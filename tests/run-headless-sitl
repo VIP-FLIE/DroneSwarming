@@ -10,15 +10,21 @@ if [[ ! -d /artifacts || "${ROS_DOMAIN_ID:-}" != 41 ]]; then
     exit 2
 fi
 case_id="${1:-FT-01}"
-if (($# > 1)) || [[ ! "$case_id" =~ ^(FT-0[0-7]|RECOVERY-0[1-6])$ ]]; then
-    printf 'Expected one FT-00..FT-07 or RECOVERY-01..RECOVERY-06 case.\n' >&2
+command_transport="${2:-topic}"
+if (($# > 2)) || [[ ! "$case_id" =~ ^(FT-0[0-7]|RECOVERY-0[1-6])$ ||
+    ! "$command_transport" =~ ^(topic|service)$ ||
+    ( "$case_id" == RECOVERY-* && "$command_transport" != topic ) ]]; then
+    printf 'Expected one flight or recovery case and an optional PX4 command transport.\n' >&2
     exit 2
 fi
 profile=offboard_simulation
 if [[ "$case_id" == FT-01 || "$case_id" == RECOVERY-* ]]; then
     profile=native
 fi
-application_arguments=(enable_flight_commands:=true "flight_capability_profile:=$profile")
+application_arguments=(
+    enable_flight_commands:=true "flight_capability_profile:=$profile"
+    "px4_command_transport:=$command_transport"
+)
 if [[ "$profile" == offboard_simulation ]]; then
     supervisor_directory="$(mktemp -d /tmp/drone-headless-supervisor.XXXXXX)"
     application_arguments+=("local_supervisor_socket:=$supervisor_directory/lease.sock")
@@ -127,6 +133,19 @@ start gcs-heartbeat python3 "$test_workspace/tests/gcs_heartbeat.py"
 start px4 "$test_workspace/scripts/px4-sitl" --daemon
 start application ros2 launch drone_bringup single_vehicle.launch.py "${application_arguments[@]}"
 start telemetry ros2 bag record -o "$DRONE_RUN_DIR/vehicle-state-bag" --topics /vehicle_state
+
+if [[ "$command_transport" == service ]]; then
+    discovery_deadline=$((SECONDS + 30))
+    while ! timeout 5s ros2 service list -t > "$DRONE_RUN_DIR/console/services.log" 2>&1 ||
+        ! grep -Fqx '/fmu/vehicle_command [px4_msgs/srv/VehicleCommand]' "$DRONE_RUN_DIR/console/services.log"
+    do
+        if ((SECONDS >= discovery_deadline)); then
+            printf 'PX4 VehicleCommand service discovery timed out.\n' >&2
+            exit 2
+        fi
+        sleep 0.2
+    done
+fi
 
 printf 'Headless %s run: %s\n' "$case_id" "$DRONE_RUN_ID"
 timeout --signal=TERM --kill-after=10s 270s "$test_workspace/scripts/test-flights" --case "$case_id" \

@@ -31,6 +31,7 @@ from px4_msgs.msg import (
     VehicleLocalPosition,
     VehicleStatus,
 )
+from px4_msgs.srv import VehicleCommand as VehicleCommandService
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
@@ -399,7 +400,7 @@ class Harness:
         wait_for(lambda: source.publications >= STARTUP_STATE_PUBLICATIONS)
         return source
 
-    def vehicle_control(
+    def vehicle_control(  # noqa: PLR0913
         self,
         *,
         enabled: bool = True,
@@ -407,9 +408,12 @@ class Harness:
         starts_in_offboard: bool = False,
         capability_profile: str = 'offboard_simulation',
         direct_supervision: bool = True,
+        command_transport: str = 'topic',
     ) -> Px4Source:
         """Enable commands only against synthetic PX4 inside the networkless container."""
-        source = Px4Source(self, starts_in_offboard=starts_in_offboard)
+        source = Px4Source(
+            self, starts_in_offboard=starts_in_offboard, command_transport=command_transport
+        )
         self.launch(
             'vehicle_control',
             {
@@ -418,6 +422,7 @@ class Harness:
                 'use_sim_time': str(use_sim_time).lower(),
                 'local_supervisor_socket': str(self.supervisor_socket),
                 'px4_topic_prefix': PX4_PREFIX,
+                'px4_command_transport': command_transport,
                 'mission_connection_url': 'udpin://127.0.0.1:14683',
                 'telemetry_timeout_sec': '0.3',
                 'command_ack_timeout_sec': '0.15',
@@ -574,7 +579,9 @@ class StateSource:
 class Px4Source:
     """Inject PX4 topics and observe commands without PX4, Gazebo, or MAVLink peers."""
 
-    def __init__(self, harness: Harness, *, starts_in_offboard: bool) -> None:
+    def __init__(
+        self, harness: Harness, *, starts_in_offboard: bool, command_transport: str
+    ) -> None:
         """Create synthetic telemetry publishers and actual PX4-command observers."""
         self.harness = harness
         self.local = VehicleLocalPosition(
@@ -618,6 +625,8 @@ class Px4Source:
         self.apply_command_transitions = True
         self.apply_unacknowledged_commands = False
         self.acknowledgement_target = 255
+        self.acknowledgement_result = VehicleCommandAck.VEHICLE_CMD_RESULT_ACCEPTED
+        self.service_request_count = 0
         self.advance_timestamps = True
         qos = QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
@@ -668,6 +677,16 @@ class Px4Source:
             self.command,
             volatile_qos,
             callback_group=harness.group,
+        )
+        self.command_service = (
+            harness.node.create_service(
+                VehicleCommandService,
+                f'{PX4_PREFIX}/vehicle_command',
+                self.handle_command_request,
+                callback_group=harness.group,
+            )
+            if command_transport == 'service'
+            else None
         )
         self.state_subscription = harness.node.create_subscription(
             VehicleState,
@@ -726,6 +745,23 @@ class Px4Source:
             self.harness.record('vehicle_state', message)
 
     def command(self, message: VehicleCommand) -> None:
+        """Publish the optional acknowledgment on the topic backend."""
+        reply = self.apply_command(message)
+        if reply is not None:
+            self.acknowledgement_publisher.publish(reply)
+
+    def handle_command_request(
+        self, request: VehicleCommandService.Request, response: VehicleCommandService.Response
+    ) -> VehicleCommandService.Response:
+        """Reply to the current synthetic command service request."""
+        with self.harness.lock:
+            self.service_request_count += 1
+            reply = self.apply_command(request.request)
+        if reply is not None:
+            response.reply = reply
+        return response
+
+    def apply_command(self, message: VehicleCommand) -> VehicleCommandAck | None:
         """Apply the configured acknowledgment and vehicle-state behavior independently."""
         with self.harness.lock:
             self.harness.commands.append(copy.deepcopy(message))
@@ -734,19 +770,20 @@ class Px4Source:
                 message.command == VehicleCommand.VEHICLE_CMD_DO_ORBIT
                 and not self.acknowledge_orbit
             )
-            if should_acknowledge:
-                self.acknowledgement_publisher.publish(
-                    VehicleCommandAck(
-                        command=message.command,
-                        result=VehicleCommandAck.VEHICLE_CMD_RESULT_ACCEPTED,
-                        target_system=self.acknowledgement_target,
-                        target_component=1,
-                    )
+            reply = (
+                VehicleCommandAck(
+                    command=message.command,
+                    result=self.acknowledgement_result,
+                    target_system=self.acknowledgement_target,
+                    target_component=1,
                 )
+                if should_acknowledge
+                else None
+            )
             if not self.apply_command_transitions or (
                 not should_acknowledge and not self.apply_unacknowledged_commands
             ):
-                return
+                return reply
             if message.command == VehicleCommand.VEHICLE_CMD_DO_SET_MODE:
                 self.status.nav_state = (
                     VehicleStatus.NAVIGATION_STATE_OFFBOARD
@@ -764,6 +801,7 @@ class Px4Source:
                 self.land.landed = True
             elif message.command == VehicleCommand.VEHICLE_CMD_DO_ORBIT:
                 self.status.nav_state = VehicleStatus.NAVIGATION_STATE_ORBIT
+            return reply
 
 
 class ControlledAction:

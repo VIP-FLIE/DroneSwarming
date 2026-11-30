@@ -31,8 +31,14 @@ The controller finishes a sent command using status published after its send bou
 supplies diagnostic evidence of rejection, progress, or acceptance. The topic protocol provides no
 per-request identifier. Repeated command enums and missing DDS source timestamps make an acknowledgment
 ambiguous. A lost or ambiguous acknowledgment can still be reconciled through an independent status
-transition. The controller attempts each transition once. The firmware service remains disabled pending
-transport qualification on the pinned deployment.
+transition. The controller attempts each transition once.
+
+The startup parameter `px4_command_transport:=service` selects the asynchronous ROS transport at
+`<px4_topic_prefix>/vehicle_command`. The adapter tracks one request with its client request identity.
+The receive path validates the command enum and requester address. The adapter removes an expired or
+canceled request from the pending Jazzy client state. The controller continues to require independent
+post-send status in the original connection epoch. The command topic remains the default pending
+deployment parity and hardware qualification.
 
 ### Native SITL verification
 
@@ -42,6 +48,21 @@ networking, and the `vip_windy` world. PX4 checks and failsafes remained enabled
 arming, Auto Mission entry, and disarm. PX4 completed all four waypoints within 0.5 m, landed, and
 disarmed. All 588 logged vehicle-state rows recorded zero Offboard setpoint publications.
 Evidence is under `run-logs/qualification/native-ft01-1494e87/`.
+
+### Service transport verification
+
+The opt-in service checkpoint passed the Linux amd64 package checks and five synthetic command-exchange
+cases. The pinned isolated simulator exposed `/fmu/vehicle_command` as
+`px4_msgs/srv/VehicleCommand`. FT-01 with the service selected confirmed arming, Auto Mission entry,
+all four waypoints within 0.5 m, touchdown, and disarm. The flight telemetry recorded zero Offboard
+publications.
+
+```bash
+./scripts/test-workspace sitl --case FT-01 --command-transport service
+```
+
+Service routing across multiple PX4 controllers, Pi arm64 and bench transport qualification, and
+macOS arm64 simulation remain open. The topic transport remains the startup default.
 
 ## Implementation
 
