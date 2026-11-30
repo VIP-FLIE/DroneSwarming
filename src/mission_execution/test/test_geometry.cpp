@@ -220,6 +220,48 @@ TEST(MissionTiming, BoundsEffectiveTimeoutAndComposedDuration)
     mission_execution::mission_budget(257U, 30.0, 30.0, 10.0, 10000.0), std::invalid_argument);
 }
 
+TEST(StandaloneFlightLimits, RejectsClimbAboveTheVehicleEnvelope)
+{
+  using mission_execution::is_standalone_takeoff_climb_valid;
+  EXPECT_TRUE(is_standalone_takeoff_climb_valid(120.0F));
+  EXPECT_FALSE(is_standalone_takeoff_climb_valid(
+    std::nextafter(120.0F, std::numeric_limits<float>::infinity())));
+  EXPECT_FALSE(is_standalone_takeoff_climb_valid(0.0F));
+  EXPECT_FALSE(is_standalone_takeoff_climb_valid(std::numeric_limits<float>::quiet_NaN()));
+}
+
+TEST(StandaloneFlightLimits, AppliesEffectiveOrbitBoundsBeforeDispatch)
+{
+  using mission_execution::are_standalone_orbit_bounds_valid;
+  swarm_interfaces::action::OrbitPoint::Goal goal{};
+  goal.radius_m = 20.0F;
+  goal.tangential_speed_mps = 3.0F;
+  goal.timeout_sec = 3600.0F;
+  const mission_execution::MissionLimits limits{};
+  EXPECT_TRUE(are_standalone_orbit_bounds_valid(goal, limits));
+
+  swarm_interfaces::action::OrbitPoint::Goal invalid = goal;
+  invalid.radius_m = std::nextafter(goal.radius_m, std::numeric_limits<float>::infinity());
+  EXPECT_FALSE(are_standalone_orbit_bounds_valid(invalid, limits));
+  invalid = goal;
+  invalid.tangential_speed_mps = std::nextafter(
+    goal.tangential_speed_mps, std::numeric_limits<float>::infinity());
+  EXPECT_FALSE(are_standalone_orbit_bounds_valid(invalid, limits));
+  invalid = goal;
+  invalid.timeout_sec = std::nextafter(goal.timeout_sec, std::numeric_limits<float>::infinity());
+  EXPECT_FALSE(are_standalone_orbit_bounds_valid(invalid, limits));
+  invalid = goal;
+  invalid.center_position.x = limits.maximum_orbit_center_distance_m + 1.0;
+  EXPECT_FALSE(are_standalone_orbit_bounds_valid(invalid, limits));
+  invalid = goal;
+  invalid.radius_m = 1.0F;
+  EXPECT_FALSE(are_standalone_orbit_bounds_valid(invalid, limits));
+
+  mission_execution::MissionLimits stricter = limits;
+  stricter.maximum_orbit_radius_m = 5.0;
+  EXPECT_FALSE(are_standalone_orbit_bounds_valid(goal, stricter));
+}
+
 TEST(MissionTiming, RejectsUnsupportedSecondsBeforeClockScalingOrAddition)
 {
   using Clock = std::chrono::steady_clock;

@@ -7,6 +7,7 @@
 #include <geometry_msgs/msg/point.hpp>
 #include <swarm_interfaces/action/execute_waypoint_mission.hpp>
 #include <swarm_interfaces/action/navigate_to.hpp>
+#include <swarm_interfaces/action/orbit_point.hpp>
 #include <swarm_interfaces/msg/vehicle_state.hpp>
 
 namespace mission_execution
@@ -24,6 +25,12 @@ struct MissionLimits
 
 /// Rejects invalid startup bounds before registering any flight endpoints.
 void validate_mission_limits(const MissionLimits & limits);
+
+/// Checks the standalone Takeoff climb against the controller's hard limit.
+bool is_standalone_takeoff_climb_valid(float altitude_m);
+/// Checks the configured local envelope and timing bounds for a standalone orbit.
+bool are_standalone_orbit_bounds_valid(
+  const swarm_interfaces::action::OrbitPoint::Goal & goal, const MissionLimits & limits);
 
 /// Effective per-item timeout and upper budget for normal mission stages.
 struct MissionBudget
