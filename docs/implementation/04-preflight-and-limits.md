@@ -113,3 +113,19 @@ At clean `9978f39`, the scoped package verdict and all five focused synthetic ca
 The composed-duration case rejected a valid native prefix and valid orbit and landing tail before
 any child at both public entry points. Actual native FT-01 passed, including all four waypoint
 visits and disarm. Evidence is under `run-logs/qualification/mission-deadlines-9978f39/`.
+
+## Effective limits
+
+| Limit | Launch default | Hard limit | Zero | Consumers and phase |
+| --- | ---: | ---: | --- | --- |
+| Native route vertical displacement | 30 m | 120 m | Invalid | Planner resolution, executor preflight, and controller admission and final pre-upload validation |
+| Native route horizontal displacement | 100 m | 1,000 m | Invalid | Planner, executor, and controller check fixed points against the captured launch. Planner and executor also check orbit sweep. |
+| Orbit radius | 20 m maximum | Commissioned range starts at 1 m and caps at 1,000 m | Invalid | Planner and executor before dispatch, controller before entry |
+| Orbit speed and acceleration | 3 m/s speed maximum | 10 m/s speed maximum and acceleration strictly below 2 m/s² | Invalid speed | Planner and executor before dispatch, controller before entry |
+| Orbit center from estimator origin | 100 m | 1,000 m | Invalid | Planner estimate and executor's live orbit handoff. Controller rechecks direct local input. |
+| Native waypoint timeout | 30 s | 600 s | Public zero resolves to the configured positive value | Executor preflight and native controller progress tracking |
+| Composed normal mission duration | 3,600 s | 3,600 s | Invalid | Executor preparation, dispatch, result and handoff deadline |
+
+Direct vehicle-control nodes without a launch override use the native route hard limits. The
+standard launch supplies the same vertical and horizontal bounds to all three nodes. PX4's
+independent mission feasibility, arming and fence checks remain active.

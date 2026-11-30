@@ -58,6 +58,9 @@ class PlanningLimits:
         )
         if any(not math.isfinite(value) or not 0.0 < value <= maximum for value, maximum in limits):
             raise ValueError('invalid planner altitude, distance, radius, or speed limit')
+        if self.maximum_orbit_radius_m < MINIMUM_ORBIT_RADIUS_M:
+            message = 'orbit radius limit must be at least 1 m'
+            raise ValueError(message)
 
 
 @dataclass(frozen=True)

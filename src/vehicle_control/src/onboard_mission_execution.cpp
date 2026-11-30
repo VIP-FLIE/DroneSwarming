@@ -86,7 +86,8 @@ void VehicleControlNode::execute_onboard_mission(
     {
       throw std::runtime_error("Onboard mission requires fresh landed, disarmed telemetry outside Auto Mission");
     }
-    const OnboardPlan plan = build_onboard_plan(*goal, reference, default_position_tolerance_m_);
+    const OnboardPlan plan = build_onboard_plan(
+      *goal, reference, default_position_tolerance_m_, onboard_limits_);
     const std::uint32_t plan_id = onboard_mission_->upload(plan, is_cancelled);
     const VehicleTelemetry after_upload = px4_adapter_->telemetry();
     const std::optional<GlobalPosition> after_upload_global = after_upload.geographic_position;

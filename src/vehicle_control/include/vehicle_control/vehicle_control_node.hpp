@@ -175,6 +175,7 @@ private:
 
   std::shared_ptr<Px4Adapter> px4_adapter_;
   std::unique_ptr<OnboardMission> onboard_mission_;
+  OnboardLimits onboard_limits_;
   swarm_interfaces::FlightCapabilities flight_capabilities_;
   bool require_explicit_landing_{false};
   bool require_verified_px4_identity_{false};
