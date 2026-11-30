@@ -4,12 +4,15 @@
 import math
 import re
 from dataclasses import dataclass
+from struct import Struct
 from typing import Literal, cast
 
 from swarm_geometry.geography import POSITION_COMPARISON_TOLERANCE_M
 
 from .flight_plan import (
     MAXIMUM_ACCEPTANCE_RADIUS_M,
+    MAXIMUM_ORBIT_SPEED_M_S,
+    MINIMUM_ORBIT_RADIUS_M,
     CircleOrbit,
     JsonValue,
     object_fields,
@@ -29,6 +32,7 @@ MAXIMUM_ORBIT_TIMEOUT_SEC: float = 600.0
 MINIMUM_ORBIT_TIMEOUT_SEC: float = 60.0
 ORBIT_APPROACH_MARGIN_SEC: float = 30.0
 MAXIMUM_ORBIT_ACCELERATION_MPS2: float = 2.0
+ROS_FLOAT32 = Struct('!f')
 VEHICLE_ID_PATTERN: re.Pattern[str] = re.compile(r'[A-Za-z][A-Za-z0-9_-]{0,63}\Z')
 Frame = Literal['local_enu', 'relative_enu', 'relative_body', 'shared_enu', 'wgs84']
 
@@ -49,7 +53,7 @@ class PlanningLimits:
             (self.maximum_altitude_m, HARD_MAXIMUM_ALTITUDE_M),
             (self.maximum_distance_m, HARD_MAXIMUM_DISTANCE_M),
             (self.maximum_orbit_radius_m, HARD_MAXIMUM_DISTANCE_M),
-            (self.maximum_orbit_speed_mps, 10.0),
+            (self.maximum_orbit_speed_mps, MAXIMUM_ORBIT_SPEED_M_S),
             (self.maximum_orbit_center_distance_m, HARD_MAXIMUM_DISTANCE_M),
         )
         if any(not math.isfinite(value) or not 0.0 < value <= maximum for value, maximum in limits):
@@ -120,6 +124,18 @@ def geographic_pair(value: JsonValue, altitude_amsl_m: float) -> GeographicOrigi
         finite_number(value[1], 'longitude_deg'),
         altitude_amsl_m,
     )
+
+
+def _encode_positive_float32(
+    value: float, field: str, maximum: float, minimum: float = 0.0
+) -> float:
+    """Validate a required positive ROS scalar before and after binary32 encoding."""
+    if not 0.0 < value <= maximum or value < minimum:
+        raise ValueError(f'{field} must be positive and within [{minimum:g}, {maximum:g}]')
+    encoded: float = ROS_FLOAT32.unpack(ROS_FLOAT32.pack(value))[0]
+    if not 0.0 < encoded <= maximum or encoded < minimum:
+        raise ValueError(f'{field} encodes outside the positive ROS float32 bounds')
+    return encoded
 
 
 def project_path(
@@ -304,10 +320,16 @@ def compile_plan(
     takeoff_climb_m: float = intent.takeoff_altitude_m
     if intent.frame == 'local_enu':
         takeoff_climb_m -= start.up_m
-    if not 0.0 < takeoff_climb_m <= limits.maximum_altitude_m:
-        raise ValueError('takeoff climb exceeds the configured altitude limit')
+    takeoff_climb_m = _encode_positive_float32(
+        takeoff_climb_m, 'takeoff climb (m)', limits.maximum_altitude_m
+    )
+    if starting_global.altitude_amsl_m + takeoff_climb_m <= starting_global.altitude_amsl_m:
+        raise ValueError('takeoff climb (m) does not increase the AMSL altitude')
+    acceptance_radius_m: float = _encode_positive_float32(
+        intent.acceptance_radius_m, 'waypoint acceptance radius (m)', MAXIMUM_ACCEPTANCE_RADIUS_M
+    )
 
-    def destination(point: Point) -> GeographicOrigin:
+    def destination(point: Point, stage: str) -> GeographicOrigin:
         """Resolve shared-map geometry or one captured relative position and heading."""
         if intent.origin is not None:
             height_m: float = 0.0 if intent.frame == 'wgs84' else intent.takeoff_altitude_m
@@ -318,7 +340,7 @@ def compile_plan(
             return enu_to_geographic(*point, intent.takeoff_altitude_m, start.reference)
         east_m, north_m = point
         if math.hypot(east_m, north_m) > limits.maximum_distance_m:
-            raise ValueError('path exceeds the configured horizontal distance from mission start')
+            raise ValueError(f'{stage} exceeds the configured horizontal distance from mission start')
         if intent.frame == 'relative_body' and start.yaw_rad is not None:
             east_m, north_m = (
                 math.cos(start.yaw_rad) * point.east_m - math.sin(start.yaw_rad) * point.north_m,
@@ -326,53 +348,69 @@ def compile_plan(
             )
         return enu_to_geographic(east_m, north_m, intent.takeoff_altitude_m, starting_global)
 
-    def validate_destination(position: GeographicOrigin, radius_m: float = 0.0) -> None:
+    def validate_destination(
+        position: GeographicOrigin, stage: str, radius_m: float = 0.0
+    ) -> None:
         """Bound geographic destinations in meters about the captured launch position."""
         east_m, north_m, up_m = geographic_to_enu(position, starting_global)
         if (
             math.hypot(east_m, north_m) + radius_m
             > limits.maximum_distance_m + POSITION_COMPARISON_TOLERANCE_M
         ):
-            raise ValueError('path exceeds the configured horizontal distance from mission start')
+            raise ValueError(f'{stage} exceeds the configured horizontal distance from mission start')
         if not 0.0 < up_m <= limits.maximum_altitude_m + POSITION_COMPARISON_TOLERANCE_M:
             raise ValueError(
-                'path altitude must be above mission start and within the configured limit'
+                f'{stage} altitude must be above mission start and within the configured limit'
             )
 
     positions: tuple[GeographicOrigin, ...] = (
         intent.geographic_waypoints
         if intent.geographic_waypoints is not None
-        else tuple(destination(point) for point in intent.waypoints)
+        else tuple(
+            destination(point, f'waypoint {index}')
+            for index, point in enumerate(intent.waypoints, start=1)
+        )
     )
-    for position in positions:
-        validate_destination(position)
+    for index, position in enumerate(positions, start=1):
+        validate_destination(position, f'waypoint {index}')
     if intent.orbit is None:
-        return MissionInstructions(takeoff_climb_m, positions, intent.acceptance_radius_m, None)
+        return MissionInstructions(takeoff_climb_m, positions, acceptance_radius_m, None)
     orbit: CircleOrbit = intent.orbit
-    center: GeographicOrigin = destination(orbit.center)
-    validate_destination(center, orbit.radius_m)
-    if start.reference is not None:
-        center_east_m, center_north_m, _ = geographic_to_enu(center, start.reference)
-        if (
-            math.hypot(center_east_m, center_north_m)
-            > limits.maximum_orbit_center_distance_m + POSITION_COMPARISON_TOLERANCE_M
-        ):
-            raise ValueError('orbit center exceeds the vehicle-control local-origin distance limit')
+    radius_m: float = _encode_positive_float32(
+        orbit.radius_m, 'orbit radius (m)', limits.maximum_orbit_radius_m, MINIMUM_ORBIT_RADIUS_M
+    )
+    speed_mps: float = _encode_positive_float32(
+        orbit.speed_m_s, 'orbit speed (m/s)', limits.maximum_orbit_speed_mps
+    )
+    center: GeographicOrigin = destination(orbit.center, 'orbit center')
+    validate_destination(center, 'orbit sweep', max(orbit.radius_m, radius_m))
+    if start.reference is None:
+        raise ValueError('orbit center requires a valid estimator geographic reference')
+    center_east_m, center_north_m, _ = geographic_to_enu(center, start.reference)
     if (
-        orbit.radius_m > limits.maximum_orbit_radius_m
-        or orbit.speed_m_s > limits.maximum_orbit_speed_mps
-        or orbit.speed_m_s**2 / orbit.radius_m >= MAXIMUM_ORBIT_ACCELERATION_MPS2
+        math.hypot(center_east_m, center_north_m)
+        > limits.maximum_orbit_center_distance_m + POSITION_COMPARISON_TOLERANCE_M
     ):
-        raise ValueError('orbit exceeds configured radius, speed, or acceleration limits')
-    timeout_sec: float = math.tau * orbit.radius_m / orbit.speed_m_s + ORBIT_APPROACH_MARGIN_SEC
-    if not math.isfinite(timeout_sec) or timeout_sec > MAXIMUM_ORBIT_TIMEOUT_SEC:
-        raise ValueError('orbit duration exceeds the 600 second planning limit')
+        raise ValueError('orbit center exceeds the vehicle-control local-origin distance limit')
+    if (
+        orbit.speed_m_s**2 / orbit.radius_m >= MAXIMUM_ORBIT_ACCELERATION_MPS2
+        or speed_mps**2 / radius_m >= MAXIMUM_ORBIT_ACCELERATION_MPS2
+    ):
+        raise ValueError('orbit acceleration must be below 2 m/s^2')
+    revolution_sec: float = max(
+        math.tau * orbit.radius_m / orbit.speed_m_s, math.tau * radius_m / speed_mps
+    )
+    timeout_sec: float = _encode_positive_float32(
+        max(MINIMUM_ORBIT_TIMEOUT_SEC, revolution_sec + ORBIT_APPROACH_MARGIN_SEC),
+        'orbit duration (s)',
+        MAXIMUM_ORBIT_TIMEOUT_SEC,
+    )
     return MissionInstructions(
         takeoff_climb_m,
         positions,
-        intent.acceptance_radius_m,
+        acceptance_radius_m,
         center,
-        orbit.radius_m,
-        orbit.speed_m_s,
-        max(MINIMUM_ORBIT_TIMEOUT_SEC, timeout_sec),
+        radius_m,
+        speed_mps,
+        timeout_sec,
     )

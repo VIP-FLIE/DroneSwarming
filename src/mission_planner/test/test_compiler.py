@@ -2,6 +2,7 @@
 
 import json
 import math
+from struct import Struct
 
 import pytest
 from mission_planner.compiler import (
@@ -226,7 +227,7 @@ def test_invalid_assignment_values_are_rejected(change: dict[str, JsonValue]) ->
 def test_entire_route_is_bounded_before_takeoff() -> None:
     mission = assignment()
     mission['path'] = {'type': 'waypoints', 'points': [[1, 0], [101, 0]]}
-    with pytest.raises(ValueError, match='horizontal distance'):
+    with pytest.raises(ValueError, match='waypoint 2.*horizontal distance'):
         compile_plan(document(mission), 'uav_1', start())
     with pytest.raises(ValueError):
         PlanningLimits(maximum_distance_m=HARD_MAXIMUM_DISTANCE_M + 1)
@@ -253,7 +254,7 @@ def test_circle_limits_include_radius_and_timing() -> None:
         'type': 'circle',
         'center': [0, 0],
         'radius_m': 5,
-        'speed_m_s': 1e-300,
+        'speed_m_s': 0.01,
     }
     with pytest.raises(ValueError, match='duration'):
         compile_plan(document(mission), 'uav_1', start())
@@ -264,6 +265,14 @@ def test_circle_obeys_local_backend_limit_before_takeoff() -> None:
     mission['path'] = {'type': 'circle', 'center': [2, 0], 'radius_m': 5}
     with pytest.raises(ValueError, match='vehicle-control local-origin'):
         compile_plan(document(mission), 'uav_1', start(99))
+
+
+def test_circle_requires_estimator_reference_even_with_geographic_position() -> None:
+    mission = assignment()
+    mission['path'] = {'type': 'circle', 'center': [2, 0], 'radius_m': 5}
+    starting_position = StartingPosition(0, 0, 0, geographic_position=REFERENCE)
+    with pytest.raises(ValueError, match='orbit center.*estimator geographic reference'):
+        compile_plan(document(mission), 'uav_1', starting_position)
 
 
 def test_unselected_remote_route_does_not_use_this_vehicles_flight_envelope() -> None:
@@ -287,4 +296,58 @@ def test_exact_metric_boundary_survives_geographic_projection(point: list[float]
     assert len(compile_plan(document(mission), 'uav_1', start()).waypoint_positions) == 1
     mission['path'] = {'type': 'waypoints', 'points': [[100.0001, 0]]}
     with pytest.raises(ValueError, match='horizontal distance'):
+        compile_plan(document(mission), 'uav_1', start())
+
+
+@pytest.mark.parametrize(
+    'field,diagnostic',
+    [
+        ('takeoff_altitude_m', 'takeoff climb'),
+        ('waypoint_acceptance_radius_m', 'waypoint acceptance radius'),
+    ],
+)
+def test_required_positive_scalars_cannot_encode_as_zero(field: str, diagnostic: str) -> None:
+    mission = assignment() | {field: 1e-50}
+    with pytest.raises(ValueError, match=f'{diagnostic}.*float32'):
+        compile_plan(document(mission), 'uav_1', start())
+
+
+def test_legacy_climb_underflow_rejects_before_response() -> None:
+    mission: dict[str, JsonValue] = {
+        'version': 1,
+        'frame_id': 'local_enu',
+        'takeoff_altitude_m': 1e-50,
+        'waypoint_acceptance_radius_m': 0.5,
+        'path': {'type': 'waypoints', 'points': [[2, 0]]},
+    }
+    with pytest.raises(ValueError, match='takeoff climb.*float32'):
+        compile_plan(json.dumps(mission), 'uav_1', start())
+
+
+def test_explicit_values_preserve_float32_and_geographic_precision() -> None:
+    positive_subnormal: float = 2.0**-149
+    mission = assignment() | {
+        'takeoff_altitude_m': 3.1,
+        'waypoint_acceptance_radius_m': positive_subnormal,
+    }
+    plan = compile_plan(document(mission), 'uav_1', start())
+    float32 = Struct('!f')
+    assert plan.takeoff_altitude_m == float32.unpack(float32.pack(3.1))[0]
+    assert plan.position_tolerance_m == positive_subnormal
+    assert plan.waypoint_positions[0].altitude_amsl_m == 503.1
+
+
+def test_encoded_scalar_cannot_exceed_stricter_altitude_limit() -> None:
+    limit_m: float = 1.00000006
+    mission = assignment() | {'takeoff_altitude_m': limit_m}
+    with pytest.raises(ValueError, match='takeoff climb.*float32'):
+        compile_plan(
+            document(mission), 'uav_1', start(), PlanningLimits(maximum_altitude_m=limit_m)
+        )
+
+
+def test_orbit_speed_that_rounds_to_zero_is_rejected() -> None:
+    mission = assignment()
+    mission['path'] = {'type': 'circle', 'center': [0, 0], 'radius_m': 5, 'speed_m_s': 1e-300}
+    with pytest.raises(ValueError, match='orbit speed.*float32'):
         compile_plan(document(mission), 'uav_1', start())

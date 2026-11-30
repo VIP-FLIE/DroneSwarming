@@ -1,6 +1,9 @@
 // Copyright 2026 DroneSwarming maintainers.
 #pragma once
 
+#include <chrono>
+#include <cstddef>
+#include <optional>
 #include <geometry_msgs/msg/point.hpp>
 #include <swarm_interfaces/action/execute_waypoint_mission.hpp>
 #include <swarm_interfaces/action/navigate_to.hpp>
@@ -8,6 +11,23 @@
 
 namespace mission_execution
 {
+
+/// Startup envelope for the resolved route and optional orbit.
+struct MissionLimits
+{
+  double maximum_altitude_m{30.0};
+  double maximum_distance_m{100.0};
+  double maximum_orbit_radius_m{20.0};
+  double maximum_orbit_speed_mps{3.0};
+  double maximum_orbit_center_distance_m{100.0};
+};
+
+/// Effective per-item timeout and upper budget for normal mission stages.
+struct MissionBudget
+{
+  float waypoint_timeout_sec;
+  double total_sec;
+};
 
 /// Resolves relative navigation once using a captured geographic position and optional yaw.
 swarm_interfaces::action::NavigateTo::Goal resolve_navigation(
@@ -17,6 +37,19 @@ swarm_interfaces::action::NavigateTo::Goal resolve_navigation(
 swarm_interfaces::action::ExecuteWaypointMission::Goal resolve_mission(
   const swarm_interfaces::action::ExecuteWaypointMission::Goal & goal,
   const swarm_interfaces::msg::VehicleState & start);
+/// Validates all resolved stages before dispatch and returns the fixed vertical takeoff position.
+swarm_interfaces::msg::GeographicPosition validate_mission(
+  const swarm_interfaces::action::ExecuteWaypointMission::Goal & goal,
+  const swarm_interfaces::msg::VehicleState & start, const MissionLimits & limits,
+  bool orbit_enabled,
+  const std::optional<swarm_interfaces::msg::GeographicPosition> & landing_position = std::nullopt);
+/// Applies the zero waypoint timeout default and bounds takeoff, waypoint tracking, and overhead.
+MissionBudget mission_budget(
+  std::size_t waypoint_count, double waypoint_timeout_sec, double default_waypoint_timeout_sec,
+  double overhead_sec, double maximum_budget_sec);
+/// Creates an absolute deadline only after validating its duration and clock representation.
+std::chrono::steady_clock::time_point checked_deadline(
+  std::chrono::steady_clock::time_point now, double duration_sec, double maximum_duration_sec);
 /// Projects a geographic position into the current estimator frame for a local operation.
 geometry_msgs::msg::Point local_position(
   const swarm_interfaces::msg::GeographicPosition & position,
