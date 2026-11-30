@@ -242,18 +242,18 @@ TEST(MissionProgress, RequiresNewActiveIndexZeroAndBoundIdentity)
   constexpr std::uint32_t plan_id = 7124;
   constexpr std::uint16_t item_count = 1;
   MissionProgress progress = advance_mission_progress(
-    {}, {plan_id, 0, item_count, MISSION_STATE_COMPLETE}, plan_id, item_count);
+    {}, {plan_id, 0, item_count, MISSION_STATE_COMPLETE}, plan_id, item_count, 0);
   EXPECT_EQ(progress.phase, MissionProgressPhase::AwaitingEntry);
   EXPECT_EQ(progress.selected_item, -1);
   progress = advance_mission_progress(
-    progress, {plan_id, 0, item_count, MISSION_STATE_ACTIVE}, plan_id, item_count);
+    progress, {plan_id, 0, item_count, MISSION_STATE_ACTIVE}, plan_id, item_count, 0);
   EXPECT_EQ(progress.phase, MissionProgressPhase::Active);
   EXPECT_EQ(progress.selected_item, 0);
   EXPECT_EQ(advance_mission_progress(
-      progress, {plan_id + 1U, 0, item_count, MISSION_STATE_COMPLETE}, plan_id, item_count).phase,
+      progress, {plan_id + 1U, 0, item_count, MISSION_STATE_COMPLETE}, plan_id, item_count, 0).phase,
     MissionProgressPhase::Uncertain);
   EXPECT_EQ(advance_mission_progress(
-      progress, {plan_id, 0, item_count, MISSION_STATE_COMPLETE}, plan_id, item_count).phase,
+      progress, {plan_id, 0, item_count, MISSION_STATE_COMPLETE}, plan_id, item_count, 0).phase,
     MissionProgressPhase::Complete);
 }
 
@@ -261,26 +261,35 @@ TEST(MissionProgress, RejectsReplayCountChangesAndImpossibleTerminalPlacement)
 {
   constexpr std::uint32_t plan_id = 7124;
   constexpr std::uint16_t item_count = 5;
+  constexpr std::uint16_t final_position = 4;
   const MissionProgress initial = advance_mission_progress(
-    {}, {plan_id, 0, item_count, MISSION_STATE_ACTIVE}, plan_id, item_count);
+    {}, {plan_id, 0, item_count, MISSION_STATE_ACTIVE}, plan_id, item_count, final_position);
   const MissionProgress progress = advance_mission_progress(
-    initial, {plan_id, 3, item_count, MISSION_STATE_ACTIVE}, plan_id, item_count);
+    initial, {plan_id, 3, item_count, MISSION_STATE_ACTIVE}, plan_id, item_count, final_position);
   EXPECT_EQ(progress.phase, MissionProgressPhase::Active);
   EXPECT_EQ(progress.selected_item, 3);
   EXPECT_EQ(advance_mission_progress(
-      {}, {plan_id, 1, item_count, MISSION_STATE_ACTIVE}, plan_id, item_count).phase,
+      {}, {plan_id, 1, item_count, MISSION_STATE_ACTIVE}, plan_id, item_count, final_position).phase,
     MissionProgressPhase::Uncertain);
   EXPECT_EQ(advance_mission_progress(
-      progress, {plan_id, 2, item_count, MISSION_STATE_ACTIVE}, plan_id, item_count).phase,
+      progress, {plan_id, 2, item_count, MISSION_STATE_ACTIVE}, plan_id, item_count, final_position).phase,
     MissionProgressPhase::Uncertain);
   EXPECT_EQ(advance_mission_progress(
-      progress, {plan_id, 4, 6, MISSION_STATE_COMPLETE}, plan_id, item_count).phase,
+      progress, {plan_id, 4, 6, MISSION_STATE_COMPLETE}, plan_id, item_count, final_position).phase,
     MissionProgressPhase::Uncertain);
   EXPECT_EQ(advance_mission_progress(
-      progress, {plan_id, 3, item_count, MISSION_STATE_COMPLETE}, plan_id, item_count).phase,
+      progress, {plan_id, 3, item_count, MISSION_STATE_COMPLETE}, plan_id, item_count, final_position).phase,
     MissionProgressPhase::Uncertain);
   EXPECT_EQ(advance_mission_progress(
-      progress, {plan_id, 4, item_count, MISSION_STATE_COMPLETE}, plan_id, item_count).phase,
+      progress, {plan_id, 4, item_count, MISSION_STATE_COMPLETE}, plan_id, item_count, final_position).phase,
+    MissionProgressPhase::Uncertain);
+  const MissionProgress final_selected = advance_mission_progress(
+    progress, {plan_id, 4, item_count, MISSION_STATE_ACTIVE}, plan_id, item_count, final_position);
+  EXPECT_EQ(advance_mission_progress(
+      final_selected, {plan_id, 4, item_count, MISSION_STATE_COMPLETE}, plan_id, item_count, final_position).phase,
+    MissionProgressPhase::Complete);
+  EXPECT_EQ(advance_mission_progress(
+      progress, {plan_id, 4, item_count, MISSION_STATE_COMPLETE}, plan_id, item_count, 3).phase,
     MissionProgressPhase::Complete);
 }
 
