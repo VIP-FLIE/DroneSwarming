@@ -1037,28 +1037,38 @@ void MissionExecutionNode::execute_operation(
       publish_landing_status(goal_handle, status);
     } else if (result->success) {
       const std::function<bool()> handoff_is_interrupted =
-        [this, &is_interrupted, &supervised_goal, epoch = snapshot.connection_epoch]() {
-          return is_interrupted() || !supervised_goal ||
-                 !local_supervisor_->owns(*supervised_goal, epoch);
+        [this, &is_interrupted, &supervised_goal, needs_supervision,
+        epoch = snapshot.connection_epoch]() {
+          return is_interrupted() || (needs_supervision &&
+                 (!supervised_goal || !local_supervisor_->owns(*supervised_goal, epoch)));
         };
-      if (!wait_for_handoff(
-          MissionHandoff::OffboardHold, snapshot.connection_epoch, true, handoff_is_interrupted))
-      {
-        local_supervisor_->close();
+      const MissionHandoff expected_hold = needs_supervision ?
+        MissionHandoff::OffboardHold : MissionHandoff::NativeHold;
+      if (!wait_for_handoff(expected_hold, snapshot.connection_epoch, true, handoff_is_interrupted)) {
+        if (supervised_goal) {
+          local_supervisor_->close();
+        }
         result->success = false;
         cancellation_completed = false;
-        result->message = "Fresh vehicle state did not confirm a supervised Offboard handoff";
+        result->message = needs_supervision ?
+          "Fresh vehicle state did not confirm a supervised Offboard handoff" :
+          "Fresh vehicle state did not confirm a native Hold handoff";
       }
     } else if (cancellation_completed && outcome.terminal_code && goal_handle->is_canceling()) {
+      const MissionHandoff expected_stop = needs_supervision ?
+        MissionHandoff::LocalStop : MissionHandoff::NativeStop;
       const std::optional<swarm_interfaces::msg::VehicleState> stopped = wait_for_handoff(
-        MissionHandoff::LocalStop, snapshot.connection_epoch, false,
+        expected_stop, snapshot.connection_epoch, false,
         [this]() {return stopping_.load() || !rclcpp::ok();});
       cancellation_completed = stopped && (stopped->landed ||
         (stopped->position_valid && is_finite_point(stopped->position) &&
-        supervised_goal && local_supervisor_->owns(*supervised_goal, snapshot.connection_epoch)));
+        (!needs_supervision ||
+        (supervised_goal && local_supervisor_->owns(*supervised_goal, snapshot.connection_epoch)))));
       if (!cancellation_completed) {
-        local_supervisor_->close();
-        result->message = "Fresh vehicle state did not confirm the local cancellation handoff";
+        if (supervised_goal) {
+          local_supervisor_->close();
+        }
+        result->message = "Fresh vehicle state did not confirm the takeoff or local flight cancellation handoff";
       }
     }
     if (!is_landing) {
