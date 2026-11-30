@@ -60,6 +60,10 @@ filesystem and log directory. These are gaps in real PX4 isolation coverage.
 - The [peer observation window](../../src/swarm_coordination/README.md#receiver-contract) fixes one
   namespace, aircraft ID, and boot ID. It rejects stale sequences and expires observations using
   receiver-local monotonic time. Synthetic tests cover crossed routes and session rebind behavior.
+- The [flight-test runner](../../src/flight_test/README.md#individual-flight-tests) accepts an aircraft
+  namespace for telemetry, command endpoints, and separate case evidence. Unit tests cover both root and
+  nested namespaces, incompatible estimator frames, and per-aircraft case locks. All 43 flight-test
+  cases passed in the pinned networkless Linux container.
 - On 2026-11-30, the amd64 project container built seven packages through `drone_bringup` and
   `swarm_coordination`. The two selected packages reported seven CTest entries, with zero errors,
   failures, or skips. The fleet graph test observed both flight-disabled stacks and their assigned

@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-if (($# != 2)) || [[ "$1" != --case || ! "$2" =~ ^FT-0[0-7]$ ]]; then
-    printf 'Usage: %s --case FT-00..FT-07\n' "${0##*/}" >&2
+if (($# != 2 && $# != 4)) || [[ "$1" != --case || ! "$2" =~ ^FT-0[0-7]$ ]] ||
+    [[ $# == 4 && "${3:-}" != --namespace ]]; then
+    printf 'Usage: %s --case FT-00..FT-07 [--namespace NAMESPACE]\n' "${0##*/}" >&2
     exit 2
 fi
 case_id="$2"
+flight_arguments=("$@")
 
 if [[ ! -f /.dockerenv && ! -f /run/.containerenv && -z "${REMOTE_CONTAINERS:-}" ]]; then
     printf 'Run this command in a sourced simulation container shell.\n' >&2
@@ -55,12 +57,12 @@ set +e
     sha256sum -- "$runner" > "${console_log%.log}.sha256"
     {
         printf 'command='
-        printf '%q ' ros2 run flight_test flight_test_case --case "$case_id"
+        printf '%q ' ros2 run flight_test flight_test_case "${flight_arguments[@]}"
         printf '\n'
         printf 'ros_domain_id=%s\nrmw_implementation=%s\nament_prefix_path=%s\n' \
             "${ROS_DOMAIN_ID:-}" "${RMW_IMPLEMENTATION:-}" "${AMENT_PREFIX_PATH:-}"
     } > "${console_log%.log}.command"
-    exec ros2 run flight_test flight_test_case --case "$case_id"
+    exec ros2 run flight_test flight_test_case "${flight_arguments[@]}"
 ) 2>&1 | tee "$console_log"
 pipeline_status=("${PIPESTATUS[@]}")
 set -e

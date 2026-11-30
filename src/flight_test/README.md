@@ -23,6 +23,16 @@ The runner records `vehicle-state.csv`, `commanded-trajectory.csv`, `action-even
 variable selects the active run. A caller may provide `--artifact-dir` to the ROS command to
 create one explicitly named directory.
 
+Select one configured aircraft by ROS namespace:
+
+```bash
+./scripts/test-flights --case FT-01 --namespace /uav_1
+```
+
+The namespace scopes the telemetry subscription and all action clients. The runner records it in
+the case results and places named aircraft cases under `flight-tests/aircraft/<namespace>/`.
+Each aircraft has its own case lock within the simulation run.
+
 | Case | Flight sequence |
 | --- | --- |
 | FT-00 | Take off, hover, land |
@@ -47,7 +57,7 @@ assertions. Position, yaw, validity flags, timestamps, and setpoint counts remai
 Measured state may inform the next test intent; that intent still enters mission execution.
 The runner creates no clients for `vehicle_control/*`.
 
-The runner waits for fresh root-frame `local_enu` telemetry, a known connection epoch, valid landed and disarmed observations, and the required action servers before sending the first goal. Each case checks its own measured outcomes and ends landed, disarmed, and
+The runner waits for fresh estimator telemetry, a known connection epoch, valid landed and disarmed observations, and the required action servers in the selected namespace before sending the first goal. The estimator frame is `local_enu` at the root and `<namespace>/local_enu` for a named aircraft. Each case checks its own measured outcomes and ends landed, disarmed, and
 outside Offboard. Explicit landing and FT-01 wait up to 15 seconds after the action result for
 the independent state topic to confirm all three conditions. A failed case attempts a landing action if the vehicle is airborne or remains in
 Offboard. The next case can use the same running simulation; its takeoff action starts a new
