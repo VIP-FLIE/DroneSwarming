@@ -5,8 +5,8 @@
 The original ACK subscriber used a best-effort, depth-one history and overwrote a single slot even when an
 ACK belonged to a different command. A retained synthetic test sent the expected ACK amid unrelated ACK
 traffic and the command timed out. The trace cannot distinguish subscriber history loss from application
-overwrite. The transition helper can reissue a command after a timeout without first reconciling the
-known target state.
+overwrite. The original transition helper could reissue a command after a timeout without first
+reconciling the target state.
 [Transition helper](../../src/vehicle_control/src/vehicle_control_node.cpp) ·
 [Torture finding](../testing/torture-findings/12-command-acknowledgment-correlation.md)
 
@@ -21,15 +21,18 @@ command result. Observation of a flight state establishes the physical transitio
 
 ## Application-side checkpoint
 
-The DDS topic adapter uses a best-effort, volatile subscription with receive depth 16 and one retained
-acknowledgment for the current command publication. It checks the command, requester address, connection
-epoch, and DDS publication time when available. A new publication supersedes the prior local generation.
-The topic protocol provides no per-request identifier. An acknowledgment for an identical command
-published after a new send or delivered without a DDS source timestamp remains ambiguous.
+The DDS topic adapter retains one addressed acknowledgment in an exclusive exchange with absolute
+acknowledgment and transition deadlines. It publishes commands with reliable, volatile QoS and receives
+acknowledgments with best-effort, volatile QoS at depth 16. The exchange binds the publication to the
+admitted operation and PX4 connection epoch. Pending work ends on cancellation, owner loss, epoch
+change, takeover, failsafe, or timeout.
 
-The firmware service stays disabled pending transport qualification. Typed controller outcomes, timeout
-reconciliation, owner cancellation, and state confirmation correlated with the send boundary remain open.
-Flight qualification requires fresh physical evidence of the requested state transition.
+The controller finishes a sent command using status published after its send boundary. An acknowledgment
+supplies diagnostic evidence of rejection, progress, or acceptance. The topic protocol provides no
+per-request identifier. Repeated command enums and missing DDS source timestamps make an acknowledgment
+ambiguous. A lost or ambiguous acknowledgment can still be reconciled through an independent status
+transition. The controller attempts each transition once. The firmware service remains disabled pending
+transport qualification on the pinned deployment.
 
 ## Implementation
 

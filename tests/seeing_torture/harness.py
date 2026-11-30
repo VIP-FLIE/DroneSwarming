@@ -478,6 +478,8 @@ class Px4Source:
         self.publish_battery = True
         self.acknowledge_commands = True
         self.acknowledge_orbit = True
+        self.apply_command_transitions = True
+        self.apply_unacknowledged_commands = False
         self.acknowledgement_target = 255
         self.advance_timestamps = True
         qos = QoSProfile(
@@ -504,7 +506,7 @@ class Px4Source:
         self.acknowledgement_publisher = harness.node.create_publisher(
             VehicleCommandAck, f'{PX4_PREFIX}/out/vehicle_command_ack', qos
         )
-        setpoint_qos = QoSProfile(
+        volatile_qos = QoSProfile(
             depth=10,
             reliability=ReliabilityPolicy.BEST_EFFORT,
             durability=DurabilityPolicy.VOLATILE,
@@ -513,21 +515,21 @@ class Px4Source:
             OffboardControlMode,
             f'{PX4_PREFIX}/in/offboard_control_mode',
             self.heartbeat,
-            setpoint_qos,
+            volatile_qos,
             callback_group=harness.group,
         )
         self.setpoint_subscription = harness.node.create_subscription(
             TrajectorySetpoint,
             f'{PX4_PREFIX}/in/trajectory_setpoint',
             self.setpoint,
-            setpoint_qos,
+            volatile_qos,
             callback_group=harness.group,
         )
         self.command_subscription = harness.node.create_subscription(
             VehicleCommand,
             f'{PX4_PREFIX}/in/vehicle_command',
             self.command,
-            qos,
+            volatile_qos,
             callback_group=harness.group,
         )
         self.state_subscription = harness.node.create_subscription(
@@ -587,22 +589,27 @@ class Px4Source:
             self.harness.record('vehicle_state', message)
 
     def command(self, message: VehicleCommand) -> None:
-        """Confirm transitions only when the scenario permits acknowledgements."""
+        """Apply the configured acknowledgment and vehicle-state behavior independently."""
         with self.harness.lock:
             self.harness.commands.append(copy.deepcopy(message))
             self.harness.record('px4_command', message)
-            if not self.acknowledge_commands or (
-                message.command == VehicleCommand.VEHICLE_CMD_DO_ORBIT and not self.acknowledge_orbit
+            should_acknowledge: bool = self.acknowledge_commands and not (
+                message.command == VehicleCommand.VEHICLE_CMD_DO_ORBIT
+                and not self.acknowledge_orbit
+            )
+            if should_acknowledge:
+                self.acknowledgement_publisher.publish(
+                    VehicleCommandAck(
+                        command=message.command,
+                        result=VehicleCommandAck.VEHICLE_CMD_RESULT_ACCEPTED,
+                        target_system=self.acknowledgement_target,
+                        target_component=1,
+                    )
+                )
+            if not self.apply_command_transitions or (
+                not should_acknowledge and not self.apply_unacknowledged_commands
             ):
                 return
-            self.acknowledgement_publisher.publish(
-                VehicleCommandAck(
-                    command=message.command,
-                    result=VehicleCommandAck.VEHICLE_CMD_RESULT_ACCEPTED,
-                    target_system=self.acknowledgement_target,
-                    target_component=1,
-                )
-            )
             if message.command == VehicleCommand.VEHICLE_CMD_DO_SET_MODE:
                 self.status.nav_state = (
                     VehicleStatus.NAVIGATION_STATE_OFFBOARD

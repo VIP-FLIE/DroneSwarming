@@ -73,8 +73,6 @@ std::optional<swarm_interfaces::action::NavigateTo::Goal> local_navigation_goal(
 }
 
 
-constexpr std::uint8_t command_accepted = 0;
-constexpr int maximum_command_attempts = 3;
 constexpr std::chrono::milliseconds worker_poll_interval(50);
 constexpr std::chrono::milliseconds feedback_interval(200);
 constexpr double minimum_setpoint_rate_hz = 2.0;
@@ -180,6 +178,58 @@ std::string command_acknowledgement_result_name(const std::uint8_t result)
       return "unknown";
   }
 }
+
+/// Describes command disposition and raw acknowledgment fields for the action result.
+std::string describe_command_outcome(
+  const std::string & transition_name, const std::uint32_t command, const CommandOutcome & outcome)
+{
+  std::string message = "PX4 " + transition_name + " (command " + std::to_string(command) + ")";
+  switch (outcome.kind) {
+    case CommandOutcomeKind::Unavailable: message += " was unavailable"; break;
+    case CommandOutcomeKind::AlreadySatisfied: message += " was already satisfied"; break;
+    case CommandOutcomeKind::Rejected: message += " was rejected"; break;
+    case CommandOutcomeKind::Confirmed: message += " was observed"; break;
+    case CommandOutcomeKind::AcceptedUnconfirmed:
+      message += " reported acceptance without a confirmed transition";
+      break;
+    case CommandOutcomeKind::InProgressUnconfirmed:
+      message += " reported progress without a confirmed transition";
+      break;
+    case CommandOutcomeKind::Unknown: message += " outcome is unknown"; break;
+  }
+  switch (outcome.interruption) {
+    case CommandInterruption::None: break;
+    case CommandInterruption::Canceled: message += " (goal canceled or node stopping)"; break;
+    case CommandInterruption::AuthorityLost: message += " (flight authority lost)"; break;
+    case CommandInterruption::ConnectionChanged: message += " (PX4 connection changed)"; break;
+    case CommandInterruption::TelemetryUnavailable: message += " (telemetry unavailable)"; break;
+    case CommandInterruption::Takeover: message += " (PX4 selected another mode)"; break;
+    case CommandInterruption::Failsafe: message += " (PX4 failsafe)"; break;
+  }
+  if (outcome.acknowledgement) {
+    const CommandAcknowledgement & reply = *outcome.acknowledgement;
+    message += ". PX4 command acknowledgement result=" + std::to_string(reply.result) + " (" +
+      command_acknowledgement_result_name(reply.result) + "), result_param1=" +
+      std::to_string(reply.result_parameter_1) + ", result_param2=" +
+      std::to_string(reply.result_parameter_2);
+    if (reply.is_ambiguous) {
+      message += ", correlation ambiguous";
+    }
+  }
+  return message;
+}
+
+struct CommandCleanup
+{
+  Px4Adapter & adapter;
+  const CommandExchange & exchange;
+
+  /// Stops collecting acknowledgments on exit from the command poll.
+  ~CommandCleanup()
+  {
+    adapter.finish_command(exchange);
+  }
+};
 
 }  // namespace
 
@@ -596,6 +646,8 @@ bool VehicleControlNode::reserve_goal(
   }
 
   active_goal_ = kind;
+  ++active_operation_;
+  active_connection_epoch_ = telemetry.connection_epoch;
   local_control_.reset();
   if (requires_local_control) {
     local_control_.emplace();
@@ -668,132 +720,144 @@ bool VehicleControlNode::wait_until(
   return false;
 }
 
-bool VehicleControlNode::wait_for_command_acknowledgement(
-  const std::uint32_t command, const std::uint64_t generation,
-  const std::chrono::steady_clock::time_point & deadline,
-  const std::function<bool()> & is_cancelled, std::string & failure_message)
+bool VehicleControlNode::command_worker_stopping()
 {
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (is_cancelled()) {
-      failure_message = "goal canceled";
-      return false;
-    }
-    const std::optional<CommandAcknowledgement> acknowledgement =
-      px4_adapter_->acknowledgement_after(command, generation);
-    if (acknowledgement) {
-      if (acknowledgement->result != command_accepted) {
-        failure_message = "PX4 command acknowledgement result=" +
-          std::to_string(acknowledgement->result) + " (" +
-          command_acknowledgement_result_name(acknowledgement->result) + "), result_param1=" +
-          std::to_string(acknowledgement->result_parameter_1) + ", result_param2=" +
-          std::to_string(acknowledgement->result_parameter_2);
-        return false;
-      }
-      return true;
-    }
-    std::this_thread::sleep_for(worker_poll_interval);
-  }
-  failure_message = "command acknowledgement timed out";
-  return false;
+  std::lock_guard<std::mutex> lock(worker_mutex_);
+  return worker_stopping_;
 }
 
-bool VehicleControlNode::request_transition(
-  const std::string & transition_name, const std::uint32_t command,
-  const float parameter_1, const float parameter_2, const float parameter_3,
+CommandOutcome VehicleControlNode::wait_for_command_result(
+  const CommandExchange & exchange, const std::optional<LocalPhase> local_phase,
   const std::function<bool(const VehicleTelemetry &)> & predicate,
-  const std::function<bool()> & is_cancelled, std::string & failure_message,
-  const std::optional<LocalPhase> required_local_phase)
+  const std::function<bool()> & is_cancelled)
 {
-  RCLCPP_INFO(
-    get_logger(), "Requesting PX4 %s transition (command=%u, max_attempts=%d)",
-    transition_name.c_str(), static_cast<unsigned int>(command), maximum_command_attempts);
-  for (int attempt = 0; attempt < maximum_command_attempts; ++attempt) {
-    if (is_cancelled()) {
-      failure_message = "goal canceled before requesting PX4 " + transition_name + " transition";
-      return false;
-    }
-    RCLCPP_DEBUG(
-      get_logger(), "Publishing PX4 %s command attempt %d/%d", transition_name.c_str(),
-      attempt + 1, maximum_command_attempts);
-    const std::int64_t timestamp_us = get_clock()->now().nanoseconds() / 1000;
-    std::uint64_t generation = 0;
+  const CommandCleanup cleanup{*px4_adapter_, exchange};
+  for (;;) {
+    const bool is_canceled = is_cancelled() || command_worker_stopping();
+    VehicleTelemetry telemetry;
+    bool has_authority = false;
+    bool has_postcondition = false;
     {
       std::lock_guard<std::mutex> lock(control_mutex_);
-      if (required_local_phase &&
-        (!validate_local_control(px4_adapter_->telemetry(), std::chrono::steady_clock::now()) ||
-        local_control_->phase != *required_local_phase))
-      {
-        failure_message = "Local control authority was lost before " + transition_name;
-        return false;
+      telemetry = px4_adapter_->telemetry();
+      has_postcondition = predicate(telemetry);
+      has_authority = active_goal_ != GoalKind::None && active_operation_ == exchange.operation;
+      if (has_authority && local_phase) {
+        has_authority = validate_local_control(telemetry, std::chrono::steady_clock::now()) &&
+          (local_control_->phase == *local_phase || (has_postcondition &&
+          ((*local_phase == LocalPhase::Entering && local_control_->phase == LocalPhase::Motion) ||
+          (*local_phase == LocalPhase::OrbitHandoff &&
+          local_control_->phase == LocalPhase::NativeOrbit))));
       }
-      generation = px4_adapter_->publish_vehicle_command(
-        command, parameter_1, parameter_2, parameter_3, timestamp_us);
+    }
+    const std::optional<CommandAcknowledgement> acknowledgement =
+      px4_adapter_->command_acknowledgement(exchange);
+    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+    const std::optional<CommandOutcome> outcome = evaluate_command_transition(
+      exchange, {now, telemetry, has_postcondition, has_authority, is_canceled}, acknowledgement);
+    if (outcome) {
+      return *outcome;
+    }
+    std::this_thread::sleep_until(std::min(exchange.transition_deadline, now + worker_poll_interval));
+  }
+}
+
+CommandOutcome VehicleControlNode::request_transition(
+  const std::string & transition_name, const CommandRequest & command,
+  const std::function<bool(const VehicleTelemetry &)> & predicate,
+  const std::function<bool()> & is_cancelled, std::string & failure_message,
+  const std::optional<LocalPhase> required_local_phase,
+  std::chrono::steady_clock::time_point operation_deadline,
+  const std::optional<LocalPhase> handoff_phase, const VehicleTelemetry * expected_native_state)
+{
+  std::optional<CommandExchange> exchange;
+  {
+    std::lock_guard<std::mutex> lock(control_mutex_);
+    const VehicleTelemetry telemetry = px4_adapter_->telemetry();
+    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+    if (command_worker_stopping() || is_cancelled()) {
+      failure_message = "Goal canceled before " + transition_name;
+      return {CommandOutcomeKind::Unavailable, CommandInterruption::Canceled};
+    }
+    if (telemetry.connection_epoch != active_connection_epoch_) {
+      failure_message = "PX4 connection changed before " + transition_name;
+      return {CommandOutcomeKind::Unavailable, CommandInterruption::ConnectionChanged};
+    }
+    if (telemetry.failsafe) {
+      failure_message = "PX4 failsafe is active before " + transition_name;
+      return {CommandOutcomeKind::Unavailable, CommandInterruption::Failsafe};
+    }
+    if (!has_fresh_control_telemetry(telemetry, true) || telemetry.in_transition_mode) {
+      failure_message = "PX4 state no longer permits " + transition_name;
+      return {CommandOutcomeKind::Unavailable, CommandInterruption::TelemetryUnavailable};
+    }
+    if (active_goal_ == GoalKind::None || !flight_capabilities_.enabled ||
+      (handoff_phase && !required_local_phase) ||
+      (required_local_phase &&
+      (!validate_local_control(telemetry, now) || local_control_->phase != *required_local_phase)))
+    {
+      failure_message = "Flight authority was lost before " + transition_name;
+      return {CommandOutcomeKind::Unavailable, CommandInterruption::AuthorityLost};
+    }
+    if ((expected_native_state &&
+      (telemetry.connection_epoch != expected_native_state->connection_epoch ||
+      telemetry.navigation_state != expected_native_state->navigation_state ||
+      telemetry.armed != expected_native_state->armed ||
+      telemetry.landed != expected_native_state->landed)) ||
+      (command.command == px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM &&
+      !telemetry.landed))
+    {
+      failure_message = "PX4 command preconditions changed before " + transition_name;
+      return {CommandOutcomeKind::Unavailable, CommandInterruption::AuthorityLost};
+    }
+    if (required_local_phase) {
+      operation_deadline = std::min(operation_deadline, local_control_->operation_deadline);
+      if (*required_local_phase == LocalPhase::Entering) {
+        operation_deadline = std::min(operation_deadline, local_control_->prestream_deadline);
+      }
+    }
+    if (now >= operation_deadline) {
+      failure_message = "Operation deadline expired before " + transition_name;
+      return {CommandOutcomeKind::Unavailable};
+    }
+    if (predicate(telemetry)) {
+      return {CommandOutcomeKind::AlreadySatisfied};
     }
     const std::chrono::steady_clock::time_point acknowledgement_deadline =
-      deadline_after(command_ack_timeout_sec_);
-    if (!wait_for_command_acknowledgement(
-        command, generation, acknowledgement_deadline, is_cancelled, failure_message))
-    {
-      if (failure_message == "command acknowledgement timed out") {
-        if (attempt + 1 == maximum_command_attempts) {
-          failure_message = "PX4 did not acknowledge " + transition_name + " transition (command " +
-            std::to_string(command) + ") after " + std::to_string(maximum_command_attempts) +
-            " attempts";
-          RCLCPP_ERROR(get_logger(), "%s", failure_message.c_str());
-          return false;
-        }
-        RCLCPP_WARN(
-          get_logger(), "No PX4 acknowledgement for %s (command=%u, attempt=%d/%d); retrying",
-          transition_name.c_str(), static_cast<unsigned int>(command), attempt + 1,
-          maximum_command_attempts);
-        continue;
-      }
-      if (failure_message != "goal canceled") {
-        failure_message = "PX4 did not accept " + transition_name + " transition (command " +
-          std::to_string(command) + "): " + failure_message;
-        RCLCPP_ERROR(get_logger(), "%s", failure_message.c_str());
-      } else {
-        failure_message = "goal canceled while waiting for PX4 " + transition_name +
-          " acknowledgement";
-      }
-      return false;
-    }
-    RCLCPP_INFO(
-      get_logger(), "PX4 acknowledged %s command (command=%u, attempt=%d/%d)",
-      transition_name.c_str(), static_cast<unsigned int>(command), attempt + 1,
-      maximum_command_attempts);
-
+      std::min(operation_deadline, deadline_after(command_ack_timeout_sec_));
     const std::chrono::steady_clock::time_point transition_deadline =
-      deadline_after(transition_timeout_sec_);
-    if (wait_until(predicate, transition_deadline, is_cancelled, false, failure_message)) {
-      RCLCPP_INFO(
-        get_logger(), "PX4 confirmed %s transition (command=%u)", transition_name.c_str(),
-        static_cast<unsigned int>(command));
-      return true;
+      std::min(operation_deadline, deadline_after(command_ack_timeout_sec_ + transition_timeout_sec_));
+    if (command_worker_stopping() || is_cancelled()) {
+      failure_message = "Goal canceled before " + transition_name;
+      return {CommandOutcomeKind::Unavailable, CommandInterruption::Canceled};
     }
-    if (failure_message != "transition timed out") {
-      if (failure_message != "goal canceled") {
-        failure_message = "PX4 " + transition_name + " transition failed: " + failure_message;
-        RCLCPP_ERROR(get_logger(), "%s", failure_message.c_str());
-      } else {
-        failure_message = "goal canceled while waiting for PX4 " + transition_name + " transition";
-      }
-      return false;
+    if (handoff_phase) {
+      local_control_->target_position.reset();
+      local_control_->phase = *handoff_phase;
     }
-    if (attempt + 1 == maximum_command_attempts) {
-      failure_message = "PX4 acknowledged " + transition_name + " transition command " +
-        std::to_string(command) + " but telemetry did not confirm the transition after " +
-        std::to_string(maximum_command_attempts) + " attempts";
-      RCLCPP_ERROR(get_logger(), "%s", failure_message.c_str());
-      return false;
-    }
-    RCLCPP_WARN(
-      get_logger(), "PX4 acknowledged %s but telemetry did not confirm the transition within %.1f s; "
-      "retrying (%d/%d)", transition_name.c_str(), transition_timeout_sec_, attempt + 1,
-      maximum_command_attempts);
+    exchange = px4_adapter_->begin_command(
+      command, get_clock()->now().nanoseconds() / 1000, active_operation_, telemetry,
+      acknowledgement_deadline, transition_deadline);
   }
-  failure_message = "PX4 " + transition_name + " transition failed after bounded retries";
-  return false;
+  if (!exchange) {
+    failure_message = "PX4 command transport or send preconditions unavailable for " + transition_name;
+    return {CommandOutcomeKind::Unavailable};
+  }
+  const CommandOutcome outcome = wait_for_command_result(
+    *exchange, handoff_phase ? handoff_phase : required_local_phase, predicate, is_cancelled);
+  if (outcome.succeeded()) {
+    RCLCPP_INFO(
+      get_logger(), "Fresh PX4 telemetry confirmed %s (command=%u, exchange=%s)",
+      transition_name.c_str(), static_cast<unsigned int>(command.command),
+      std::to_string(exchange->generation).c_str());
+  } else {
+    failure_message = describe_command_outcome(transition_name, command.command, outcome);
+    if (exchange->publication_error) {
+      failure_message += ". Local DDS publication reported an error";
+    }
+    RCLCPP_WARN(get_logger(), "%s", failure_message.c_str());
+  }
+  return outcome;
 }
 
 bool VehicleControlNode::wait_for_prestream(
@@ -1103,6 +1167,7 @@ void VehicleControlNode::execute_takeoff(const std::shared_ptr<TakeoffHandle> & 
     [goal_handle]() {return goal_handle->is_canceling() || !rclcpp::ok();};
   const std::chrono::steady_clock::time_point goal_deadline = deadline_after(takeoff_timeout_sec_);
   std::string failure_message;
+  bool command_effect_uncertain = false;
   Position start_position{};
   RCLCPP_INFO(
     get_logger(), "Starting takeoff execution (target_altitude=%.2f m)",
@@ -1130,23 +1195,27 @@ void VehicleControlNode::execute_takeoff(const std::shared_ptr<TakeoffHandle> & 
       {
         throw std::runtime_error("Offboard confirmation failed: " + failure_message);
       }
-    } else if (!request_transition(
+    } else {
+      const CommandOutcome offboard = request_transition(
         "Offboard mode",
-        px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE,
-        custom_mode_enabled, offboard_custom_mode, 0.0F,
+        {px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE,
+          custom_mode_enabled, offboard_custom_mode},
         [](const VehicleTelemetry & current) {return current.offboard;},
-        is_cancelled, failure_message, LocalPhase::Entering))
-    {
-      throw std::runtime_error(failure_message);
+        is_cancelled, failure_message, LocalPhase::Entering);
+      command_effect_uncertain = offboard.has_uncertain_effect();
+      if (!offboard.succeeded()) {
+        throw std::runtime_error(failure_message);
+      }
     }
 
-    if (!request_transition(
-        "arming",
-        px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM,
-        arm_command_value, 0.0F, 0.0F,
-        [](const VehicleTelemetry & telemetry) {return telemetry.armed;},
-        is_cancelled, failure_message, LocalPhase::Motion))
-    {
+    const CommandOutcome arming = request_transition(
+      "arming",
+      {px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM, arm_command_value},
+      [](const VehicleTelemetry & telemetry) {return telemetry.armed;},
+      is_cancelled, failure_message, LocalPhase::Motion);
+    if (!arming.succeeded()) {
+      command_effect_uncertain = arming.has_uncertain_effect() ||
+        arming.kind == CommandOutcomeKind::Confirmed;
       throw std::runtime_error(failure_message);
     }
 
@@ -1215,7 +1284,7 @@ void VehicleControlNode::execute_takeoff(const std::shared_ptr<TakeoffHandle> & 
                << ')';
     result->message = diagnostic.str();
     const bool was_cancelled = is_cancelled();
-    if (was_cancelled) {
+    if (was_cancelled && !command_effect_uncertain) {
       RCLCPP_WARN(get_logger(), "Takeoff canceled: %s", result->message.c_str());
       goal_handle->canceled(result);
     } else {
@@ -1663,11 +1732,11 @@ void VehicleControlNode::execute_land(const std::shared_ptr<LandHandle> & goal_h
         telemetry.navigation_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LAND;
       if (!already_in_auto_land && !request_transition(
           "Auto Land mode",
-          px4_msgs::msg::VehicleCommand::VEHICLE_CMD_NAV_LAND, 0.0F, 0.0F, 0.0F,
+          {px4_msgs::msg::VehicleCommand::VEHICLE_CMD_NAV_LAND},
           [](const VehicleTelemetry & current) {
             return current.navigation_state ==
                    px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LAND;
-          }, is_cancelled, failure_message))
+          }, is_cancelled, failure_message, std::nullopt, deadline).succeeded())
       {
         throw std::runtime_error(failure_message);
       }
@@ -1702,10 +1771,9 @@ void VehicleControlNode::execute_land(const std::shared_ptr<LandHandle> & goal_h
     }
     if (telemetry.armed && !request_transition(
         "disarming after landing",
-        px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM,
-        disarm_command_value, 0.0F, 0.0F,
+        {px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM, disarm_command_value},
         [](const VehicleTelemetry & current) {return !current.armed;},
-        is_shutdown, failure_message))
+        is_shutdown, failure_message, std::nullopt, deadline).succeeded())
     {
       throw std::runtime_error(failure_message);
     }
@@ -1715,12 +1783,12 @@ void VehicleControlNode::execute_land(const std::shared_ptr<LandHandle> & goal_h
       px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
     if (!already_in_auto_loiter && !request_transition(
         "Auto Loiter hold",
-        px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE,
-        custom_mode_enabled, auto_custom_mode, auto_loiter_sub_mode,
+        {px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE,
+          custom_mode_enabled, auto_custom_mode, auto_loiter_sub_mode},
         [](const VehicleTelemetry & current) {
           return current.navigation_state ==
                  px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
-        }, is_shutdown, failure_message))
+        }, is_shutdown, failure_message, std::nullopt, deadline).succeeded())
     {
       throw std::runtime_error(failure_message);
     }
@@ -1730,7 +1798,8 @@ void VehicleControlNode::execute_land(const std::shared_ptr<LandHandle> & goal_h
           return current.landed && !current.armed && !current.offboard &&
                  current.navigation_state ==
                  px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
-        }, deadline_after(transition_timeout_sec_), is_shutdown, true, failure_message))
+        }, std::min(deadline, deadline_after(transition_timeout_sec_)), is_shutdown, true,
+        failure_message))
     {
       throw std::runtime_error("PX4 did not confirm landed, disarmed Auto Loiter: " +
         failure_message);
@@ -1800,10 +1869,10 @@ bool VehicleControlNode::establish_offboard_hold(
     RCLCPP_INFO(get_logger(), "Establishing Offboard hold at current position");
     if (!wait_for_prestream(is_interrupted, failure_message) ||
       !request_transition(
-        "Offboard hold", px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE,
-        custom_mode_enabled, offboard_custom_mode, 0.0F,
+        "Offboard hold", {px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE,
+          custom_mode_enabled, offboard_custom_mode},
         [](const VehicleTelemetry & current) {return current.offboard;},
-        is_interrupted, failure_message, LocalPhase::Entering))
+        is_interrupted, failure_message, LocalPhase::Entering).succeeded())
     {
       return false;
     }
@@ -1922,61 +1991,17 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
     const double signed_radius_m = goal->clockwise ? radius_m : -radius_m;
     const std::uint8_t yaw_behavior = goal->face_center ?
       orbit_yaw_face_center : orbit_yaw_uncontrolled;
-    std::uint64_t command_generation = 0;
+    if (!request_transition(
+        "Orbit handoff",
+        orbit_command(signed_radius_m, goal->tangential_speed_mps, yaw_behavior, *global_center),
+        [](const VehicleTelemetry & current) {
+          return current.navigation_state ==
+                 px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_ORBIT;
+        }, is_cancelled, failure_message, LocalPhase::Motion, goal_deadline,
+        LocalPhase::OrbitHandoff).succeeded())
     {
-      std::lock_guard<std::mutex> lock(control_mutex_);
-      if (is_cancelled() ||
-        !validate_local_control(px4_adapter_->telemetry(), std::chrono::steady_clock::now()) ||
-        local_control_->phase != LocalPhase::Motion)
-      {
-        throw std::runtime_error("Orbit handoff lost local authority or was canceled");
-      }
-      local_control_->target_position.reset();
-      local_control_->phase = LocalPhase::OrbitHandoff;
-      command_generation = px4_adapter_->publish_orbit_command(
-        signed_radius_m, goal->tangential_speed_mps, yaw_behavior, *global_center,
-        get_clock()->now().nanoseconds() / 1000);
+      throw std::runtime_error(failure_message);
     }
-    RCLCPP_INFO(
-      get_logger(), "Published PX4 DO_ORBIT command (radius=%.2f m, center=[%.7f, %.7f, "
-      "%.2f] WGS84)", signed_radius_m, global_center->latitude_deg,
-      global_center->longitude_deg, global_center->altitude_amsl_m);
-
-    const std::chrono::steady_clock::time_point acknowledgement_deadline =
-      std::min(goal_deadline, deadline_after(command_ack_timeout_sec_));
-    if (!wait_for_command_acknowledgement(
-        px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_ORBIT, command_generation,
-        acknowledgement_deadline, is_cancelled, failure_message))
-    {
-      if (failure_message == "command acknowledgement timed out") {
-        const VehicleTelemetry current = px4_adapter_->telemetry();
-        if (!has_fresh_control_telemetry(current, false) || current.navigation_state !=
-          px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_ORBIT)
-        {
-          throw std::runtime_error(
-                  "PX4 did not acknowledge DO_ORBIT and telemetry did not confirm Orbit mode");
-        }
-        RCLCPP_WARN(
-          get_logger(), "PX4 did not acknowledge DO_ORBIT; telemetry confirms Orbit mode, "
-          "so the command will not be resent");
-      } else {
-        throw std::runtime_error(failure_message);
-      }
-    }
-
-    const std::function<bool(const VehicleTelemetry &)> is_orbit_mode =
-      [](const VehicleTelemetry & current) {
-        return current.navigation_state ==
-               px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_ORBIT;
-      };
-    const std::chrono::steady_clock::time_point mode_deadline =
-      std::min(goal_deadline, deadline_after(transition_timeout_sec_));
-    if (!wait_until(is_orbit_mode, mode_deadline, is_cancelled, false, failure_message)) {
-      throw std::runtime_error(
-              failure_message == "transition timed out" ?
-              "PX4 acknowledged DO_ORBIT but did not enter Orbit mode" : failure_message);
-    }
-    RCLCPP_INFO(get_logger(), "PX4 confirmed Orbit navigation state");
 
     const std::chrono::steady_clock::time_point confirmation_deadline =
       std::min(goal_deadline, deadline_after(
