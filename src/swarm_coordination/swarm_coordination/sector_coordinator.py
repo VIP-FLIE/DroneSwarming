@@ -143,7 +143,7 @@ class SectorCoordinator(Node):
         )
         self._state: _VehicleObservation | None = None
         self._last_source_stamp = -1
-        self._state_frame = f'{local.namespace}/local_enu'
+        self._state_frame = f'{local.namespace[1:]}/local_enu'
         self._native_goal = ExecuteWaypointMission.Goal(
             frame_id='wgs84',
             takeoff_altitude_m=route.takeoff_climb_m,
@@ -183,12 +183,15 @@ class SectorCoordinator(Node):
 
     def _receive_vehicle_state(self, state: VehicleState) -> None:
         """Accept a fresh local frame observation with explicit telemetry validity."""
-        if state.header.frame_id != self._state_frame or state.connection_epoch == 0:
+        if state.header.frame_id != self._state_frame:
             return
         source_stamp = state.header.stamp.sec * _NANOSECONDS_PER_SECOND + state.header.stamp.nanosec
         if source_stamp <= self._last_source_stamp:
             return
         self._last_source_stamp = source_stamp
+        if state.connection_epoch == 0 or not state.px4_identity_verified:
+            self._state = None
+            return
 
         point: GeographicOrigin | None = None
         point_enu_m: tuple[float, float, float] | None = None
@@ -245,11 +248,10 @@ class SectorCoordinator(Node):
 
     def _poll(self) -> None:
         """Process local landing before launch and publish periodic observations."""
+        now_ns = monotonic_ns()
+        self._report_peer_freshness(now_ns)
         state = self._state
-        if (
-            state is not None
-            and monotonic_ns() - state.evidence.received_at_ns >= _STATE_TIMEOUT_NS
-        ):
+        if state is not None and now_ns - state.evidence.received_at_ns >= _STATE_TIMEOUT_NS:
             state = None
         if self._intent is not None:
             self._apply_ground_intent(self._intent, state)

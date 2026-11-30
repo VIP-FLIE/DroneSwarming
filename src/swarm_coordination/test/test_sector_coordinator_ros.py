@@ -113,8 +113,15 @@ class SectorCoordinatorRosTest(TestCase):
         self.assertEqual(self._mission_goals, [])
 
         self._publish_peer(3)
+        self._publish_state(east_m=-25.0)
+        self._spin_for(0.15)
+        self._publish_peer(4)
+        self._publish_state(east_m=-25.0, is_identity_verified=False)
         self._spin_for(0.2)
+        self._request('takeoff')
         self.assertEqual(self._mission_goals, [])
+        self._publish_state(east_m=-25.0)
+        self._spin_for(0.15)
         self._request('takeoff')
         self._wait_for(lambda: self._mission_results == 1)
         self.assertEqual(len(self._mission_goals), 1)
@@ -167,12 +174,13 @@ class SectorCoordinatorRosTest(TestCase):
         """Record the coordinator's status stream."""
         self._reports.append(report.task_status)
 
-    def _publish_state(self, east_m: float) -> None:
+    def _publish_state(self, east_m: float, *, is_identity_verified: bool = True) -> None:
         """Publish a fresh, landed local estimate at the given site position."""
         point = enu_to_geographic(east_m, 0.0, 0.0, SITE)
         stamp_sec, stamp_nanosec = divmod(time_ns(), NANOSECONDS_PER_SECOND)
         state = VehicleState(
             connection_epoch=1,
+            px4_identity_verified=is_identity_verified,
             status_valid=True,
             position_valid=True,
             land_state_valid=True,
@@ -186,7 +194,7 @@ class SectorCoordinatorRosTest(TestCase):
             horizontal_position_uncertainty_m=0.25,
             vertical_position_uncertainty_m=0.25,
         )
-        state.header.frame_id = f'{ALPHA_NS}/local_enu'
+        state.header.frame_id = f'{ALPHA_NS[1:]}/local_enu'
         state.header.stamp.sec = stamp_sec
         state.header.stamp.nanosec = stamp_nanosec
         self._state_publisher.publish(state)

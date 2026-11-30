@@ -66,7 +66,7 @@ The landing box encloses the other reserves for in-place local Land. Each modell
 meter of clearance inside the declared boxes.
 
 - The coordinator sends a single public `execute_waypoint_mission` request with WGS84 waypoints,
-  the declared climb, and an explicit WGS84 landing destination. Departure requires fresh local
+  the declared climb, and an explicit WGS84 landing destination. Departure requires fresh identity-verified local
   landed/disarmed telemetry and a climb inside the declared departure and hold reserves. The
   coordinator also requires a current, compatible, boot-bound observation from every configured peer.
 - The local operator creates a regular `takeoff` marker in the aircraft's private sortie directory.
@@ -132,7 +132,9 @@ Run `./scripts/test-workspace fleet-sitl --case fixed-sectors-peer-loss` to paus
 coordinator while both PX4 controllers are airborne. The harness checks that Bravo expires Alpha's
 observation locally while both controllers keep publishing independent DDS status. It resumes Alpha
 and checks same-boot rejoin with a newer report. Both aircraft must still land within their owned
-reserves.
+reserves. Pass `--case fixed-sectors-suite` to run both scenarios with a fresh pair of simulated
+controllers for each case. The PX4 test heartbeat stays on loopback. After marker consumption the
+test sends no ground requests.
 
 ## Coordination transport requirements
 

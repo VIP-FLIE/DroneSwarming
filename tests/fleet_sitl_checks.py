@@ -457,7 +457,7 @@ class SectorFlightCheck(FleetCheck):
         )
         print('Peer observation expired while both controllers flew; same boot rejoined', flush=True)
 
-    def prove_sector_flight(self, artifacts: Path, *, exercise_peer_loss: bool) -> None:
+    def prove_sector_flight(self, artifacts: Path, scenario: str) -> None:
         """Authorize one local route per vehicle and observe both complete autonomously."""
         try:
             self._wait_for(self._has_connected_processors, 60.0, 'independent PX4 and peer graphs')
@@ -473,19 +473,19 @@ class SectorFlightCheck(FleetCheck):
                 message = 'Controller activity preceded authored local departure'
                 raise RuntimeError(message)
             for vehicle_id in self._assignments:
-                request = artifacts / 'sector-intent' / vehicle_id / 'takeoff'
+                request = artifacts / f'{scenario}-intent' / vehicle_id / 'takeoff'
                 request.touch(exist_ok=False)
             self._wait_for(
                 lambda: all(
-                    (artifacts / 'sector-intent' / vehicle_id / 'takeoff.dispatched').is_file()
-                    and not (artifacts / 'sector-intent' / vehicle_id / 'takeoff').exists()
+                    (artifacts / f'{scenario}-intent' / vehicle_id / 'takeoff.dispatched').is_file()
+                    and not (artifacts / f'{scenario}-intent' / vehicle_id / 'takeoff').exists()
                     for vehicle_id in self._assignments
                 ),
                 12.0,
                 'two local dispatch claims',
             )
             print('Both local takeoff authorizations consumed; no further ground requests', flush=True)
-            if exercise_peer_loss:
+            if scenario == 'fixed-sectors-peer-loss':
                 self._exercise_peer_loss(artifacts)
             self._wait_for(
                 lambda: all(
@@ -510,8 +510,8 @@ class SectorFlightCheck(FleetCheck):
                 flush=True,
             )
         finally:
-            self._truth.close(artifacts / 'fixed-sectors-gazebo-enu.json')
-            self._save_evidence(artifacts / 'fixed-sectors-dds.json')
+            self._truth.close(artifacts / f'{scenario}-gazebo-enu.json')
+            self._save_evidence(artifacts / f'{scenario}-dds.json')
 
     def _save_evidence(self, output: Path) -> None:
         """Persist per-controller command, arming, and final peer observations."""
@@ -525,9 +525,17 @@ class SectorFlightCheck(FleetCheck):
                 'peer_plan_sha256': report.flight_plan_id,
                 'peer_sequence': report.sequence,
                 'completed_waypoints': report.completed_waypoints,
+                'application_px4_identity_verified': self._states[vehicle_id].px4_identity_verified,
+                'application_status_valid': self._states[vehicle_id].status_valid,
+                'application_landed': self._states[vehicle_id].landed,
+                'application_armed': self._states[vehicle_id].armed,
+                'peer_position_valid': report.position_valid,
+                'peer_health_valid': report.health_valid,
+                'peer_healthy': report.healthy,
             }
             for identity in self._manifest
             if (vehicle_id := identity.vehicle_id) in self._px4_status
+            and vehicle_id in self._states
             and (report := self._peer_reports.get(vehicle_id)) is not None
         }
         output.write_text(json.dumps(evidence, indent=2) + '\n', encoding='utf-8')
@@ -556,8 +564,7 @@ def main() -> None:
     try:
         if isinstance(node, SectorFlightCheck):
             node.prove_sector_flight(
-                arguments.artifacts,
-                exercise_peer_loss=arguments.scenario == 'fixed-sectors-peer-loss',
+                arguments.artifacts, arguments.scenario,
             )
         elif arguments.scenario in {'matched', 'concurrent'}:
             node.prove_matched_routing(is_concurrent=arguments.scenario == 'concurrent')
