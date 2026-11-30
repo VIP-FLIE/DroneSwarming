@@ -13,7 +13,7 @@ operator's explicit authorization for task-local branches and local integration.
 | --- | --- |
 | Telemetry | Position, heading, status, landing, battery and geographic streams have separate freshness and validity. PX4 epochs and estimator revisions revoke old local observations. Fixed WGS84 and AMSL targets retain their original coordinates after a local reset. |
 | Flight authority | Startup profiles gate flight operations at the executor and vehicle. Offboard output requires an authenticated local executor lease for the matching goal. Expiry, takeover, controller state loss and release stop the stream. The native profile supports stored missions and optional standalone Takeoff at the commissioned PX4 height. |
-| PX4 command outcomes | The topic fallback serializes uncertain command exchanges and confirms the independent PX4 state in the same connection epoch. Accepted, denied, unavailable and unconfirmed states remain distinct. The PX4 service requires its own transport qualification. |
+| PX4 command outcomes | The default topic backend serializes uncertain command exchanges. An opt-in asynchronous VehicleCommand service correlates the response to its own request. Both require independent same-epoch PX4 state confirmation and preserve accepted, denied, unavailable and unconfirmed outcomes. |
 | Native missions | The runtime verifies the uploaded plan ID and item readback before native start. Counts come from ordered progress for that plan. Completion requires selection of the final physical position item and the expected terminal state. Version 2 routes can specify a separate WGS84 and AMSL landing destination. |
 | Preflight | Planner and executor check the complete route before native dispatch. Local and geographic operations share a physical envelope. Standalone takeoff and orbit reject out-of-range requests before reserving a child. The PX4 adapter rejects invalid floats and timestamps before publishing control. One normal steady-clock deadline caps preparation, children and handoffs. |
 | Recovery | The executor correlates each child with its public action and maintains reservations through uncertain outcomes. Both C++ nodes drain typed accepted goals before ROS shutdown. Public landing checks touchdown, disarm and Offboard exit against independent telemetry. |
@@ -28,6 +28,9 @@ inputs and return values or proposed transitions. Node callbacks, workers, and a
 effects.
 [Test tiers](README.md#isolated-verification-tiers) ·
 [Function state and testability](../implementation/README.md#function-state-and-testability)
+
+The updated VehicleState, mission actions, planning service, and PeerStatus interface require a
+matching rebuilt ROS overlay on participants in the same graph.
 
 ## Verified runs
 
@@ -52,6 +55,8 @@ effects.
 | `f4df099` | Dual strict identity and routing | The two crossed-link cases rejected all eight Land goals with zero PX4 commands and zero arming. Each aircraft's individual route left the inactive controller unchanged. Both simultaneous routes completed and disarmed during the fresh dual flight. |
 | `c3dd19c` | Isolated ROS permissions | Permitted operator and peer mock endpoints delivered. Fast DDS denied the peer raw-command endpoint. An enforcing observer received no status from the unconfigured XRCE agent while its unsecured counterpart still received telemetry. |
 | `69e3927` | Controller worker shutdown and supervised FT-00 | Both scoped packages and seven action or process-stop cases passed. SIGTERM during a live goal returned an abort with no new PX4 output. FT-00 landed and disarmed, and both C++ nodes exited cleanly on SIGINT. |
+| `e6bb681` | PX4 VehicleCommand service with strict controller identity | All 253 package tests and five focused synthetic cases passed. The opt-in service discovered the pinned PX4 replier, confirmed arming and Auto Mission, and completed four native waypoints, touchdown, and disarm. All 623 recorded samples had zero Offboard publications. |
+| `422ddc9` | Shared flight envelope | All 254 package tests passed. The controller applies the launch's native route bounds at admission and before encoding or upload, and unit tests exercise a stricter altitude, waypoint radius, and separate landing. |
 
 Qualification artifacts are under the primary clone's ignored `run-logs/qualification/` directory.
 The folder names identify the case and revision. Historical and ignored evidence is separate from
