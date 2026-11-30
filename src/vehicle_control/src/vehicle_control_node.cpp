@@ -8,6 +8,7 @@
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 #include <px4_msgs/msg/vehicle_command.hpp>
@@ -365,7 +366,7 @@ VehicleControlNode::VehicleControlNode()
     },
     [](const std::shared_ptr<TakeoffHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
     [this](const std::shared_ptr<TakeoffHandle> handle) {
-      enqueue([this, handle]() {
+      enqueue_goal<Takeoff>(handle, [this, handle]() {
           if (flight_capabilities_.uses_native_takeoff()) {
             execute_native_takeoff(handle);
           } else {
@@ -413,7 +414,7 @@ VehicleControlNode::VehicleControlNode()
     },
     [](const std::shared_ptr<NavigateHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
     [this](const std::shared_ptr<NavigateHandle> handle) {
-      enqueue([this, handle]() {execute_navigation(handle);});
+      enqueue_goal<NavigateTo>(handle, [this, handle]() {execute_navigation(handle);});
     });
 
   follow_trajectory_server_ = rclcpp_action::create_server<FollowTrajectory>(
@@ -475,7 +476,7 @@ VehicleControlNode::VehicleControlNode()
       return rclcpp_action::CancelResponse::ACCEPT;
     },
     [this](const std::shared_ptr<FollowTrajectoryHandle> handle) {
-      enqueue([this, handle]() {execute_follow_trajectory(handle);});
+      enqueue_goal<FollowTrajectory>(handle, [this, handle]() {execute_follow_trajectory(handle);});
     });
 
   orbit_server_ = rclcpp_action::create_server<OrbitPoint>(
@@ -518,7 +519,7 @@ VehicleControlNode::VehicleControlNode()
     },
     [](const std::shared_ptr<OrbitHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
     [this](const std::shared_ptr<OrbitHandle> handle) {
-      enqueue([this, handle]() {execute_orbit(handle);});
+      enqueue_goal<OrbitPoint>(handle, [this, handle]() {execute_orbit(handle);});
     });
 
   land_server_ = rclcpp_action::create_server<Land>(
@@ -540,7 +541,7 @@ VehicleControlNode::VehicleControlNode()
         rclcpp_action::CancelResponse::ACCEPT;
     },
     [this](const std::shared_ptr<LandHandle> handle) {
-      enqueue([this, handle]() {execute_land(handle);});
+      enqueue_goal<Land>(handle, [this, handle]() {execute_land(handle);});
     });
 
   onboard_server_ = rclcpp_action::create_server<FlyMission>(
@@ -561,7 +562,7 @@ VehicleControlNode::VehicleControlNode()
     },
     [](const std::shared_ptr<FlyMissionHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
     [this](const std::shared_ptr<FlyMissionHandle> handle) {
-      enqueue([this, handle]() {execute_onboard_mission(handle);});
+      enqueue_goal<FlyMission>(handle, [this, handle]() {execute_onboard_mission(handle);});
     });
 
   worker_thread_ = std::thread(&VehicleControlNode::worker_loop, this);
@@ -576,9 +577,19 @@ VehicleControlNode::VehicleControlNode()
 
 VehicleControlNode::~VehicleControlNode()
 {
+  stop();
+}
+
+void VehicleControlNode::stop()
+{
   {
     std::lock_guard<std::mutex> lock(worker_mutex_);
     worker_stopping_ = true;
+  }
+  {
+    std::lock_guard<std::mutex> lock(control_mutex_);
+    pending_local_control_.reset();
+    revoke_local_lease();
   }
   worker_condition_.notify_all();
   if (worker_thread_.joinable()) {
@@ -625,6 +636,9 @@ bool VehicleControlNode::reserve_goal(
     return false;
   }
   std::lock_guard<std::mutex> lock(control_mutex_);
+  if (command_worker_stopping()) {
+    return false;
+  }
   const VehicleTelemetry telemetry = px4_adapter_->telemetry();
   if (telemetry.failsafe && kind != GoalKind::Land) {
     RCLCPP_WARN(get_logger(), "Rejecting %s: PX4 failsafe is active", goal_name);
@@ -971,6 +985,9 @@ bool VehicleControlNode::wait_for_prestream(
 bool VehicleControlNode::validate_local_control(
   const VehicleTelemetry & telemetry, const std::chrono::steady_clock::time_point now)
 {
+  if (command_worker_stopping()) {
+    return false;
+  }
   service_local_supervision(telemetry, now);
   return local_control_ && local_control_->authority.phase != LocalPhase::Revoked;
 }
@@ -1254,13 +1271,59 @@ void VehicleControlNode::finish_goal()
   }
 }
 
-void VehicleControlNode::enqueue(std::function<void()> job)
+template<typename ActionT>
+void VehicleControlNode::enqueue_goal(
+  const std::shared_ptr<rclcpp_action::ServerGoalHandle<ActionT>> & handle,
+  std::function<void()> job)
 {
+  std::function<void()> accepted_work = [this, handle, job = std::move(job)]() {
+      const char * fallback_failure = "Vehicle worker returned without completing the goal";
+      std::string failure;
+      bool worker_failed = false;
+      try {
+        if (command_worker_stopping()) {
+          throw std::runtime_error("Vehicle controller is stopping");
+        }
+        job();
+      } catch (const std::exception & exception) {
+        worker_failed = true;
+        failure = exception.what();
+      } catch (...) {
+        worker_failed = true;
+        fallback_failure = "Vehicle worker threw a nonstandard exception";
+      }
+      try {
+        const bool unfinished = handle->is_active();
+        if (unfinished || worker_failed) {
+          release_local_control();
+          if constexpr (std::is_same_v<ActionT, FlyMission>) {
+            if (onboard_mission_) {
+              onboard_mission_->end_execution();
+            }
+          }
+        }
+        if (unfinished && rclcpp::ok()) {
+          auto result = std::make_shared<typename ActionT::Result>();
+          result->success = false;
+          result->message = failure.empty() ? fallback_failure : std::move(failure);
+          handle->abort(result);
+        }
+      } catch (const std::exception & exception) {
+        RCLCPP_ERROR(get_logger(), "Could not complete accepted vehicle goal: %s", exception.what());
+      } catch (...) {
+        RCLCPP_ERROR(get_logger(), "Could not complete accepted vehicle goal due to an unknown error");
+      }
+      finish_goal();
+    };
   {
     std::lock_guard<std::mutex> lock(worker_mutex_);
-    worker_jobs_.push_back(std::move(job));
+    if (!worker_stopping_) {
+      worker_jobs_.push_back(std::move(accepted_work));
+      worker_condition_.notify_one();
+      return;
+    }
   }
-  worker_condition_.notify_one();
+  accepted_work();
 }
 
 void VehicleControlNode::worker_loop()
@@ -1276,12 +1339,7 @@ void VehicleControlNode::worker_loop()
       job = std::move(worker_jobs_.front());
       worker_jobs_.pop_front();
     }
-    try {
-      job();
-    } catch (const std::exception & exception) {
-      RCLCPP_ERROR(get_logger(), "Unhandled flight-action error: %s", exception.what());
-      finish_goal();
-    }
+    job();
   }
 }
 
@@ -1290,7 +1348,9 @@ void VehicleControlNode::execute_takeoff(const std::shared_ptr<TakeoffHandle> & 
   std::shared_ptr<Takeoff::Result> result = std::make_shared<Takeoff::Result>();
   const std::shared_ptr<const Takeoff::Goal> goal = goal_handle->get_goal();
   const std::function<bool()> is_cancelled =
-    [goal_handle]() {return goal_handle->is_canceling() || !rclcpp::ok();};
+    [this, goal_handle]() {
+      return goal_handle->is_canceling() || command_worker_stopping() || !rclcpp::ok();
+    };
   const std::chrono::steady_clock::time_point goal_deadline = deadline_after(takeoff_timeout_sec_);
   std::string failure_message;
   bool command_effect_uncertain = false;
@@ -1362,7 +1422,6 @@ void VehicleControlNode::execute_takeoff(const std::shared_ptr<TakeoffHandle> & 
           get_logger(), "Takeoff succeeded at target altitude %.2f m",
           static_cast<double>(goal->altitude_m));
         goal_handle->succeed(result);
-        finish_goal();
         return;
       }
       if (std::chrono::steady_clock::now() - last_feedback >= feedback_interval) {
@@ -1395,7 +1454,7 @@ void VehicleControlNode::execute_takeoff(const std::shared_ptr<TakeoffHandle> & 
                << ", nav_state=" << static_cast<unsigned int>(telemetry.navigation_state)
                << ')';
     result->message = diagnostic.str();
-    const bool was_cancelled = is_cancelled();
+    const bool was_cancelled = goal_handle->is_canceling();
     if (was_cancelled && !command_effect_uncertain) {
       RCLCPP_WARN(get_logger(), "Takeoff canceled: %s", result->message.c_str());
       goal_handle->canceled(result);
@@ -1403,7 +1462,6 @@ void VehicleControlNode::execute_takeoff(const std::shared_ptr<TakeoffHandle> & 
       RCLCPP_ERROR(get_logger(), "Takeoff failed: %s", result->message.c_str());
       goal_handle->abort(result);
     }
-    finish_goal();
   }
 }
 
@@ -1515,7 +1573,6 @@ void VehicleControlNode::execute_native_takeoff(const std::shared_ptr<TakeoffHan
             result->message = "PX4 reached the requested height and settled in native Hold";
             goal_handle->succeed(result);
           }
-          finish_goal();
           return;
         }
       } else {
@@ -1540,7 +1597,6 @@ void VehicleControlNode::execute_native_takeoff(const std::shared_ptr<TakeoffHan
     } else {
       goal_handle->abort(result);
     }
-    finish_goal();
   }
 }
 
@@ -1563,8 +1619,11 @@ void VehicleControlNode::execute_navigation(const std::shared_ptr<NavigateHandle
     goal->look_at_position.x, goal->look_at_position.y, goal->look_at_position.z};
   const std::chrono::steady_clock::time_point deadline = deadline_after(timeout);
   const std::function<bool()> is_cancelled =
-    [goal_handle]() {return goal_handle->is_canceling() || !rclcpp::ok();};
-  const std::function<bool()> is_shutdown = []() {return !rclcpp::ok();};
+    [this, goal_handle]() {
+      return goal_handle->is_canceling() || command_worker_stopping() || !rclcpp::ok();
+    };
+  const std::function<bool()> is_shutdown =
+    [this]() {return command_worker_stopping() || !rclcpp::ok();};
   std::chrono::steady_clock::time_point last_feedback = std::chrono::steady_clock::now();
   std::chrono::steady_clock::time_point yaw_settled_since{};
   std::string failure_message;
@@ -1626,14 +1685,12 @@ void VehicleControlNode::execute_navigation(const std::shared_ptr<NavigateHandle
           release_local_control();
           result->message = "Navigation cancellation hold unconfirmed: " + failure_message;
           goal_handle->abort(result);
-          finish_goal();
           return;
         }
         const VehicleTelemetry stopped = px4_adapter_->telemetry();
         result->final_distance_m = static_cast<float>(distance(stopped.position_enu, target_position));
         result->message = "Navigation canceled; position and velocity settled in Offboard hold";
         goal_handle->canceled(result);
-        finish_goal();
         return;
       }
       VehicleTelemetry telemetry;
@@ -1676,7 +1733,6 @@ void VehicleControlNode::execute_navigation(const std::shared_ptr<NavigateHandle
               get_logger(), "Navigation succeeded (distance=%.2f m, yaw_error=%.2f rad)",
               target_distance, yaw_error_rad);
             goal_handle->succeed(result);
-            finish_goal();
             return;
           }
         } else {
@@ -1692,7 +1748,6 @@ void VehicleControlNode::execute_navigation(const std::shared_ptr<NavigateHandle
         RCLCPP_INFO(
           get_logger(), "Navigation succeeded (remaining_distance=%.2f m)", target_distance);
         goal_handle->succeed(result);
-        finish_goal();
         return;
       }
       if (std::chrono::steady_clock::now() - last_feedback >= feedback_interval) {
@@ -1739,7 +1794,7 @@ void VehicleControlNode::execute_navigation(const std::shared_ptr<NavigateHandle
     }
     diagnostic << ')';
     result->message = diagnostic.str();
-    const bool was_cancelled = is_cancelled();
+    const bool was_cancelled = goal_handle->is_canceling();
     if (was_cancelled) {
       RCLCPP_WARN(get_logger(), "Navigation canceled: %s", result->message.c_str());
       goal_handle->canceled(result);
@@ -1747,7 +1802,6 @@ void VehicleControlNode::execute_navigation(const std::shared_ptr<NavigateHandle
       RCLCPP_ERROR(get_logger(), "Navigation failed: %s", result->message.c_str());
       goal_handle->abort(result);
     }
-    finish_goal();
   }
 }
 
@@ -1770,8 +1824,11 @@ void VehicleControlNode::execute_follow_trajectory(
   const std::chrono::steady_clock::time_point started_at = std::chrono::steady_clock::now();
   const std::chrono::steady_clock::time_point deadline = deadline_after(timeout_sec);
   const std::function<bool()> is_cancelled =
-    [goal_handle]() {return goal_handle->is_canceling() || !rclcpp::ok();};
-  const std::function<bool()> is_shutdown = []() {return !rclcpp::ok();};
+    [this, goal_handle]() {
+      return goal_handle->is_canceling() || command_worker_stopping() || !rclcpp::ok();
+    };
+  const std::function<bool()> is_shutdown =
+    [this]() {return command_worker_stopping() || !rclcpp::ok();};
   std::chrono::steady_clock::time_point last_feedback = started_at;
   TrajectoryProgress progress;
   bool request_recovery_hold = false;
@@ -1822,7 +1879,6 @@ void VehicleControlNode::execute_follow_trajectory(
           release_local_control();
           result->message = "Trajectory cancellation hold unconfirmed: " + failure_message;
           goal_handle->abort(result);
-          finish_goal();
           return;
         }
         result->message = "Trajectory canceled; position and velocity settled in Offboard hold";
@@ -1842,7 +1898,6 @@ void VehicleControlNode::execute_follow_trajectory(
             std::abs(angular_error(last_target.yaw_enu_rad, telemetry.yaw_enu_rad)));
         }
         goal_handle->canceled(result);
-        finish_goal();
         return;
       }
 
@@ -1892,7 +1947,6 @@ void VehicleControlNode::execute_follow_trajectory(
         result->message = "Timed trajectory visited every checkpoint and settled in Offboard hold";
         RCLCPP_INFO(get_logger(), "%s", result->message.c_str());
         goal_handle->succeed(result);
-        finish_goal();
         return;
       }
       if (progress.state == TrajectoryState::MissedCheckpoint) {
@@ -1974,7 +2028,6 @@ void VehicleControlNode::execute_follow_trajectory(
     result->message = diagnostic.str();
     RCLCPP_ERROR(get_logger(), "FollowTrajectory failed: %s", result->message.c_str());
     goal_handle->abort(result);
-    finish_goal();
   }
 }
 
@@ -1987,8 +2040,11 @@ void VehicleControlNode::execute_land(const std::shared_ptr<LandHandle> & goal_h
     transition_timeout_sec_ * 6.0 : static_cast<double>(goal->timeout_sec);
   const std::chrono::steady_clock::time_point deadline = deadline_after(timeout);
   const std::function<bool()> is_cancelled =
-    [goal_handle]() {return goal_handle->is_canceling() || !rclcpp::ok();};
-  const std::function<bool()> is_shutdown = []() {return !rclcpp::ok();};
+    [this, goal_handle]() {
+      return goal_handle->is_canceling() || command_worker_stopping() || !rclcpp::ok();
+    };
+  const std::function<bool()> is_shutdown =
+    [this]() {return command_worker_stopping() || !rclcpp::ok();};
   std::string failure_message;
   RCLCPP_INFO(get_logger(), "Starting landing action (timeout=%.1f s)", timeout);
 
@@ -2084,7 +2140,6 @@ void VehicleControlNode::execute_land(const std::shared_ptr<LandHandle> & goal_h
     result->message = "PX4 reported landed, disarmed, and in Auto Loiter";
     RCLCPP_INFO(get_logger(), "Landing succeeded: landed, disarmed, and in Auto Loiter");
     goal_handle->succeed(result);
-    finish_goal();
   } catch (const std::exception & exception) {
     result->success = false;
     const VehicleTelemetry telemetry = px4_adapter_->telemetry();
@@ -2103,7 +2158,7 @@ void VehicleControlNode::execute_land(const std::shared_ptr<LandHandle> & goal_h
                << ", nav_state=" << static_cast<unsigned int>(telemetry.navigation_state)
                << ", timeout=" << timeout << " s)";
     result->message = diagnostic.str();
-    const bool was_cancelled = is_cancelled();
+    const bool was_cancelled = goal_handle->is_canceling();
     if (was_cancelled) {
       RCLCPP_WARN(get_logger(), "Landing canceled: %s", result->message.c_str());
       goal_handle->canceled(result);
@@ -2111,7 +2166,6 @@ void VehicleControlNode::execute_land(const std::shared_ptr<LandHandle> & goal_h
       RCLCPP_ERROR(get_logger(), "Landing failed: %s", result->message.c_str());
       goal_handle->abort(result);
     }
-    finish_goal();
   }
 }
 
@@ -2216,9 +2270,12 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
     orbit_altitude_tolerance_m, max_orbit_speed_mps_);
   const std::chrono::steady_clock::time_point goal_deadline = deadline_after(timeout_sec);
   const std::function<bool()> is_cancelled =
-    [goal_handle]() {return goal_handle->is_canceling() || !rclcpp::ok();};
+    [this, goal_handle]() {
+      return goal_handle->is_canceling() || command_worker_stopping() || !rclcpp::ok();
+    };
   std::string failure_message;
-  const std::function<bool()> is_shutdown = []() {return !rclcpp::ok();};
+  const std::function<bool()> is_shutdown =
+    [this]() {return command_worker_stopping() || !rclcpp::ok();};
   bool recovery_attempted = false;
   bool recovery_confirmed = false;
   double completed_revolutions = 0.0;
@@ -2430,7 +2487,6 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
             get_logger(), "OrbitPoint canceled during hold recovery "
             "(completed_revolutions=%.2f)", completed_revolutions);
           goal_handle->canceled(result);
-          finish_goal();
           return;
         }
         result->success = true;
@@ -2440,7 +2496,6 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
           get_logger(), "OrbitPoint succeeded (completed_revolutions=%.2f)",
           completed_revolutions);
         goal_handle->succeed(result);
-        finish_goal();
         return;
       }
       std::this_thread::sleep_for(worker_poll_interval);
@@ -2484,7 +2539,6 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
         completed_revolutions, result->message.c_str());
       goal_handle->abort(result);
     }
-    finish_goal();
   }
 }
 

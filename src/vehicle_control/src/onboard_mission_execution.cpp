@@ -71,8 +71,8 @@ void VehicleControlNode::execute_onboard_mission(
 {
   const std::shared_ptr<const FlyMission::Goal> goal = goal_handle->get_goal();
   std::shared_ptr<FlyMission::Result> result = std::make_shared<FlyMission::Result>();
-  const std::function<bool()> is_cancelled = [goal_handle]() {
-      return goal_handle->is_canceling() || !rclcpp::ok();
+  const std::function<bool()> is_cancelled = [this, goal_handle]() {
+      return goal_handle->is_canceling() || command_worker_stopping() || !rclcpp::ok();
     };
   bool mission_started = false;
   bool arm_requested = false;
@@ -182,7 +182,6 @@ void VehicleControlNode::execute_onboard_mission(
           plan_id, result->completed_waypoints);
         onboard_mission_->end_execution();
         goal_handle->succeed(result);
-        finish_goal();
         return;
       }
       const bool awaiting_terminal_evidence = current >= static_cast<std::int32_t>(plan.items.size()) - 1 &&
@@ -237,7 +236,6 @@ void VehicleControlNode::execute_onboard_mission(
       goal_handle->abort(result);
     }
     RCLCPP_WARN(get_logger(), "%s", result->message.c_str());
-    finish_goal();
   }
 }
 

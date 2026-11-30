@@ -1,5 +1,8 @@
 # vehicle_control
 
+On SIGINT or SIGTERM the controller stops admission, withdraws local setpoint authority, and
+drains its accepted flight work before shutting down the ROS context.
+
 `vehicle_control` is the only application package that depends on `px4_msgs`. Its PX4 adapter owns DDS topic names, command routing and acknowledgments, telemetry conversion, and ENU/NED conversion. The MAVSDK mission connection owns MAVLink upload and progress for onboard routes. The node publishes `VehicleState` and serves the internal `vehicle_control/takeoff`, `vehicle_control/navigate_to`, `vehicle_control/follow_trajectory`, `vehicle_control/orbit_point`, `vehicle_control/land`, and `vehicle_control/fly_mission` actions. `mission_execution` is their sole application client. External callers use the [mission-execution interface](../mission_execution/README.md). Vehicle control validates and executes the selected operation; mission execution owns intent admission, serialization, and landing preemption.
 
 Compiled missions use fixed geographic destinations. Local telemetry and Offboard position setpoints use `local_enu` in meters from PX4's local-position origin. PX4 v1.17 local position and trajectory setpoints use NED, so the adapter maps ENU `(east, north, up)` to PX4 `(north, east, down)`.

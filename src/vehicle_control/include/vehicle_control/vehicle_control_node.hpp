@@ -39,6 +39,8 @@ public:
   VehicleControlNode();
   /// Stops and joins the flight-action worker thread.
   ~VehicleControlNode() override;
+  /// Stops admission and drains accepted flight work while the ROS executor still runs.
+  void stop();
 
 private:
   using Takeoff = swarm_interfaces::action::Takeoff;
@@ -142,8 +144,11 @@ private:
   void publish_control_setpoint();
   /// Releases the active goal and clears publication unless it authorized a bounded hold.
   void finish_goal();
-  /// Queues flight-action work for execution outside ROS callbacks.
-  void enqueue(std::function<void()> job);
+  /// Queues an accepted goal and retains terminal responsibility through worker failure.
+  template<typename ActionT>
+  void enqueue_goal(
+    const std::shared_ptr<rclcpp_action::ServerGoalHandle<ActionT>> & handle,
+    std::function<void()> job);
   /// Runs queued flight-action jobs until the node shuts down.
   void worker_loop();
   /// Runs takeoff through Offboard entry, arming, and reaching the target altitude.
