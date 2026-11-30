@@ -57,9 +57,9 @@ Native item deadlines are at most 600 seconds. Zero on the public waypoint actio
 
 Waypoint acceptance uses PX4's mission acceptance radius and a 0.5-second dwell. PX4 altitude and trajectory parameters also affect acceptance and motion. This differs from the former NavigateTo 3D distance and heading-settle conditions. Mission look-at uses ROI items and clears ROI after the waypoints. It does not promise standalone NavigateTo's measured heading tolerance.
 
-Success requires confirmed mission completion. A landing route also requires fresh touchdown confirmation and disarmed state. A route without landing confirms native Hold. Hold requires global position and follows PX4's configured altitude policy.
+The executor requires the child to report the exact geographic waypoint count on success. Invalid or regressing progress fails the mission and retains the last validated count. A landing route requires fresh landed and disarmed state in the original connection epoch. A route without landing requires armed, airborne native Hold in that epoch. Hold requires global position and follows PX4's configured altitude policy.
 
-Geographic destinations remain fixed after an estimator local-frame reset. Geographic distance feedback remains available across local revisions. A finite-orbit tail projects its geographic center into the current reference at handoff and checks subsequent local revisions.
+Geographic destinations remain fixed after an estimator local-frame reset. Geographic distance feedback remains available across local revisions. A finite-orbit tail projects its geographic center into the current reference at the confirmed native Hold handoff and checks subsequent local revisions. A Land tail requires the requested orbit revolutions and fresh Offboard state.
 
 ## Cancellation, handoff, and process loss
 

@@ -52,6 +52,15 @@ struct ChildActionState
   bool cancel_on_response{false};
 };
 
+/// Retains verified native feedback for one dispatched route until its action ends.
+struct NativeMissionProgress
+{
+  std::mutex mutex;
+  std::uint32_t completed_waypoints{0};
+  std::string failure;
+  bool is_closed{false};
+};
+
 /// Reports child success and whether parent cancellation can be confirmed safely.
 struct ChildActionOutcome
 {
@@ -73,8 +82,8 @@ ChildActionOutcome run_child_action(
   const std::function<std::string()> & validate_state,
   const std::function<std::string()> & execution_error,
   FeedbackCallback feedback_callback,
-  const std::function<void(const typename ActionT::Result &)> & copy_result =
-  [](const typename ActionT::Result &) {})
+  const std::function<void(rclcpp_action::ResultCode, const typename ActionT::Result &)> &
+  copy_result = [](rclcpp_action::ResultCode, const typename ActionT::Result &) {})
 {
   using Client = rclcpp_action::Client<ActionT>;
   using GoalHandle = rclcpp_action::ClientGoalHandle<ActionT>;
@@ -192,7 +201,7 @@ ChildActionOutcome run_child_action(
     }
     if (terminal_result) {
       if (terminal_result->result) {
-        copy_result(*terminal_result->result);
+        copy_result(terminal_result->code, *terminal_result->result);
       }
       if (!execution_failure.empty()) {
         return {false, execution_failure, false};
@@ -627,6 +636,27 @@ std::string MissionExecutionNode::active_state_error(
   return {};
 }
 
+std::optional<swarm_interfaces::msg::VehicleState> MissionExecutionNode::mission_handoff_state(
+  const MissionHandoff phase, const std::uint64_t connection_epoch,
+  const bool requires_local_position)
+{
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  const swarm_interfaces::msg::VehicleState & state = latest_vehicle_state_;
+  if (!has_fresh_state() || state.connection_epoch != connection_epoch ||
+    !state.status_valid || !state.land_state_valid || state.failsafe ||
+    (requires_local_position && (!state.position_valid || !is_finite_point(state.position))))
+  {
+    return std::nullopt;
+  }
+  if (phase == MissionHandoff::Landed) {
+    return state.landed && !state.armed ? std::optional{state} : std::nullopt;
+  }
+  const bool is_expected_mode = phase == MissionHandoff::NativeHold ?
+    state.holding && !state.offboard : state.offboard && !state.holding;
+  return state.armed && !state.landed && !state.mission && is_expected_mode ?
+    std::optional{state} : std::nullopt;
+}
+
 template<typename ActionT>
 typename rclcpp_action::Server<ActionT>::SharedPtr MissionExecutionNode::create_operation_server(
   const std::string & name,
@@ -723,7 +753,9 @@ void MissionExecutionNode::execute_operation(
           goal_handle->publish_feedback(std::make_shared<typename ActionT::Feedback>(feedback));
         }
       },
-      [result](const typename ActionT::Result & child_result) {*result = child_result;});
+      [result](rclcpp_action::ResultCode, const typename ActionT::Result & child_result) {
+        *result = child_result;
+      });
     result->success = outcome.succeeded && !is_interrupted();
     result->message = !is_landing && command_is_interrupted() ?
       "Command superseded by explicit landing: " + outcome.message : outcome.message;
@@ -947,29 +979,16 @@ void MissionExecutionNode::execute_mission(
   const std::function<bool()> parent_is_canceling = [this, goal_handle]() {
       return goal_handle->is_canceling() || command_is_interrupted();
     };
-  std::shared_ptr<std::atomic<std::uint32_t>> completed_waypoints =
-    std::make_shared<std::atomic<std::uint32_t>>(0);
-  const std::function<void(std::uint32_t, float, const std::string &)> publish_feedback =
-    [goal_handle, completed_waypoints](
-      const std::uint32_t current_waypoint, const float distance_to_target,
-      const std::string & status) {
-      std::shared_ptr<typename ActionT::Feedback> feedback = std::make_shared<typename ActionT::Feedback>();
+  const std::shared_ptr<NativeMissionProgress> native_progress =
+    std::make_shared<NativeMissionProgress>();
+  const std::function<void(std::uint32_t, std::uint32_t, float, const std::string &)> publish_feedback =
+    [goal_handle](const std::uint32_t current_waypoint, const std::uint32_t completed_waypoints,
+      const float distance_to_target, const std::string & status) {
+      std::shared_ptr<typename ActionT::Feedback> feedback =
+        std::make_shared<typename ActionT::Feedback>();
       feedback->current_waypoint = current_waypoint;
-      feedback->completed_waypoints = completed_waypoints->load();
+      feedback->completed_waypoints = completed_waypoints;
       feedback->distance_to_target_m = distance_to_target;
-      feedback->status = status;
-      if (goal_handle->is_active()) {
-        goal_handle->publish_feedback(feedback);
-      }
-    };
-  const std::function<void(float, const std::string &)> publish_orbit_feedback =
-    [goal_handle, completed_waypoints](const float completed_revolutions,
-      const std::string & status) {
-      std::shared_ptr<typename ActionT::Feedback> feedback = std::make_shared<typename ActionT::Feedback>();
-      feedback->current_waypoint = 0;
-      feedback->completed_waypoints = completed_waypoints->load();
-      feedback->distance_to_target_m = std::numeric_limits<float>::quiet_NaN();
-      feedback->orbit_completed_revolutions = completed_revolutions;
       feedback->status = status;
       if (goal_handle->is_active()) {
         goal_handle->publish_feedback(feedback);
@@ -995,53 +1014,113 @@ void MissionExecutionNode::execute_mission(
     onboard_goal.waypoint_positions = goal->waypoint_positions;
     const double route_timeout = child_result_timeout_sec_ + result_timeout_margin_sec +
       (static_cast<double>(goal->waypoint_positions.size()) + 1.0) * waypoint_timeout;
+    const std::size_t expected_waypoints = onboard_goal.waypoint_positions.size();
+    std::optional<std::uint32_t> reported_waypoints;
+    bool is_result_status_consistent = false;
+    bool reports_success = false;
+    const std::uint64_t connection_epoch = initial_state.connection_epoch;
     const ChildActionOutcome onboard_outcome = run_child_action<swarm_interfaces::action::FlyMission>(
       onboard_client_, child_pending_, onboard_goal,
       deadline_after(action_server_timeout_sec_), deadline_after(route_timeout), parent_is_canceling,
-      [this, connection_epoch = initial_state.connection_epoch]() {
+      [this, connection_epoch]() {
         const std::string state_failure = state_error(true, false, false);
         return state_failure.empty() ? global_state_error(connection_epoch) : state_failure;
       },
-      [this, connection_epoch = initial_state.connection_epoch]() {
+      [this, connection_epoch, native_progress]() {
+        {
+          std::lock_guard<std::mutex> lock(native_progress->mutex);
+          if (!native_progress->failure.empty()) {
+            return native_progress->failure;
+          }
+        }
         return active_state_error(ChildOperation::NativeMission, connection_epoch);
       },
-      [publish_feedback, completed_waypoints](const swarm_interfaces::action::FlyMission::Feedback & feedback) {
-        completed_waypoints->store(feedback.completed_waypoints);
-        publish_feedback(feedback.current_waypoint, feedback.distance_to_target_m, feedback.status);
+      [publish_feedback, native_progress, expected_waypoints](
+        const swarm_interfaces::action::FlyMission::Feedback & feedback) {
+        std::lock_guard<std::mutex> lock(native_progress->mutex);
+        if (native_progress->is_closed || !native_progress->failure.empty()) {
+          return;
+        }
+        if (feedback.completed_waypoints < native_progress->completed_waypoints ||
+          feedback.completed_waypoints > expected_waypoints ||
+          (feedback.current_waypoint != 0 &&
+          (feedback.current_waypoint > expected_waypoints ||
+          feedback.current_waypoint != feedback.completed_waypoints + 1U)))
+        {
+          native_progress->failure = "Invalid native mission feedback: current waypoint " +
+            std::to_string(feedback.current_waypoint) + ", completed " +
+            std::to_string(feedback.completed_waypoints) + "/" + std::to_string(expected_waypoints) +
+            ", previously verified " + std::to_string(native_progress->completed_waypoints);
+          return;
+        }
+        native_progress->completed_waypoints = feedback.completed_waypoints;
+        publish_feedback(feedback.current_waypoint, feedback.completed_waypoints,
+          feedback.distance_to_target_m, feedback.status);
       },
-      [result](const swarm_interfaces::action::FlyMission::Result & child_result) {
-        result->completed_waypoints = child_result.completed_waypoints;
+      [&reported_waypoints, &is_result_status_consistent, &reports_success](
+        const rclcpp_action::ResultCode code,
+        const swarm_interfaces::action::FlyMission::Result & child_result) {
+        reported_waypoints = child_result.completed_waypoints;
+        reports_success = child_result.success;
+        is_result_status_consistent = reports_success ?
+          code == rclcpp_action::ResultCode::SUCCEEDED :
+          code == rclcpp_action::ResultCode::ABORTED || code == rclcpp_action::ResultCode::CANCELED;
       });
-    completed_waypoints->store(result->completed_waypoints);
-    if (!onboard_outcome.succeeded) {
-      result->message = "Onboard mission failed or was interrupted: " + onboard_outcome.message;
-      finish_unsuccessful<ActionT>(goal_handle, result, onboard_outcome.cancellation_completed);
+    std::string native_progress_failure;
+    {
+      std::lock_guard<std::mutex> lock(native_progress->mutex);
+      native_progress->is_closed = true;
+      native_progress_failure = native_progress->failure;
+      if (native_progress_failure.empty() && reported_waypoints) {
+        if (!is_result_status_consistent) {
+          native_progress_failure = "Native mission ROS status conflicts with its result";
+        } else if (*reported_waypoints < native_progress->completed_waypoints ||
+          *reported_waypoints > expected_waypoints ||
+          (reports_success && *reported_waypoints != expected_waypoints))
+        {
+          native_progress_failure = "Invalid native mission result: completed " +
+            std::to_string(*reported_waypoints) + "/" + std::to_string(expected_waypoints) +
+            ", previously verified " + std::to_string(native_progress->completed_waypoints);
+        } else {
+          native_progress->completed_waypoints = *reported_waypoints;
+        }
+      }
+      result->completed_waypoints = native_progress->completed_waypoints;
+    }
+    if (!native_progress_failure.empty() || !onboard_outcome.succeeded) {
+      result->message = "Onboard mission failed or was interrupted: " +
+        (native_progress_failure.empty() ? onboard_outcome.message : native_progress_failure);
+      finish_unsuccessful<ActionT>(goal_handle, result,
+        native_progress_failure.empty() && onboard_outcome.cancellation_completed);
       return;
     }
+
+    const auto wait_for_handoff = [this, connection_epoch, &parent_is_canceling](
+      const MissionHandoff phase, const bool requires_local_position, const std::string & description)
+      -> swarm_interfaces::msg::VehicleState {
+        const std::chrono::steady_clock::time_point deadline = deadline_after(action_server_timeout_sec_);
+        do {
+          if (parent_is_canceling()) {
+            throw std::runtime_error("Mission interrupted during " + description);
+          }
+          const std::optional<swarm_interfaces::msg::VehicleState> state =
+            mission_handoff_state(phase, connection_epoch, requires_local_position);
+          if (state) {
+            return *state;
+          }
+          std::this_thread::sleep_for(callback_poll_interval);
+        } while (std::chrono::steady_clock::now() < deadline);
+        throw std::runtime_error("Fresh vehicle state did not confirm " + description);
+      };
+    const swarm_interfaces::msg::VehicleState handoff_state = wait_for_handoff(
+      onboard_goal.land_after_waypoints ? MissionHandoff::Landed : MissionHandoff::NativeHold,
+      goal->orbit_after_waypoints,
+      onboard_goal.land_after_waypoints ? "native landing and disarm" : "native Hold handoff");
+    const std::uint32_t completed_waypoints = result->completed_waypoints;
     if (goal->orbit_after_waypoints) {
-      const std::chrono::steady_clock::time_point handoff_deadline =
-        deadline_after(action_server_timeout_sec_);
-      std::string orbit_state_error = state_error(false, false, false);
-      while (!orbit_state_error.empty() && !parent_is_canceling() &&
-        std::chrono::steady_clock::now() < handoff_deadline)
-      {
-        std::this_thread::sleep_for(callback_poll_interval);
-        orbit_state_error = state_error(false, false, false);
-      }
-      if (parent_is_canceling()) {
-        throw std::runtime_error("Mission interrupted during native Hold handoff");
-      }
-      if (!orbit_state_error.empty()) {
-        throw std::runtime_error(orbit_state_error);
-      }
       RCLCPP_INFO(get_logger(), "Starting mission OrbitPoint child action");
-      publish_feedback(0, 0.0F, "Orbiting point of interest");
+      publish_feedback(0, completed_waypoints, 0.0F, "Orbiting point of interest");
       swarm_interfaces::action::OrbitPoint::Goal orbit_goal;
-      swarm_interfaces::msg::VehicleState handoff_state;
-      {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        handoff_state = latest_vehicle_state_;
-      }
       orbit_goal.center_position = local_position(goal->orbit_center_geographic, handoff_state);
       orbit_goal.frame_id = "local_enu";
       orbit_goal.radius_m = goal->orbit_radius_m;
@@ -1051,19 +1130,34 @@ void MissionExecutionNode::execute_mission(
       orbit_goal.timeout_sec = goal->orbit_timeout_sec;
       const double orbit_result_timeout = std::max(
         child_result_timeout_sec_, static_cast<double>(goal->orbit_timeout_sec) + 30.0);
-      ChildActionOutcome orbit_outcome = run_child_action<swarm_interfaces::action::OrbitPoint>(
+      float completed_revolutions = 0.0F;
+      const ChildActionOutcome orbit_outcome = run_child_action<swarm_interfaces::action::OrbitPoint>(
         orbit_client_, child_pending_, orbit_goal,
         deadline_after(action_server_timeout_sec_), deadline_after(orbit_result_timeout),
         parent_is_canceling,
-        [this]() {return state_error(false, false, false);},
+        [this, connection_epoch]() {
+          return mission_handoff_state(MissionHandoff::NativeHold, connection_epoch, true) ?
+            std::string{} : "Fresh vehicle state lost native Hold before orbit dispatch";
+        },
         [this, handoff_state]() {
           const std::string state_failure =
             active_state_error(ChildOperation::Orbit, handoff_state.connection_epoch);
           return state_failure.empty() ? frame_error(handoff_state) : state_failure;
         },
-        [publish_orbit_feedback](const swarm_interfaces::action::OrbitPoint::Feedback & feedback) {
-          publish_orbit_feedback(
-            feedback.completed_revolutions, feedback.status);
+        [goal_handle, completed_waypoints](const swarm_interfaces::action::OrbitPoint::Feedback & child_feedback) {
+          std::shared_ptr<typename ActionT::Feedback> feedback =
+            std::make_shared<typename ActionT::Feedback>();
+          feedback->completed_waypoints = completed_waypoints;
+          feedback->distance_to_target_m = std::numeric_limits<float>::quiet_NaN();
+          feedback->orbit_completed_revolutions = child_feedback.completed_revolutions;
+          feedback->status = child_feedback.status;
+          if (goal_handle->is_active()) {
+            goal_handle->publish_feedback(feedback);
+          }
+        },
+        [&completed_revolutions](rclcpp_action::ResultCode,
+          const swarm_interfaces::action::OrbitPoint::Result & orbit_result) {
+          completed_revolutions = orbit_result.completed_revolutions;
         });
       if (!orbit_outcome.succeeded) {
         result->message = "Orbit failed: " + orbit_outcome.message;
@@ -1071,39 +1165,45 @@ void MissionExecutionNode::execute_mission(
         finish_unsuccessful<ActionT>(goal_handle, result, orbit_outcome.cancellation_completed);
         return;
       }
+      if (!std::isfinite(completed_revolutions) || completed_revolutions < orbit_goal.revolutions) {
+        throw std::runtime_error("Orbit result did not confirm the requested revolutions");
+      }
+      wait_for_handoff(MissionHandoff::OffboardHold, true, "Offboard hold after orbit");
       result->orbit_completed = true;
       RCLCPP_INFO(get_logger(), "Mission OrbitPoint child action completed");
     }
 
     if (goal->land_after_waypoints && goal->orbit_after_waypoints) {
-      const std::string landing_state_error = state_error(false, true, false);
-      if (!landing_state_error.empty()) {
-        throw std::runtime_error(landing_state_error);
-      }
-      publish_feedback(0, 0.0F, "Landing");
+      publish_feedback(0, completed_waypoints, 0.0F, "Landing");
       swarm_interfaces::action::Land::Goal land_goal;
       land_goal.timeout_sec = 0.0F;
-      std::uint64_t landing_connection_epoch = 0;
-      {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        landing_connection_epoch = latest_vehicle_state_.connection_epoch;
-      }
-      ChildActionOutcome land_outcome = run_child_action<swarm_interfaces::action::Land>(
+      bool has_landed = false;
+      const ChildActionOutcome land_outcome = run_child_action<swarm_interfaces::action::Land>(
         land_client_, child_pending_, land_goal,
         deadline_after(action_server_timeout_sec_), deadline_after(child_result_timeout_sec_),
         parent_is_canceling,
-        [this]() {return state_error(false, true, false);},
-        [this, landing_connection_epoch]() {
-          return active_state_error(ChildOperation::Landing, landing_connection_epoch);
+        [this, connection_epoch]() {
+          return mission_handoff_state(MissionHandoff::OffboardHold, connection_epoch, true) ?
+            std::string{} : "Fresh vehicle state lost Offboard hold before landing dispatch";
         },
-        [publish_feedback](const swarm_interfaces::action::Land::Feedback & feedback) {
-          publish_feedback(0, 0.0F, feedback.status);
+        [this, connection_epoch]() {
+          return active_state_error(ChildOperation::Landing, connection_epoch);
+        },
+        [publish_feedback, completed_waypoints](const swarm_interfaces::action::Land::Feedback & feedback) {
+          publish_feedback(0, completed_waypoints, 0.0F, feedback.status);
+        },
+        [&has_landed](rclcpp_action::ResultCode, const swarm_interfaces::action::Land::Result & land_result) {
+          has_landed = land_result.landed;
         });
       if (!land_outcome.succeeded) {
         result->message = "Landing failed: " + land_outcome.message;
         finish_unsuccessful<ActionT>(goal_handle, result, land_outcome.cancellation_completed);
         return;
       }
+      if (!has_landed) {
+        throw std::runtime_error("Landing result did not confirm touchdown");
+      }
+      wait_for_handoff(MissionHandoff::Landed, false, "landing and disarm");
     }
 
     if (parent_is_canceling()) {
@@ -1122,6 +1222,11 @@ void MissionExecutionNode::execute_mission(
     result->success = false;
     result->message = exception.what();
     RCLCPP_ERROR(get_logger(), "Waypoint mission failed: %s", exception.what());
+    {
+      std::lock_guard<std::mutex> lock(native_progress->mutex);
+      native_progress->is_closed = true;
+      result->completed_waypoints = native_progress->completed_waypoints;
+    }
     finish_unsuccessful<ActionT>(goal_handle, result, !child_pending_->load());
   }
 }

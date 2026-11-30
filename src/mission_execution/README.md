@@ -55,7 +55,9 @@ Waypoint and JSON missions dispatch one internal `vehicle_control/fly_mission` a
 
 Cancellation ends the ROS mission after vehicle control confirms native Hold, or disarming if still landed. It does not preserve a resumable ROS action. Explicit landing waits for this child result before dispatching Land. A failed hold confirmation aborts the parent. PX4 failsafes and externally selected flight modes retain control.
 
-A finite orbit remains a separate child after a takeoff/waypoint-only upload. Vehicle control transitions native Hold to Offboard before orbit, then retains the established finite-revolution completion and optional landing behavior.
+The executor checks child progress against the dispatched geographic waypoint count. Feedback counts must stay within the route and may advance or repeat. A nonzero current waypoint identifies the next waypoint. A successful result requires the exact count, including zero for takeoff-only. An invalid count or conflicting ROS result status aborts the mission and preserves the last validated count. Invalid active feedback triggers child cancellation.
+
+An uploaded route with embedded landing requires fresh landed and disarmed telemetry in its original connection epoch. A route without embedded landing requires armed, airborne native Hold in that epoch. The finite orbit is a separate child that starts from this Hold with a valid local position. The executor requires the requested revolutions and fresh Offboard state to confirm orbit completion. An optional subsequent Land requires that Offboard handoff, a child result indicating touchdown, and fresh landed and disarmed telemetry.
 
 Waypoint acceptance uses PX4 mission acceptance and a 0.5-second dwell. Mission look-at requests become native ROI items and clear ROI after the route. They no longer promise NavigateTo's measured 0.2-radian heading tolerance. Standalone NavigateTo retains its existing heading contract.
 
