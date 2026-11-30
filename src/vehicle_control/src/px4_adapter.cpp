@@ -12,6 +12,7 @@
 #include <px4_msgs/msg/trajectory_setpoint.hpp>
 #include <px4_msgs/msg/vehicle_command.hpp>
 #include <px4_msgs/msg/vehicle_command_ack.hpp>
+#include <px4_msgs/msg/vehicle_global_position.hpp>
 #include <px4_msgs/msg/vehicle_land_detected.hpp>
 #include <px4_msgs/msg/vehicle_local_position.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
@@ -20,6 +21,72 @@ namespace vehicle_control
 {
 namespace
 {
+
+using SteadyClock = std::chrono::steady_clock;
+using Timeout = std::chrono::duration<double>;
+using PublisherId = std::array<std::uint8_t, RMW_GID_STORAGE_SIZE>;
+
+// LandDetector and the DDS BatteryStatus mapping allow one-second publication intervals.
+constexpr std::chrono::seconds slow_stream_timeout(2);
+constexpr std::chrono::milliseconds minimum_confirmation_interval(5);
+constexpr std::uint64_t unix_year_2000_us = 946684800000000ULL;
+
+struct IncomingObservation
+{
+  TelemetryObservation timing;
+  PublisherId publisher;
+  std::int64_t dds_timestamp_ns;
+};
+
+struct StreamHistory
+{
+  std::optional<IncomingObservation> accepted;
+  std::optional<IncomingObservation> candidate;
+};
+
+/// Checks both publication order and estimator sample order where available.
+bool advances(const TelemetryObservation & current, const TelemetryObservation & previous)
+{
+  return current.source_timestamp_us > previous.source_timestamp_us &&
+         (!current.sample_timestamp_us || !previous.sample_timestamp_us ||
+         *current.sample_timestamp_us > *previous.sample_timestamp_us);
+}
+
+/// Bounds clock discontinuity and backlog using elapsed time on the local steady clock.
+Timeout source_lead(const TelemetryObservation & current, const TelemetryObservation & previous)
+{
+  const double source_elapsed_us = current.source_timestamp_us >= previous.source_timestamp_us ?
+    static_cast<double>(current.source_timestamp_us - previous.source_timestamp_us) :
+    -static_cast<double>(previous.source_timestamp_us - current.source_timestamp_us);
+  return std::chrono::duration<double, std::micro>(source_elapsed_us) -
+         (current.received - previous.received);
+}
+
+/// Rejects retained DDS data and, with XRCE time synchronization, aged PX4 publications.
+bool is_recent_publication(const IncomingObservation & incoming, const Timeout timeout)
+{
+  const std::int64_t wall_now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count();
+  const std::int64_t tolerance_us =
+    std::chrono::duration_cast<std::chrono::microseconds>(timeout).count();
+  const std::int64_t wall_now_us = wall_now_ns / 1000;
+  if (incoming.dds_timestamp_ns > 0 &&
+    (incoming.dds_timestamp_ns / 1000 < wall_now_us - tolerance_us ||
+    incoming.dds_timestamp_ns / 1000 > wall_now_us + tolerance_us))
+  {
+    return false;
+  }
+  const std::uint64_t source_us = incoming.timing.source_timestamp_us;
+  if (source_us >= unix_year_2000_us &&
+    (source_us < static_cast<std::uint64_t>(wall_now_us - tolerance_us) ||
+    source_us > static_cast<std::uint64_t>(wall_now_us + tolerance_us)))
+  {
+    return false;
+  }
+  const std::optional<std::uint64_t> sample_us = incoming.timing.sample_timestamp_us;
+  return source_us != 0 && (!sample_us || (*sample_us <= source_us &&
+         source_us - *sample_us <= static_cast<std::uint64_t>(tolerance_us)));
+}
 
 /// Returns best-effort QoS settings for PX4 streaming topics.
 rclcpp::QoS px4_stream_qos()
@@ -35,13 +102,10 @@ rclcpp::QoS px4_command_qos()
 
 }  // namespace
 
-std::optional<GlobalPosition> global_position(const VehicleTelemetry & telemetry) noexcept
+bool TelemetryObservation::is_fresh(const SteadyClock::time_point now, const Timeout timeout)
+const noexcept
 {
-  if (!telemetry.position_valid || !telemetry.xy_global || !telemetry.z_global) {
-    return std::nullopt;
-  }
-  return enu_to_global(telemetry.position_enu, telemetry.reference_latitude_deg,
-    telemetry.reference_longitude_deg, telemetry.reference_altitude_amsl_m);
+  return source_timestamp_us != 0U && received <= now && now - received <= timeout;
 }
 
 /// Owns PX4 endpoints and decodes subscribed messages into telemetry.
@@ -50,8 +114,9 @@ struct Px4Adapter::Implementation
   /// Creates publishers and subscriptions under the normalized PX4 prefix.
   Implementation(
     rclcpp::Node & node, const std::string & prefix,
-    const std::uint8_t configured_system_id)
-  : system_id(configured_system_id)
+    const std::uint8_t configured_system_id, const Timeout configured_timeout)
+  : timeout(configured_timeout), slow_timeout(std::max(timeout, Timeout(slow_stream_timeout))),
+    system_id(configured_system_id)
   {
     offboard_mode_publisher = node.create_publisher<px4_msgs::msg::OffboardControlMode>(
       prefix + "/in/offboard_control_mode", px4_stream_qos());
@@ -62,21 +127,30 @@ struct Px4Adapter::Implementation
 
     local_position_subscription = node.create_subscription<px4_msgs::msg::VehicleLocalPosition>(
       prefix + "/out/vehicle_local_position_v1", px4_stream_qos(),
-      [this](const px4_msgs::msg::VehicleLocalPosition & message) {
-        const std::chrono::steady_clock::time_point received = std::chrono::steady_clock::now();
+      [this](const px4_msgs::msg::VehicleLocalPosition & message, const rclcpp::MessageInfo & info) {
         std::lock_guard<std::mutex> lock(mutex);
-        const bool has_frame_changed = !telemetry.has_position ||
+        const bool is_first_observation = telemetry.local_observation.source_timestamp_us == 0U;
+        if (!accept(local_history, telemetry.local_observation, message.timestamp,
+          message.timestamp_sample, info, timeout))
+        {
+          return;
+        }
+        const bool has_frame_changed = is_first_observation ||
           message.ref_timestamp != telemetry.reference_timestamp ||
           message.xy_reset_counter != telemetry.xy_reset_counter ||
           message.z_reset_counter != telemetry.z_reset_counter ||
           message.xy_global != telemetry.xy_global || message.z_global != telemetry.z_global ||
-          (message.xy_global && message.z_global &&
+          (message.xy_global &&
           (message.ref_lat != telemetry.reference_latitude_deg ||
-          message.ref_lon != telemetry.reference_longitude_deg ||
-          static_cast<double>(message.ref_alt) != telemetry.reference_altitude_amsl_m));
+          message.ref_lon != telemetry.reference_longitude_deg)) ||
+          (message.z_global && message.ref_alt != telemetry.reference_altitude_amsl_m);
         if (has_frame_changed) {
           ++telemetry.local_frame_revision;
         }
+        if (is_first_observation || message.heading_reset_counter != telemetry.heading_reset_counter) {
+          ++telemetry.heading_revision;
+        }
+        telemetry.heading_reset_counter = message.heading_reset_counter;
         telemetry.position_enu = ned_to_enu({
           static_cast<double>(message.x), static_cast<double>(message.y),
           static_cast<double>(message.z)});
@@ -102,14 +176,19 @@ struct Px4Adapter::Implementation
         telemetry.reference_timestamp = message.ref_timestamp;
         telemetry.xy_reset_counter = message.xy_reset_counter;
         telemetry.z_reset_counter = message.z_reset_counter;
-        telemetry.has_position = true;
-        telemetry.position_received = received;
       });
 
     status_subscription = node.create_subscription<px4_msgs::msg::VehicleStatus>(
       prefix + "/out/vehicle_status_v1", px4_stream_qos(),
-      [this](const px4_msgs::msg::VehicleStatus & message) {
+      [this](const px4_msgs::msg::VehicleStatus & message, const rclcpp::MessageInfo & info) {
         std::lock_guard<std::mutex> lock(mutex);
+        if (!accept(status_history, telemetry.status_observation, message.timestamp, 0U, info, timeout)) {
+          return;
+        }
+        telemetry.status_valid =
+          (message.arming_state == px4_msgs::msg::VehicleStatus::ARMING_STATE_DISARMED ||
+          message.arming_state == px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED) &&
+          message.nav_state < px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_MAX;
         telemetry.armed = message.arming_state == px4_msgs::msg::VehicleStatus::ARMING_STATE_ARMED;
         telemetry.offboard = message.nav_state ==
           px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_OFFBOARD;
@@ -117,26 +196,51 @@ struct Px4Adapter::Implementation
         telemetry.in_transition_mode = message.in_transition_mode;
         telemetry.vehicle_type = message.vehicle_type;
         telemetry.navigation_state = message.nav_state;
-        telemetry.has_status = true;
-        telemetry.status_received = std::chrono::steady_clock::now();
       });
 
     land_state_subscription = node.create_subscription<px4_msgs::msg::VehicleLandDetected>(
       prefix + "/out/vehicle_land_detected", px4_stream_qos(),
-      [this](const px4_msgs::msg::VehicleLandDetected & message) {
+      [this](const px4_msgs::msg::VehicleLandDetected & message, const rclcpp::MessageInfo & info) {
         std::lock_guard<std::mutex> lock(mutex);
+        if (!accept(land_history, telemetry.land_observation, message.timestamp, 0U, info, slow_timeout)) {
+          return;
+        }
         telemetry.landed = message.landed;
-        telemetry.has_land_state = true;
-        telemetry.land_state_received = std::chrono::steady_clock::now();
+      });
+
+    global_position_subscription = node.create_subscription<px4_msgs::msg::VehicleGlobalPosition>(
+      prefix + "/out/vehicle_global_position", px4_stream_qos(),
+      [this](const px4_msgs::msg::VehicleGlobalPosition & message, const rclcpp::MessageInfo & info) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!accept(global_history, telemetry.global_observation, message.timestamp,
+          message.timestamp_sample, info, timeout))
+        {
+          return;
+        }
+        const GlobalPosition position{message.lat, message.lon, message.alt};
+        telemetry.geographic_position.reset();
+        if (message.lat_lon_valid && message.alt_valid && swarm_geometry::is_valid(position) &&
+          std::isfinite(message.eph) && message.eph >= 0.0F &&
+          std::isfinite(message.epv) && message.epv >= 0.0F)
+        {
+          telemetry.geographic_position = position;
+          telemetry.horizontal_position_uncertainty_m = message.eph;
+          telemetry.vertical_position_uncertainty_m = message.epv;
+        }
       });
 
     battery_subscription = node.create_subscription<px4_msgs::msg::BatteryStatus>(
       prefix + "/out/battery_status_v1", px4_stream_qos(),
-      [this](const px4_msgs::msg::BatteryStatus & message) {
+      [this](const px4_msgs::msg::BatteryStatus & message, const rclcpp::MessageInfo & info) {
         std::lock_guard<std::mutex> lock(mutex);
-        telemetry.battery_available = std::isfinite(message.remaining) && message.remaining >= 0.0F;
-        telemetry.battery_percentage = telemetry.battery_available ?
-          std::clamp(message.remaining * 100.0F, 0.0F, 100.0F) : 0.0F;
+        if (!accept(battery_history, telemetry.battery_observation, message.timestamp, 0U, info,
+          slow_timeout))
+        {
+          return;
+        }
+        telemetry.battery_available = message.connected && std::isfinite(message.remaining) &&
+          message.remaining >= 0.0F && message.remaining <= 1.0F;
+        telemetry.battery_percentage = message.remaining * 100.0F;
       });
 
     acknowledgement_subscription = node.create_subscription<px4_msgs::msg::VehicleCommandAck>(
@@ -153,6 +257,131 @@ struct Px4Adapter::Implementation
           message.command, message.result, message.result_param1, message.result_param2,
           acknowledgement_generation};
       });
+  }
+
+  /// Accepts ordered samples and requires paced status evidence to replace a connection epoch.
+  bool accept(
+    StreamHistory & history, TelemetryObservation & observation, const std::uint64_t timestamp_us,
+    const std::uint64_t sample_us, const rclcpp::MessageInfo & info, const Timeout stream_timeout)
+  {
+    const rmw_message_info_t & metadata = info.get_rmw_message_info();
+    IncomingObservation incoming{{SteadyClock::now(), timestamp_us, std::nullopt},
+      {}, metadata.source_timestamp};
+    if (sample_us != 0U) {
+      incoming.timing.sample_timestamp_us = sample_us;
+    }
+    std::copy_n(metadata.publisher_gid.data, incoming.publisher.size(), incoming.publisher.begin());
+    const bool is_status = &history == &status_history;
+    if ((incoming.dds_timestamp_ns > 0 && incoming.dds_timestamp_ns < epoch_dds_start_ns) ||
+      (is_status && retired_status_publisher == incoming.publisher) ||
+      !is_recent_publication(incoming, stream_timeout))
+    {
+      return false;
+    }
+
+    if (history.accepted) {
+      const IncomingObservation & previous = *history.accepted;
+      const Timeout lead = source_lead(incoming.timing, previous.timing);
+      const bool is_same_publisher = incoming.publisher == previous.publisher;
+      if (is_same_publisher && advances(incoming.timing, previous.timing) &&
+        lead >= -stream_timeout && lead <= stream_timeout)
+      {
+        history.accepted = incoming;
+        history.candidate.reset();
+        observation = incoming.timing;
+        return true;
+      }
+      // Late samples cannot establish a new clock. Status rollback requires a gap and a second sample.
+      const bool is_rollback = timestamp_us < previous.timing.source_timestamp_us &&
+        !previous.timing.is_fresh(incoming.timing.received, stream_timeout);
+      if (!is_status || (is_same_publisher && !is_rollback && lead <= stream_timeout)) {
+        return false;
+      }
+    }
+
+    if (!history.candidate || history.candidate->publisher != incoming.publisher ||
+      !history.candidate->timing.is_fresh(incoming.timing.received, stream_timeout))
+    {
+      history.candidate = incoming;
+      return false;
+    }
+    const IncomingObservation & baseline = *history.candidate;
+    if (!advances(incoming.timing, baseline.timing) ||
+      incoming.timing.received - baseline.timing.received < minimum_confirmation_interval)
+    {
+      return false;
+    }
+    if (std::abs(source_lead(incoming.timing, baseline.timing).count()) > stream_timeout.count()) {
+      history.candidate = incoming;
+      return false;
+    }
+
+    if (history.accepted) {
+      if (history.accepted->publisher != incoming.publisher) {
+        retired_status_publisher = history.accepted->publisher;
+      }
+      begin_epoch(incoming.dds_timestamp_ns);
+    } else if (telemetry.connection_epoch == 0U) {
+      ++telemetry.connection_epoch;
+    }
+    history.accepted = incoming;
+    history.candidate.reset();
+    observation = incoming.timing;
+    return true;
+  }
+
+  /// Drops estimates and command observations from before the confirmed status discontinuity.
+  void begin_epoch(const std::int64_t dds_timestamp_ns)
+  {
+    VehicleTelemetry next{};
+    next.connection_epoch = telemetry.connection_epoch + 1U;
+    next.local_frame_revision = telemetry.local_frame_revision;
+    next.heading_revision = telemetry.heading_revision;
+    next.setpoint_publication_count = telemetry.setpoint_publication_count;
+    telemetry = next;
+    epoch_dds_start_ns = dds_timestamp_ns;
+    local_history = {};
+    global_history = {};
+    land_history = {};
+    battery_history = {};
+    last_acknowledgement.reset();
+  }
+
+  /// Evaluates all stream ages at one instant while holding the telemetry mutex.
+  VehicleTelemetry snapshot() const
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    const SteadyClock::time_point now = SteadyClock::now();
+    VehicleTelemetry result = telemetry;
+    const bool has_fresh_local = result.local_observation.is_fresh(now, timeout);
+    result.position_valid &= has_fresh_local;
+    result.velocity_valid &= has_fresh_local;
+    result.yaw_valid &= has_fresh_local;
+    result.status_valid &= result.status_observation.is_fresh(now, timeout);
+    result.land_state_valid = result.land_observation.is_fresh(now, slow_timeout);
+    result.battery_available &= result.battery_observation.is_fresh(now, slow_timeout);
+    if (!has_fresh_local) {
+      result.xy_global = false;
+      result.z_global = false;
+    }
+    if (!result.status_valid) {
+      result.armed = false;
+      result.offboard = false;
+      result.failsafe = false;
+      result.in_transition_mode = false;
+      result.vehicle_type = px4_msgs::msg::VehicleStatus::VEHICLE_TYPE_UNKNOWN;
+      result.navigation_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_MAX;
+    }
+    if (!result.land_state_valid) {
+      result.landed = false;
+    }
+    if (!result.battery_available) {
+      result.battery_percentage = std::numeric_limits<float>::quiet_NaN();
+    }
+    if (!result.global_observation.is_fresh(now, timeout)) {
+      result.geographic_position.reset();
+    }
+    return result;
   }
 
   /// Publishes the Offboard mode and a position setpoint in PX4 NED.
@@ -243,6 +472,15 @@ struct Px4Adapter::Implementation
 
   VehicleTelemetry telemetry{};
   mutable std::mutex mutex;
+  const Timeout timeout;
+  const Timeout slow_timeout;
+  StreamHistory local_history;
+  StreamHistory status_history;
+  StreamHistory land_history;
+  StreamHistory global_history;
+  StreamHistory battery_history;
+  std::optional<PublisherId> retired_status_publisher;
+  std::int64_t epoch_dds_start_ns{0};
   std::uint64_t acknowledgement_generation{0};
   std::optional<CommandAcknowledgement> last_acknowledgement;
   std::uint8_t system_id;
@@ -252,21 +490,22 @@ struct Px4Adapter::Implementation
   rclcpp::Subscription<px4_msgs::msg::VehicleLocalPosition>::SharedPtr local_position_subscription;
   rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr status_subscription;
   rclcpp::Subscription<px4_msgs::msg::VehicleLandDetected>::SharedPtr land_state_subscription;
+  rclcpp::Subscription<px4_msgs::msg::VehicleGlobalPosition>::SharedPtr global_position_subscription;
   rclcpp::Subscription<px4_msgs::msg::BatteryStatus>::SharedPtr battery_subscription;
   rclcpp::Subscription<px4_msgs::msg::VehicleCommandAck>::SharedPtr acknowledgement_subscription;
 };
 
 Px4Adapter::Px4Adapter(
-  rclcpp::Node & node, std::string topic_prefix, const std::uint8_t system_id)
+  rclcpp::Node & node, std::string topic_prefix, const std::uint8_t system_id,
+  const Timeout telemetry_timeout)
 : implementation_(std::make_shared<Implementation>(
-    node, normalize_px4_topic_prefix(topic_prefix), system_id))
+    node, normalize_px4_topic_prefix(topic_prefix), system_id, telemetry_timeout))
 {
 }
 
 VehicleTelemetry Px4Adapter::telemetry() const
 {
-  std::lock_guard<std::mutex> lock(implementation_->mutex);
-  return implementation_->telemetry;
+  return implementation_->snapshot();
 }
 
 void Px4Adapter::publish_position_setpoint(
