@@ -72,6 +72,35 @@ queues or executors. [Blind flood results](../../tests/blind_torture/FINDINGS.md
 - Each CI tier preserves an actionable report for a forced failure and marks absent or incomplete SITL or
   hardware evidence explicitly.
 
+## Verification record
+
+- The clean isolated package tier built eight packages and reported 193 passed results with zero
+  errors, failures, or skips. The run used application source revision
+  `3d6c0b906d25fa3a7c41519413b7aeae71dd8b67` and the launch registration delivered in
+  `1c64b3b79565f2aec918a5603783695874b165ea`. Run `./scripts/test-workspace packages`.
+  Artifacts are under `run-logs/packages-test-20261130T221915Z-96F06W/`.
+- Both headless ROS runners preserved separate verdicts for intentional assertion, teardown,
+  process exit, watchdog timeout, SIGINT and SIGTERM controls. Run
+  `python3 tests/test_torture_runner.py -v`.
+- The original unpaced flood missed its response deadlines. All nine bounded workload scenarios
+  passed across three repetitions. The measured Linux amd64 workload, exact commands and artifact
+  directories are in the [synthetic load record](../testing/OVERLOAD-VALIDATION.md).
+- The headless FT-01 tier passed at clean revision
+  `09fc2be3d87fb33945461fd2a938ad4c6d2749bb` with image
+  `sha256:cc5ca5037f4ad316e67d2c0c6ffac47b4959cdfdf48222d37a1e11a1bbf0003b`. Run
+  `./scripts/test-workspace sitl`. PX4 armed, visited all four waypoints and landed disarmed.
+  The case and qualification both returned status 0. The run captured 513 `/vehicle_state`
+  messages, a 12,109,704-byte PX4 ULog and exit statuses for all owned processes.
+  Artifacts are under `run-logs/sitl-test-20261130T222426Z-jkXaYp/runs/20261130T222644Z/`.
+- GitHub Actions defines package, synthetic and documentation checks and a separate scheduled
+  native-mission tier. The local entry points ran in the project image. Hosted execution and
+  artifact upload remain unverified.
+- The November 19 planner snapshot discrepancy remains open. The current tracked corpus passed
+  against historical buildable revision `7b805e74a948a520777263ab709ed31e14b1700f`.
+  The original raw bundle and its executed test bytes remain unavailable.
+- The isolated tier verifies desktop behavior. Pi steady-state and warm-up load, physical links,
+  and hardware qualification require the evidence in [Plan 09](09-pi-deployment-and-recovery.md).
+
 ## Repository changes
 
 - Update `tests/blind_torture/`, `tests/seeing_torture/`, `scripts/test-seeing-torture`,

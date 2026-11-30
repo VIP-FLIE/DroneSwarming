@@ -14,7 +14,7 @@ FT-01 executes an uploaded PX4 mission and requires the MAVLink link on UDP 1454
 
 ## Isolated verification tiers
 
-Build the pinned image and run the package tests from the checkout:
+Build the pinned image and run the package tests from the checkout.
 
 ```bash
 docker compose build development
@@ -26,7 +26,7 @@ Jazzy domain allocator and localhost discovery. Build logs, package test logs an
 are written to `run-logs/packages-test-<timestamp>-<suffix>/`.
 
 Run the [blind](../../tests/blind_torture/README.md) and
-[seeing](../../tests/seeing_torture/README.md) synthetic tiers with no PX4 or Gazebo process:
+[seeing](../../tests/seeing_torture/README.md) synthetic tiers with no PX4 or Gazebo process.
 
 ```bash
 ./scripts/test-workspace blind
@@ -36,7 +36,7 @@ Run the [blind](../../tests/blind_torture/README.md) and
 `--case flood` replays the unpaced bursts, including measured reply gaps. The
 [load validation record](OVERLOAD-VALIDATION.md) records the paced and unpaced results.
 
-Run the native square mission with real PX4 and Gazebo in a private, networkless container:
+Run the native square mission with real PX4 and Gazebo in a private, networkless container.
 
 ```bash
 ./scripts/test-workspace sitl
@@ -51,6 +51,22 @@ containers. Hardware qualification requires the evidence in the [readiness revie
 
 `./scripts/check-doc-links` verifies repository-relative documentation targets and headings. It
 counts references under ignored `run-logs/` and the generated diagram directory separately.
+
+### Diagnostic builds
+
+Run teardown and numeric-conversion investigations in separate disposable workspaces. Use
+`-DCMAKE_CXX_FLAGS="-g -fno-omit-frame-pointer -fsanitize=address"` for AddressSanitizer.
+Use `-DCMAKE_CXX_FLAGS="-g -fno-omit-frame-pointer -fsanitize=undefined,float-cast-overflow -fno-sanitize-recover=all"`
+for UBSan. The project image's GCC accepts the conversion sanitizer as a separate option.
+Set `ASAN_OPTIONS=abort_on_error=1:symbolize=1` or
+`UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1` for the corresponding test process. Save
+each process's stderr and status beside its build and package test logs.
+
+The November 30 image controls used separate binaries. An intentional out-of-range stack array
+read returned status 134 and a symbolized AddressSanitizer report. An intentional `1e300`
+floating-point-to-integer conversion returned status 1 and a symbolized UBSan report. The
+control results establish instrumentation availability. Distribution overlays and onboard
+deployments use the standard build settings.
 
 ## Start the simulation
 
