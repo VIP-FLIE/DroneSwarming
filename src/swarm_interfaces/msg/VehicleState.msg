@@ -12,6 +12,9 @@ float32 yaw_rad
 bool yaw_valid
 # Arm, mode, and failsafe flags require valid status. False flags alone are unknown.
 bool status_valid
+# In the commissioned fleet profile, fresh DDS and the MAVLink endpoint agree with the
+# configured PX4 system. False includes disabled verification or unavailable evidence.
+bool px4_identity_verified
 bool armed
 bool offboard
 bool holding

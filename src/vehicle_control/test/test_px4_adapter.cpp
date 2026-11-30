@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -22,6 +23,7 @@
 #include <rclcpp/rclcpp.hpp>
 
 #include "vehicle_control/command_transition.hpp"
+#include "vehicle_control/controller_identity.hpp"
 #include "vehicle_control/px4_adapter.hpp"
 #include "vehicle_control/vehicle_control_node.hpp"
 
@@ -32,17 +34,20 @@ namespace
 
 struct CommandTestTelemetry
 {
-  explicit CommandTestTelemetry(rclcpp::Node & node)
+  explicit CommandTestTelemetry(rclcpp::Node & node, const std::string & prefix = "/fmu")
   {
     const rclcpp::QoS qos = rclcpp::QoS(1).best_effort().transient_local();
-    status = node.create_publisher<px4_msgs::msg::VehicleStatus>("/fmu/out/vehicle_status_v1", qos);
+    status = node.create_publisher<px4_msgs::msg::VehicleStatus>(
+      prefix + "/out/vehicle_status_v1", qos);
     position = node.create_publisher<px4_msgs::msg::VehicleLocalPosition>(
-      "/fmu/out/vehicle_local_position_v1", qos);
+      prefix + "/out/vehicle_local_position_v1", qos);
     land = node.create_publisher<px4_msgs::msg::VehicleLandDetected>(
-      "/fmu/out/vehicle_land_detected", qos);
+      prefix + "/out/vehicle_land_detected", qos);
   }
 
-  bool publish_until_ready(rclcpp::executors::SingleThreadedExecutor & executor, Px4Adapter & adapter)
+  bool publish_until_ready(
+    rclcpp::executors::SingleThreadedExecutor & executor, Px4Adapter & adapter,
+    const std::uint8_t system_id = 1U)
   {
     const std::chrono::steady_clock::time_point deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -52,6 +57,8 @@ struct CommandTestTelemetry
       px4_msgs::msg::VehicleStatus status_message;
       status_message.timestamp = timestamp_us;
       status_message.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_DISARMED;
+      status_message.system_id = system_id;
+      status_message.component_id = 1U;
       status->publish(status_message);
       px4_msgs::msg::VehicleLocalPosition position_message;
       position_message.timestamp = timestamp_us;
@@ -79,6 +86,61 @@ struct CommandTestTelemetry
 };
 
 }  // namespace
+
+TEST(ControllerIdentity, RequiresOneConnectedAutopilotAndThePrimaryDdsComponent)
+{
+  EXPECT_EQ(classify_px4_status_identity(2U, 0U, 0U), ControllerIdentity::Unknown);
+  EXPECT_EQ(classify_px4_status_identity(2U, 2U, 1U), ControllerIdentity::Verified);
+  EXPECT_EQ(classify_px4_status_identity(2U, 3U, 1U), ControllerIdentity::Conflict);
+  EXPECT_EQ(classify_px4_status_identity(2U, 2U, 2U), ControllerIdentity::Conflict);
+  EXPECT_FALSE(has_expected_mavlink_autopilot(2U, {}));
+  EXPECT_FALSE(has_expected_mavlink_autopilot(2U, {3U}));
+  EXPECT_FALSE(has_expected_mavlink_autopilot(2U, {2U, 3U}));
+  EXPECT_FALSE(has_expected_mavlink_autopilot(2U, {2U, 2U}));
+  EXPECT_TRUE(has_expected_mavlink_autopilot(2U, {2U}));
+}
+
+TEST(Px4Adapter, RefusesCrossedIdentityAndLatchesAChangedStatusPublisher)
+{
+  rclcpp::init(0, nullptr);
+  {
+    const std::shared_ptr<rclcpp::Node> node = std::make_shared<rclcpp::Node>("fleet_identity_test");
+    rclcpp::executors::SingleThreadedExecutor executor;
+    executor.add_node(node);
+    Px4Adapter alpha(*node, "/identity_test/alpha/fmu", 2U, std::chrono::seconds(1), true);
+    Px4Adapter bravo(*node, "/identity_test/bravo/fmu", 3U, std::chrono::seconds(1), true);
+    CommandTestTelemetry alpha_stream(*node, "/identity_test/alpha/fmu");
+    CommandTestTelemetry bravo_stream(*node, "/identity_test/bravo/fmu");
+    EXPECT_FALSE(alpha_stream.publish_until_ready(executor, alpha, 3U));
+    EXPECT_NE(alpha.telemetry().connection_epoch, 0U);
+    EXPECT_FALSE(alpha_stream.publish_until_ready(executor, alpha, 2U));
+    EXPECT_FALSE(alpha.telemetry().position_valid);
+    if (bravo_stream.publish_until_ready(executor, bravo, 3U)) {
+      const VehicleTelemetry verified = bravo.telemetry();
+      CommandTestTelemetry duplicate_source(*node, "/identity_test/bravo/fmu");
+      const std::chrono::steady_clock::time_point deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+      const rclcpp::Clock clock(RCL_SYSTEM_TIME);
+      while (bravo.telemetry().status_valid && std::chrono::steady_clock::now() < deadline) {
+        px4_msgs::msg::VehicleStatus status;
+        status.timestamp = static_cast<std::uint64_t>(clock.now().nanoseconds() / 1000);
+        status.system_id = 3U;
+        status.component_id = 1U;
+        duplicate_source.status->publish(status);
+        executor.spin_some();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      EXPECT_FALSE(bravo.telemetry().status_valid);
+      EXPECT_FALSE(bravo.begin_command(
+        {px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM, 1.0F},
+        clock.now().nanoseconds() / 1000, 1U, verified, deadline, deadline).has_value());
+      EXPECT_FALSE(bravo_stream.publish_until_ready(executor, bravo, 3U));
+    } else {
+      ADD_FAILURE() << "Correctly configured Bravo controller never became ready";
+    }
+  }
+  rclcpp::shutdown();
+}
 
 TEST(CommandTransition, RequiresIndependentNewStatusEvenWithAnAcceptedAcknowledgment)
 {

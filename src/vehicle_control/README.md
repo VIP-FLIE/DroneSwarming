@@ -80,6 +80,12 @@ The startup-only `require_explicit_landing` parameter defaults to `false`. When 
 
 `mission_connection_url` defaults to `udpin://0.0.0.0:14540`. The selected MAVLink autopilot must match `px4_system_id`. Configure a separate MAVLink endpoint for each vehicle. DDS remains required for status, position, command acknowledgments, and cancellation confirmation. `VehicleState.holding` and `VehicleState.mission` expose fresh native mode status.
 
+`require_verified_px4_identity` enables the native fleet identity gate. It requires fresh DDS status
+from the primary component of the expected PX4 system and exactly one connected autopilot with that
+system ID on the configured MAVLink endpoint. A conflicting DDS status or a changed status publisher
+latches a conflict until the application restarts. `VehicleState.px4_identity_verified` reports the
+combined check. Commissioning verifies that both links lead to the assigned physical controller.
+
 Only one mission uploader may control a vehicle during an application run. The onboard mission guide defines the readback normalization, transfer drain, and restart rules. Do not upload or select mission items through QGroundControl while a ROS mission is active. Cancellation confirms native Hold, or landed/disarmed state before takeoff. Telemetry loss and external mode changes return failure; active PX4 failsafes are not overridden. After successful uploaded landing, the terminal contract is landed and disarmed; Auto Loiter is not required.
 
 Native Hold requires global position and follows PX4's configured Hold altitude policy. Standalone navigation, trajectories, and orbit accept native Hold in the simulation profile and establish a settled Offboard hold before motion.

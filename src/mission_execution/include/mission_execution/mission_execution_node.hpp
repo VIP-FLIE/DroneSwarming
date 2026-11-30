@@ -122,6 +122,7 @@ private:
 
   swarm_interfaces::FlightCapabilities flight_capabilities_;
   bool require_explicit_landing_{false};
+  bool require_verified_px4_identity_{false};
   double telemetry_timeout_sec_{1.0};
   double starting_position_timeout_sec_{10.0};
   double action_server_timeout_sec_{10.0};

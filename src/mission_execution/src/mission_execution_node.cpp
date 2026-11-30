@@ -510,6 +510,9 @@ MissionExecutionNode::MissionExecutionNode(const rclcpp::NodeOptions & options)
   startup_setting.additional_constraints.clear();
   startup_setting.description = "Require a fixed WGS84 and AMSL recovery destination on stored routes";
   require_explicit_landing_ = declare_parameter<bool>("require_explicit_landing", false, startup_setting);
+  startup_setting.description = "Require the local controller to verify its commissioned PX4 identity";
+  require_verified_px4_identity_ = declare_parameter<bool>(
+    "require_verified_px4_identity", false, startup_setting);
   telemetry_timeout_sec_ = declare_parameter<double>("telemetry_timeout_sec", 1.0);
   starting_position_timeout_sec_ = declare_parameter<double>("starting_position_timeout_sec", 10.0);
   action_server_timeout_sec_ = declare_parameter<double>("action_server_timeout_sec", 10.0);
@@ -716,6 +719,13 @@ bool MissionExecutionNode::reserve_command(
     RCLCPP_WARN(get_logger(), "Rejecting command: goal fields are invalid");
     return false;
   }
+  if (require_verified_px4_identity_) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (!has_fresh_state()) {
+      RCLCPP_WARN(get_logger(), "Rejecting command: commissioned PX4 identity unavailable");
+      return false;
+    }
+  }
   std::lock_guard<std::mutex> lock(command_mutex_);
   if (stopping_.load() || landing_pending_ || (command_active_ && !is_landing)) {
     RCLCPP_WARN(get_logger(), "Rejecting command: another command or landing is active");
@@ -736,6 +746,7 @@ bool MissionExecutionNode::has_fresh_state() const
 {
   return has_vehicle_state_ && latest_vehicle_state_.connection_epoch != 0U &&
          latest_vehicle_state_.header.frame_id == local_frame_id_ &&
+         (!require_verified_px4_identity_ || latest_vehicle_state_.px4_identity_verified) &&
          std::chrono::steady_clock::now() - vehicle_state_received_ <=
          std::chrono::duration<double>(telemetry_timeout_sec_);
 }
