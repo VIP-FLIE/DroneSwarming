@@ -6,12 +6,13 @@ from __future__ import annotations
 import json
 import math
 import random
+import signal
 import time
 import unittest
 
-from harness import Harness, JsonValue, resolve, resolve_batch, starting_state
-
 from swarm_interfaces.srv import PlanFlight
+
+from harness import Harness, JsonValue, resolve, resolve_batch, starting_state
 
 MUTATION_SEED = 20261119
 
@@ -65,6 +66,23 @@ class PlannerFaults(unittest.TestCase):
         self.assertTrue(
             all(position.altitude_amsl_m == 503.0 for position in response.waypoint_positions)
         )
+
+    def test_planner_sigint_while_idle(self) -> None:
+        """An idle planner exits cleanly when interrupted."""
+        process = self.harness.processes[0]
+        self.harness.record_event('process_signal', pid=process.pid, shutdown_signal=signal.SIGINT)
+        process.send_signal(signal.SIGINT)
+        self.assertEqual(process.wait(timeout=2.0), 0)
+
+    def test_planner_sigterm_with_queued_requests(self) -> None:
+        """A planner with service requests queued exits cleanly on termination."""
+        self.assertTrue(resolve(self.client.call_async(request())).success)
+        for _ in range(32):
+            self.client.call_async(request())
+        process = self.harness.processes[0]
+        self.harness.record_event('process_signal', pid=process.pid, shutdown_signal=signal.SIGTERM)
+        process.send_signal(signal.SIGTERM)
+        self.assertEqual(process.wait(timeout=2.0), 0)
 
     def test_positive_tolerance_cannot_underflow_to_default_sentinel(self) -> None:
         """A positive JSON tolerance must survive float32 narrowing or be rejected."""

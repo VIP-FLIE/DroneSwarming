@@ -86,3 +86,20 @@ Reproduce shutdown behavior on the installed runtime before choosing a mitigatio
 - Update container shutdown or init settings only if the recorded signal behavior requires it. Run teardown
   under Linux container, Mac simulator target, and native Pi launch and supervisor paths. Record whether the
   process received the signal, the ROS context state, output cessation, and PX4 state.
+
+## First checkpoint evidence
+
+The Linux amd64 project image was `sha256:cc5ca5037f4ad316e67d2c0c6ffac47b4959cdfdf48222d37a1e11a1bbf0003b`.
+The isolated runs used ROS 2 Jazzy, `ros-jazzy-rclpy` `7.1.12-1noble.20260902.053513`, and Python 3.12.3.
+The source snapshots in the run artifacts identify the checkpoint built over `2d682db`.
+
+| Check | Evidence |
+| --- | --- |
+| Clean `2d682db` synthetic executor baseline | Navigation reported success after telemetry expired. See `run-logs/seeing-test-20261130T210037Z-H5Z1OW/cases/report.md`. |
+| Checkpoint synthetic executor | The expired-telemetry and native local-reset cases passed. The broader run passed 10 of 14 cases. The remaining cases recorded 10 of 48 flood replies, an invalid orbit admitted past preflight, and two invalid native progress results. See `run-logs/seeing-test-20261130T210523Z-BIIYRv/cases/report.md`. |
+| Checkpoint package build and tests | Eight packages built. `colcon test-result --verbose` reported 96 tests, zero failures, and zero errors. The command-authority test verified cancellation and drain before queued landing. See `run-logs/packages-test-20261130T210523Z-gO3lXe/test-result.log`. |
+| Standalone planner baseline and checkpoint | The baseline SIGTERM run reproduced an invalid wait-set context and exit 1. The checkpoint exited 0 in 40 idle or queued-request signal probes and two signals during ROS initialization. Invalid startup arguments exited 1. See `run-logs/plan-06-planner-signals/`. |
+| Checkpoint synthetic planner shutdown | Three idle SIGINT cases and three queued-request SIGTERM cases exited 0. See `run-logs/packages-test-20261130T210523Z-gO3lXe/planner-signals/report.md`. |
+
+Further work includes correlated supervision and drain, independent physical and authority postconditions,
+typed worker teardown, restart reconciliation, SITL recovery, and Mac and Pi shutdown evidence.

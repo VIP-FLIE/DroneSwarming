@@ -45,6 +45,8 @@ private:
   using FlightPlanHandle = rclcpp_action::ServerGoalHandle<FlightPlan>;
   using PlanFlight = swarm_interfaces::srv::PlanFlight;
 
+  enum class ChildOperation {Takeoff, LocalFlight, Orbit, NativeMission, Landing};
+
   /// Reserves one command or schedules landing ahead of the interrupted command.
   bool reserve_command(bool is_goal_valid, bool is_landing = false);
   /// Reports shutdown or a pending landing that interrupts ordinary flight work.
@@ -53,6 +55,9 @@ private:
   bool has_fresh_state() const;
   /// Returns a diagnostic when state cannot support the selected operation.
   std::string state_error(bool is_takeoff, bool is_landing, bool requires_yaw);
+  /// Checks the state required during child execution in its original connection epoch.
+  std::string active_state_error(
+    ChildOperation operation, std::uint64_t connection_epoch, bool requires_yaw = false);
   /// Captures fresh local and fused geographic positions for one mission start.
   swarm_interfaces::msg::VehicleState starting_state(
     const std::function<bool()> & is_interrupted);
