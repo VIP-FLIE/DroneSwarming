@@ -41,6 +41,8 @@ When `orbit_after_waypoints` is true, the mission runs `OrbitPoint` after the wa
 
 The action server runs mission work on a worker thread and uses asynchronous action clients. A mission cancellation requests cancellation of the active child and waits for its terminal result before ending the mission.
 
+SIGINT and SIGTERM stop new admissions before the ROS context shuts down. The executor gives an active child up to 750 milliseconds to drain during shutdown. An outstanding child produces an unsuccessful result with unknown terminal state while ROS is available. The node joins the worker before the ROS executor stops.
+
 Mission lifecycle events use ROS logging. The action feedback stream reports waypoint progress and OrbitPoint progress without logging each control setpoint.
 
 JSON plans enter this node as content in `ExecuteFlightPlan.plan_json`. The executor captures a single valid start state, sends the content and `vehicle_id` to `mission_planner/plan_flight`, validates the translated response, and dispatches one fixed geographic route. JSON is limited to 65,536 bytes. The planner service deadline uses `action_server_timeout_sec`. Cancellation and explicit landing also interrupt planning; late responses cannot execute.

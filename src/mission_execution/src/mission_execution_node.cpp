@@ -24,6 +24,7 @@ namespace
 constexpr std::chrono::milliseconds callback_poll_interval(100);
 constexpr double minimum_child_result_timeout_sec = 60.0;
 constexpr std::chrono::seconds cancellation_grace_period(15);
+constexpr std::chrono::milliseconds shutdown_grace_period(750);
 constexpr double result_timeout_margin_sec = 30.0;
 constexpr double minimum_look_at_distance_m = 0.1;
 constexpr float minimum_orbit_radius_m = 1.0F;
@@ -129,6 +130,7 @@ ChildActionOutcome run_child_action(
   const std::chrono::steady_clock::time_point & response_deadline,
   const std::chrono::steady_clock::time_point & result_deadline,
   const std::function<bool()> & parent_is_canceling,
+  const std::function<bool()> & is_stopping,
   const std::function<std::string()> & validate_state,
   const std::function<std::string()> & execution_error,
   FeedbackCallback feedback_callback,
@@ -257,6 +259,7 @@ ChildActionOutcome run_child_action(
   bool child_timed_out = false;
   std::string execution_failure;
   std::chrono::steady_clock::time_point cancel_deadline = result_deadline;
+  std::optional<std::chrono::steady_clock::time_point> shutdown_deadline;
   for (;;) {
     if (!rclcpp::ok()) {
       std::lock_guard<std::mutex> lock(child_state->mutex);
@@ -264,6 +267,9 @@ ChildActionOutcome run_child_action(
       return {false, "ROS shutdown interrupted the command", false};
     }
     const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+    if (is_stopping() && !shutdown_deadline) {
+      shutdown_deadline = now + shutdown_grace_period;
+    }
     if (execution_failure.empty()) {
       execution_failure = execution_error();
     }
@@ -314,6 +320,11 @@ ChildActionOutcome run_child_action(
       cancel_deadline = std::is_same_v<ActionT, swarm_interfaces::action::Land> ?
         std::max(result_deadline, now + cancellation_grace_period) :
         now + cancellation_grace_period;
+    }
+    if (shutdown_deadline && now >= *shutdown_deadline) {
+      std::lock_guard<std::mutex> lock(child_state->mutex);
+      child_state->record(ChildEvent::LoseContact);
+      return {false, "Executor shutdown interrupted child drain; terminal state is unknown", false};
     }
     if (cancellation_sent && now >= cancel_deadline) {
       std::lock_guard<std::mutex> lock(child_state->mutex);
@@ -576,7 +587,8 @@ MissionExecutionNode::MissionExecutionNode(const rclcpp::NodeOptions & options)
     },
     [](const std::shared_ptr<MissionHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
     [this](const std::shared_ptr<MissionHandle> handle) {
-      enqueue([this, handle]() {execute_mission<Mission>(handle, handle->get_goal());});
+      enqueue_goal<Mission>(
+        handle, [this, handle]() {execute_mission<Mission>(handle, handle->get_goal());});
     });
 
   planner_client_ = create_client<PlanFlight>("mission_planner/plan_flight");
@@ -589,12 +601,17 @@ MissionExecutionNode::MissionExecutionNode(const rclcpp::NodeOptions & options)
     },
     [](const std::shared_ptr<FlightPlanHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
     [this](const std::shared_ptr<FlightPlanHandle> handle) {
-      enqueue([this, handle]() {execute_flight_plan(handle);});
+      enqueue_goal<FlightPlan>(handle, [this, handle]() {execute_flight_plan(handle);});
     });
   worker_thread_ = std::thread(&MissionExecutionNode::worker_loop, this);
 }
 
 MissionExecutionNode::~MissionExecutionNode()
+{
+  stop();
+}
+
+void MissionExecutionNode::stop()
 {
   stopping_.store(true);
   {
@@ -763,7 +780,7 @@ typename rclcpp_action::Server<ActionT>::SharedPtr MissionExecutionNode::create_
              rclcpp_action::CancelResponse::ACCEPT;
     },
     [this, client, is_landing](const std::shared_ptr<Handle> handle) {
-      enqueue([this, handle, client, is_landing]() {
+      enqueue_goal<ActionT>(handle, [this, handle, client, is_landing]() {
         execute_operation<ActionT>(handle, client, is_landing);
       }, is_landing);
     });
@@ -827,6 +844,7 @@ void MissionExecutionNode::execute_operation(
       client, child_pending_, goal_handle->get_goal_id(), child_goal,
       deadline_after(action_server_timeout_sec_), deadline_after(result_timeout_sec),
       is_interrupted,
+      [this]() {return stopping_.load();},
       [this, is_landing, requires_yaw]() {
         return state_error(
           std::is_same_v<ActionT, swarm_interfaces::action::Takeoff>, is_landing, requires_yaw);
@@ -843,8 +861,13 @@ void MissionExecutionNode::execute_operation(
         *result = child_result;
       });
     result->success = outcome.succeeded && !is_interrupted();
-    result->message = !is_landing && command_is_interrupted() ?
-      "Command superseded by explicit landing: " + outcome.message : outcome.message;
+    result->message = outcome.message;
+    if (!is_landing) {
+      std::lock_guard<std::mutex> lock(command_mutex_);
+      if (landing_pending_) {
+        result->message = "Command superseded by explicit landing: " + outcome.message;
+      }
+    }
     if (result->success) {
       goal_handle->succeed(result);
     } else {
@@ -856,24 +879,56 @@ void MissionExecutionNode::execute_operation(
   }
 }
 
-void MissionExecutionNode::enqueue(std::function<void()> job, const bool is_landing)
+template<typename ActionT>
+void MissionExecutionNode::enqueue_goal(
+  const std::shared_ptr<rclcpp_action::ServerGoalHandle<ActionT>> & handle,
+  std::function<void()> job, const bool is_landing)
 {
-  {
-    std::lock_guard<std::mutex> lock(worker_mutex_);
-    worker_jobs_.push_back([this, job = std::move(job), is_landing]() {
+  std::function<void()> accepted_work = [this, handle, job = std::move(job), is_landing]() {
+      std::string failure;
       try {
+        if (stopping_.load()) {
+          throw std::runtime_error("Executor shutdown interrupted the accepted command");
+        }
         job();
       } catch (const std::exception & exception) {
-        RCLCPP_ERROR(get_logger(), "Unhandled command error: %s", exception.what());
+        failure = exception.what();
+      } catch (...) {
+        failure = "Command worker threw a nonstandard exception";
       }
-      std::lock_guard<std::mutex> command_lock(command_mutex_);
-      if (is_landing) {
-        landing_pending_ = false;
+      try {
+        if (rclcpp::ok() && handle->is_active()) {
+          std::shared_ptr<typename ActionT::Result> result =
+            std::make_shared<typename ActionT::Result>();
+          result->message = failure.empty() ?
+            "Command worker returned without completing the accepted goal" : std::move(failure);
+          finish_unsuccessful<ActionT>(handle, result, false);
+        }
+      } catch (const std::exception & exception) {
+        RCLCPP_ERROR(get_logger(), "Could not complete accepted command: %s", exception.what());
+      } catch (...) {
+        RCLCPP_ERROR(get_logger(), "Could not complete accepted command due to an unknown error");
       }
-      command_active_ = landing_pending_;
-    });
+      release_command(is_landing);
+    };
+  {
+    std::lock_guard<std::mutex> lock(worker_mutex_);
+    if (!worker_stopping_) {
+      worker_jobs_.push_back(std::move(accepted_work));
+      worker_condition_.notify_one();
+      return;
+    }
   }
-  worker_condition_.notify_one();
+  accepted_work();
+}
+
+void MissionExecutionNode::release_command(const bool is_landing)
+{
+  std::lock_guard<std::mutex> lock(command_mutex_);
+  if (is_landing) {
+    landing_pending_ = false;
+  }
+  command_active_ = landing_pending_;
 }
 
 void MissionExecutionNode::worker_loop()
@@ -1086,6 +1141,7 @@ void MissionExecutionNode::execute_mission(
       deadline_after(action_server_timeout_sec_), checked_deadline(
         std::chrono::steady_clock::now(), budget.total_sec, maximum_route_result_timeout_sec),
       parent_is_canceling,
+      [this]() {return stopping_.load();},
       [this, connection_epoch]() {
         const std::string state_failure = state_error(true, false, false);
         return state_failure.empty() ? global_state_error(connection_epoch) : state_failure;
@@ -1200,6 +1256,7 @@ void MissionExecutionNode::execute_mission(
         orbit_client_, child_pending_, goal_handle->get_goal_id(), orbit_goal,
         deadline_after(action_server_timeout_sec_), deadline_after(orbit_result_timeout),
         parent_is_canceling,
+        [this]() {return stopping_.load();},
         [this, connection_epoch]() {
           return mission_handoff_state(MissionHandoff::NativeHold, connection_epoch, true) ?
             std::string{} : "Fresh vehicle state lost native Hold before orbit dispatch";
@@ -1247,6 +1304,7 @@ void MissionExecutionNode::execute_mission(
         land_client_, child_pending_, goal_handle->get_goal_id(), land_goal,
         deadline_after(action_server_timeout_sec_), deadline_after(child_result_timeout_sec_),
         parent_is_canceling,
+        [this]() {return stopping_.load();},
         [this, connection_epoch]() {
           return mission_handoff_state(MissionHandoff::OffboardHold, connection_epoch, true) ?
             std::string{} : "Fresh vehicle state lost Offboard hold before landing dispatch";
