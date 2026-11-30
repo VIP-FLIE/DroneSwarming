@@ -60,3 +60,11 @@ ros2 launch drone_bringup single_vehicle.launch.py \
 ```
 
 Run both nodes as the same effective UID. The vehicle controller creates a mode-0600 socket and a lock file in the mode-0700 directory. Use a separate path for each vehicle. The native profile runs without a supervisor socket. Remove the temporary directory after both nodes exit.
+
+
+## Fixed-sector search simulation
+
+`fleet_search_simulation.launch.py` validates a manifest and an approved version 2 sector plan.
+It starts the native application and fixed-sector coordinator in each aircraft namespace. Flight
+commands default to disabled. The [isolated runtime guide](../swarm_coordination/README.md#isolated-runtime)
+defines the example, authorized local controls, and completion evidence.

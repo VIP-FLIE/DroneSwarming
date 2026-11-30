@@ -15,6 +15,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
 
+    from swarm_geometry.geography import GeographicOrigin
+
     from swarm_coordination.sector_plan import SectorAssignment
 
 _ROS_NAMESPACE = re.compile(r'(/[A-Za-z_][A-Za-z0-9_]*)+')
@@ -23,6 +25,7 @@ _ROS_NAMESPACE = re.compile(r'(/[A-Za-z_][A-Za-z0-9_]*)+')
 class TaskStatus(StrEnum):
     """Describe the peer's reported synthetic task state."""
 
+    UNKNOWN = 'unknown'
     ACCEPTED = 'accepted'
     EXECUTING = 'executing'
     COMPLETED = 'completed'
@@ -96,6 +99,11 @@ class SyntheticSectorReceiver:
     def reservations(self) -> tuple[SectorAssignment, ...]:
         """Return every preassigned reservation for the duration of the simulated sortie."""
         return self._plan.assignments
+
+    @property
+    def site_origin(self) -> GeographicOrigin:
+        """Return the fixed origin of every phase reserve."""
+        return self._plan.site_origin
 
     def local_assignment(self) -> SectorAssignment:
         """Return the local assignment if compatible peer evidence has resolved any mismatch."""

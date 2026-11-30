@@ -16,7 +16,11 @@ from swarm_geometry.geography import GeographicOrigin
 if TYPE_CHECKING:
     from pathlib import Path
 
-_SCHEMA_VERSION = 1
+_RESERVATION_SCHEMA_VERSION = 1
+_NATIVE_ROUTE_SCHEMA_VERSION = 2
+_MAX_WAYPOINTS = 256
+_MAX_CLIMB_M = 120.0
+_NATIVE_PLAN_CLEARANCE_M = 1.0
 _MAX_PLAN_BYTES = 65_536
 _MAX_ASSIGNMENTS = 64
 _ENU_DIMENSIONS = 3
@@ -36,6 +40,17 @@ class ReservedVolume:
     minimum_enu_m: tuple[float, float, float]
     maximum_enu_m: tuple[float, float, float]
 
+    def contains(
+        self, point_enu_m: tuple[float, float, float], margins_m: tuple[float, float, float]
+    ) -> bool:
+        """Check that an ENU point and its stated margins fit inside this reserve."""
+        return all(
+            lower + margin <= coordinate <= upper - margin
+            for lower, upper, coordinate, margin in zip(
+                self.minimum_enu_m, self.maximum_enu_m, point_enu_m, margins_m, strict=True
+            )
+        )
+
     def overlaps(self, other: ReservedVolume) -> bool:
         """Treat contact on the boundary as a conflict."""
         return all(
@@ -51,12 +66,22 @@ class ReservedVolume:
 
 
 @dataclass(frozen=True, slots=True)
+class NativeSectorRoute:
+    """Retain the v2 fixed native route in the site's shared ENU frame."""
+
+    takeoff_climb_m: float
+    waypoints_enu_m: tuple[tuple[float, float, float], ...]
+    landing_enu_m: tuple[float, float, float]
+
+
+@dataclass(frozen=True, slots=True)
 class SectorAssignment:
     """Reserve all declared phase volumes for one aircraft and one task."""
 
     aircraft_id: str
     task_id: str
     volumes: tuple[ReservedVolume, ...]
+    route: NativeSectorRoute | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,8 +118,12 @@ def load_sector_plan(path: Path, *, approved_sha256: str) -> SectorPlan:
     fields = _fields(
         document, {'schema_version', 'site_id', 'plan_id', 'site_origin', 'assignments'}
     )
-    if type(fields['schema_version']) is not int or fields['schema_version'] != _SCHEMA_VERSION:
-        message = f'sector plan schema_version must be {_SCHEMA_VERSION}'
+    schema_version = fields['schema_version']
+    if type(schema_version) is not int or schema_version not in {
+        _RESERVATION_SCHEMA_VERSION,
+        _NATIVE_ROUTE_SCHEMA_VERSION,
+    }:
+        message = 'sector plan schema_version must be 1 or 2'
         raise SectorPlanError(message)
 
     origin_fields = _fields(
@@ -114,7 +143,10 @@ def load_sector_plan(path: Path, *, approved_sha256: str) -> SectorPlan:
     if not isinstance(entries, list) or not 1 <= len(entries) <= _MAX_ASSIGNMENTS:
         message = f'assignments must contain between 1 and {_MAX_ASSIGNMENTS} entries'
         raise SectorPlanError(message)
-    assignments = tuple(_parse_assignment(entry) for entry in entries)
+    assignments = tuple(
+        _parse_assignment(entry, requires_route=schema_version == _NATIVE_ROUTE_SCHEMA_VERSION)
+        for entry in entries
+    )
     _validate_reservations(assignments)
     return SectorPlan(
         _identifier(fields['site_id'], 'site_id'),
@@ -174,9 +206,12 @@ def _enu_corner(value: object, field: str) -> tuple[float, float, float]:
     return _finite_number(east, field), _finite_number(north, field), _finite_number(up, field)
 
 
-def _parse_assignment(value: object) -> SectorAssignment:
+def _parse_assignment(value: object, *, requires_route: bool) -> SectorAssignment:
     """Read one aircraft's task and its five closed reserves."""
-    fields = _fields(value, {'aircraft_id', 'task_id', 'volumes'})
+    expected = {'aircraft_id', 'task_id', 'volumes'}
+    if requires_route:
+        expected.add('route')
+    fields = _fields(value, expected)
     aircraft_id = _identifier(fields['aircraft_id'], 'aircraft_id')
     volumes = _fields(fields['volumes'], set(_PHASES))
     reserved_volumes: list[ReservedVolume] = []
@@ -189,9 +224,67 @@ def _parse_assignment(value: object) -> SectorAssignment:
             message = f'{field_prefix} must have positive extent along every ENU axis'
             raise SectorPlanError(message)
         reserved_volumes.append(ReservedVolume(phase, minimum, maximum))
+    route = _parse_native_route(fields['route'], reserved_volumes) if requires_route else None
     return SectorAssignment(
-        aircraft_id, _identifier(fields['task_id'], 'task_id'), tuple(reserved_volumes)
+        aircraft_id, _identifier(fields['task_id'], 'task_id'), tuple(reserved_volumes), route
     )
+
+
+def _parse_native_route(value: object, volumes: list[ReservedVolume]) -> NativeSectorRoute:
+    """Validate phase handoffs so every straight segment has one containing reserve."""
+    fields = _fields(
+        value,
+        {
+            'takeoff_climb_m',
+            'departure_exit_enu_m',
+            'survey_waypoints_enu_m',
+            'landing_approach_enu_m',
+            'landing_enu_m',
+        },
+    )
+    climb_m = _finite_number(fields['takeoff_climb_m'], 'takeoff_climb_m')
+    if not 0.0 < climb_m <= _MAX_CLIMB_M:
+        message = 'takeoff_climb_m must be positive and within the native flight limit'
+        raise SectorPlanError(message)
+    survey_values = fields['survey_waypoints_enu_m']
+    if not isinstance(survey_values, list) or not 1 <= len(survey_values) <= _MAX_WAYPOINTS - 2:
+        message = 'native route requires survey waypoints within the 256-waypoint route limit'
+        raise SectorPlanError(message)
+    survey_waypoints = tuple(_enu_corner(value, 'survey waypoint') for value in survey_values)
+    exit_point = _enu_corner(fields['departure_exit_enu_m'], 'departure exit')
+    approach = _enu_corner(fields['landing_approach_enu_m'], 'landing approach')
+    landing = _enu_corner(fields['landing_enu_m'], 'landing')
+    departure, survey, hold, return_volume, landing_volume = volumes
+    clearance = (_NATIVE_PLAN_CLEARANCE_M,) * _ENU_DIMENSIONS
+    route_requirements = (
+        (departure, (exit_point,)),
+        (survey, (exit_point, *survey_waypoints)),
+        (return_volume, (survey_waypoints[-1], approach)),
+        (landing_volume, (approach, landing)),
+        (hold, (exit_point, *survey_waypoints, approach)),
+    )
+    for volume, points in route_requirements:
+        if any(not volume.contains(point, clearance) for point in points):
+            message = f'native route or handoff exceeds the {volume.phase} reserve and clearance'
+            raise SectorPlanError(message)
+    if approach[2] <= landing[2]:
+        message = 'landing approach must be above the landing destination'
+        raise SectorPlanError(message)
+    # An explicit local Auto Land can interrupt the mission at its present position.
+    for volume in volumes:
+        if not all(
+            landing_lower <= lower <= upper <= landing_upper
+            for landing_lower, lower, upper, landing_upper in zip(
+                landing_volume.minimum_enu_m,
+                volume.minimum_enu_m,
+                volume.maximum_enu_m,
+                landing_volume.maximum_enu_m,
+                strict=True,
+            )
+        ):
+            message = f'landing reserve must enclose {volume.phase} for in-place local landing'
+            raise SectorPlanError(message)
+    return NativeSectorRoute(climb_m, (exit_point, *survey_waypoints, approach), landing)
 
 
 def _validate_reservations(assignments: tuple[SectorAssignment, ...]) -> None:
