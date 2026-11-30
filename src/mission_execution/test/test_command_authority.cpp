@@ -16,6 +16,7 @@
 
 #include "mission_execution/child_lifecycle.hpp"
 #include "mission_execution/mission_execution_node.hpp"
+#include "synthetic_supervisor.hpp"
 #include <swarm_geometry/geography.hpp>
 
 namespace mission_execution
@@ -162,11 +163,13 @@ protected:
   {
     static unsigned int test_number = 0;
     const std::string test_namespace = "/command_test_" + std::to_string(++test_number);
+    supervisor_ = std::make_unique<testing::SyntheticSupervisor>(1U);
     rclcpp::NodeOptions options;
     options.arguments({"--ros-args", "-r", "__ns:=" + test_namespace});
     options.parameter_overrides({
       rclcpp::Parameter("enable_flight_commands", true),
       rclcpp::Parameter("flight_capability_profile", "offboard_simulation"),
+      rclcpp::Parameter("local_supervisor_socket", supervisor_->path),
       rclcpp::Parameter("telemetry_timeout_sec", 0.3),
       rclcpp::Parameter("starting_position_timeout_sec", 0.5),
       rclcpp::Parameter("action_server_timeout_sec", 0.5)});
@@ -295,6 +298,7 @@ protected:
     return goal;
   }
 
+  std::unique_ptr<testing::SyntheticSupervisor> supervisor_;
   std::unique_ptr<ControlledAction<FlyMission>> onboard_;
   std::shared_ptr<MissionExecutionNode> mission_;
   std::shared_ptr<rclcpp::Node> peer_;

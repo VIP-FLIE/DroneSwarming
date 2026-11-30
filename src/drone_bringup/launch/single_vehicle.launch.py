@@ -20,6 +20,9 @@ def generate_launch_description() -> LaunchDescription:
         'flight_capability_profile': ParameterValue(
             LaunchConfiguration('flight_capability_profile'), value_type=str
         ),
+        'local_supervisor_socket': ParameterValue(
+            LaunchConfiguration('local_supervisor_socket'), value_type=str
+        ),
     }
     orbit_limits = {
         parameter: ParameterValue(LaunchConfiguration(parameter), value_type=float)
@@ -62,6 +65,11 @@ def generate_launch_description() -> LaunchDescription:
             default_value='native',
             choices=['native', 'offboard_simulation'],
             description='Native mission and landing, or experimental simulation operations',
+        ),
+        DeclareLaunchArgument(
+            'local_supervisor_socket',
+            default_value='',
+            description='Private local socket required by the enabled Offboard simulation profile',
         ),
         DeclareLaunchArgument('mission_connection_url', default_value='udpin://0.0.0.0:14540'),
         DeclareLaunchArgument('setpoint_rate_hz', default_value='20.0'),

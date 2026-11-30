@@ -10,7 +10,7 @@ command runs one case and records its telemetry, action results, and assertions.
 simulation session runs Gazebo, PX4, the XRCE-DDS Agent, and the application. QGroundControl runs
 on the host.
 
-FT-01 executes an uploaded PX4 mission and requires the MAVLink link on UDP 14540 and a valid global reference. Other cases use experimental standalone Offboard operations under the opt-in `offboard_simulation` profile. The prototype retained hold expires after 2 seconds. Cases requiring longer post-action holds need local supervisor renewal. See [onboard missions](../architecture/PX4-ONBOARD-MISSIONS.md) for setup and cancellation behavior.
+FT-01 executes an uploaded PX4 mission and requires the MAVLink link on UDP 14540 and a valid global reference. Other cases use experimental standalone Offboard operations under the [supervised Offboard simulation profile](../../src/drone_bringup/README.md). The same executor renews confirmed holds between test steps. See [onboard missions](../architecture/PX4-ONBOARD-MISSIONS.md) for setup and cancellation behavior.
 
 ## Isolated verification tiers
 
@@ -99,7 +99,7 @@ Confirm that Gazebo shows the X500 and QGroundControl shows the vehicle with upd
 ros2 launch drone_bringup single_vehicle.launch.py enable_flight_commands:=true flight_capability_profile:=native
 ```
 
-Use the native example for FT-01. For experimental standalone cases in isolated SITL, select `flight_capability_profile:=offboard_simulation`. Check the `vehicle_control` startup diagnostics for the effective profile and master switch.
+Use the native example for FT-01. For experimental standalone cases in isolated SITL, use the bringup instructions for private socket setup. Check the `vehicle_control` startup diagnostics for the effective profile and master switch.
 
 ## Run one flight
 

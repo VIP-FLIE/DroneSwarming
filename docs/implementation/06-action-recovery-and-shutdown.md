@@ -124,3 +124,16 @@ typed worker teardown, restart reconciliation, SITL recovery, and Mac and Pi shu
   showed the vehicle was airborne. The executor returned `LAND_UNCONFIRMED` and `landed=false`.
   The blocked landing returned `LAND_NOT_SENT`. See
   `run-logs/plan-06-landing-evidence-d93468d/` for commands, source hashes, and reports.
+
+## Executor supervision evidence
+
+- Revision `2493505` passed 20 repetitions of the four packet and lease decision tests. Revision
+  `02b15cd` passed 20 repetitions of the four socket transport tests. Their artifact directories
+  `run-logs/plan-06-supervision-codec/` and `run-logs/plan-06-supervisor-client-2493505/` contain
+  the build and package checks.
+- The executor wiring passed the affected packages, six seeing cases, and three blind cases in the
+  networkless image. One seeing case withheld renewal responses and verified child cancellation within
+  the public result deadline. A separate case verified zero ROS child dispatch with the supervisor
+  endpoint missing. The remaining cases covered SIGTERM drain, duplicate cancellation, late acceptance,
+  an uncooperative child, and explicit landing preemption. See `run-logs/plan-06-supervised-executor-final/`
+  for the source hashes and exact commands.

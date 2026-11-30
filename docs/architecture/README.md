@@ -13,6 +13,7 @@ flowchart LR
     Planner -->|Typed route| Executor
     Executor -->|Internal action| Control[vehicle_control]
     Control -->|VehicleState| Executor
+    Executor <-->|Local Offboard supervision| Control
     Control <-->|DDS telemetry and commands| PX4[PX4]
     Control <-->|MAVLink upload and progress| PX4
 ```
@@ -55,7 +56,7 @@ The public and internal flight action servers default to disabled. Their startup
 | OrbitPoint | Native PX4 `DO_ORBIT` | Count measured revolutions, check requested heading, and restore Offboard hold |
 | Standalone Land | Native PX4 Auto Land | Confirm touchdown, disarming, and Auto Loiter |
 
-Native missions and landing use no application Offboard stream. Local operations require admitted authority, fresh phase-specific telemetry, an intact connection epoch and frame, and a valid target. The stream defaults to 20 Hz. Native mission cancellation confirms Hold. Confirmed local cancellation can retain up to 2 seconds of Offboard hold pending local supervisor renewal. [Onboard missions](PX4-ONBOARD-MISSIONS.md) documents the changed acceptance and interruption contracts.
+Native missions and landing use no application Offboard stream. Local operations require admitted authority, fresh phase-specific telemetry, an intact connection epoch and frame, and a valid target. The stream defaults to 20 Hz. Native mission cancellation confirms Hold. Local cancellation can retain a confirmed Offboard hold while the same executor session renews its lease. A private local socket binds authorization to the exact internal goal UUID. Its receiver-local lease expires after 500 milliseconds without renewal. [Onboard missions](PX4-ONBOARD-MISSIONS.md) documents the changed acceptance and interruption contracts.
 
 ## Coordinates and vehicle identity
 
@@ -75,6 +76,7 @@ All relative mission waypoints use one captured starting position. Earlier waypo
 | `px4_system_id` | Address the flight controller and match MAVLink discovery | `1` |
 | `enable_flight_commands` | Enable public and internal flight admission | `false` |
 | `flight_capability_profile` | Select available flight operations | `native` |
+| `local_supervisor_socket` | Authenticate opt-in Offboard operation claims | Empty |
 | `mission_connection_url` | Connect the mission protocol client | `udpin://0.0.0.0:14540` |
 
 These settings are independent. A ROS namespace configures neither the PX4 DDS namespace nor a MAVLink destination. Multiple vehicles require matching identities and separate mission endpoints. The [JSON flow](JSON-FLIGHT-PLANS.md) explains relative, shared-origin, and geographic assignments.

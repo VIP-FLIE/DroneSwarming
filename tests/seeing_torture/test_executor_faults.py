@@ -299,6 +299,38 @@ class ExecutorFaults(unittest.TestCase):
         self.assertFalse(result.result.success)
         self.assertEqual(backend.cancellations, 1)
 
+    def test_local_supervision_loss_cancels_child(self) -> None:
+        """A missing renewal response closes the session and interrupts the child."""
+        backend = ControlledAction(self.harness, NavigateTo, 'navigate_to')
+        backend.hold = True
+        self.harness.mission_execution(airborne=True)
+        supervisor = self.harness.local_supervisor
+        if supervisor is None:
+            self.fail('Synthetic local supervisor did not start')
+        client = self.harness.client(NavigateTo, 'mission_execution/navigate_to')
+        handle = self.harness.send(client, navigation_goal())
+        wait_for(supervisor.claimed.is_set)
+        supervisor.renewals_enabled.clear()
+        result = self.harness.result(handle)
+        self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assertFalse(result.result.success)
+        self.assertIn('Local supervisor no longer owns', result.result.message)
+        self.assertEqual(backend.cancellations, 1)
+
+    def test_unavailable_local_supervisor_prevents_offboard_dispatch(self) -> None:
+        """Offboard dispatch requires an authenticated connection before the ROS goal."""
+        backend = ControlledAction(self.harness, NavigateTo, 'navigate_to')
+        missing_socket = self.harness.directory / 'missing-controller.sock'
+        self.harness.mission_execution(
+            airborne=True, parameters={'local_supervisor_socket': str(missing_socket)}
+        )
+        client = self.harness.client(NavigateTo, 'mission_execution/navigate_to')
+        handle = self.harness.send(client, navigation_goal())
+        result = self.harness.result(handle)
+        self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assertIn('Local supervisor is unavailable', result.result.message)
+        self.assertEqual(backend.received, [])
+
     def test_executor_sigterm_reports_active_child_uncertainty(self) -> None:
         """A live ROS context delivers a bounded public failure during an uncooperative drain."""
         backend = ControlledAction(self.harness, NavigateTo, 'navigate_to')

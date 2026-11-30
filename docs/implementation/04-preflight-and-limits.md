@@ -80,3 +80,13 @@ than the controller. Treat the blind 121 meter takeoff probe as a contract quest
 - Rebuild and source interface overlays if the landing contract changes under 05. Include numeric-boundary
   and sanitizer regressions in the container workflow from 08. Keep exact on-Pi profile limits in the
   provided launch configuration and bench evidence from 09.
+
+## Standalone public admission
+
+The executor rejects a Takeoff climb above 120 m. Standalone Orbit admission checks the configured radius,
+speed, and local-origin limits, the controller's centripetal acceleration bound, and a positive timeout
+of at most 3600 seconds. These checks run before the executor reserves command authority or sends a child.
+
+The pinned Linux amd64 build passed 37 executor package checks. The blind malformed-goal case passed,
+covering the previously admitted 121 m climb and the oversized orbit radius, speed, and timeout.
+Test artifacts are under `/tmp/droneswarming-public-bounds.fi4GlM/`.

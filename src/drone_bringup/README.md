@@ -8,7 +8,7 @@ ROS 2 writes node log files to `ROS_LOG_DIR` when the environment variable is se
 
 The build-time `DRONE_LOG_MIN_SEVERITY` setting compiles out lower severity C++ macros. `DEBUG` includes all severities. `NONE` compiles out all `RCLCPP_*` log macros. Change this value in `.env` and rebuild the simulation image to apply a different minimum. A runtime `log_level` cannot restore messages removed during compilation. Set the option directly for a workspace build with `colcon build --symlink-install --cmake-args -DDRONE_LOG_MIN_SEVERITY=NONE`.
 
-Both flight action nodes receive the startup-only `enable_flight_commands` and `flight_capability_profile` settings. Flight actions default to disabled. The default profile, `native`, allows uploaded missions and native Land when enabled. `offboard_simulation` adds experimental standalone takeoff, navigation, trajectory, and orbit for controlled simulation. Set `enable_flight_commands:=true` only for an explicitly controlled simulation or hardware session after confirming PX4 telemetry, the system ID, and the operator's recovery path.
+Both flight action nodes receive startup-only `enable_flight_commands`, `flight_capability_profile`, and `local_supervisor_socket` settings. Flight actions default to disabled. The default profile, `native`, allows uploaded missions and native Land when enabled. `offboard_simulation` adds experimental standalone takeoff, navigation, trajectory, and orbit for controlled simulation. Set `enable_flight_commands:=true` only for an explicitly controlled simulation or hardware session after confirming PX4 telemetry, the system ID, and the operator's recovery path.
 
 The orbit action limits can be configured with the `max_orbit_radius_m`, `max_orbit_speed_mps`, and `max_orbit_center_distance_m` launch arguments. Their defaults are 20 m, 3 m/s, and 100 m.
 
@@ -45,3 +45,16 @@ PX4, Gazebo, XRCE-DDS agents, and peer publishers have separate lifecycles.
 The manifest binds launch-time settings. Physical controller identity, cross-link checks, and verified
 peer access require the [fleet qualification procedure](../../docs/implementation/10-fleet-identity-and-peer-transport.md#acceptance-tests).
 Use `single_vehicle.launch.py` for the single-aircraft procedure.
+
+
+For experimental Offboard trials in isolated SITL, create a private runtime directory in the same OS and container as both nodes.
+
+```bash
+supervision_dir="$(mktemp -d)"
+ros2 launch drone_bringup single_vehicle.launch.py \
+  enable_flight_commands:=true \
+  flight_capability_profile:=offboard_simulation \
+  "local_supervisor_socket:=$supervision_dir/vehicle.sock"
+```
+
+Run both nodes as the same effective UID. The vehicle controller creates a mode-0600 socket and a lock file in the mode-0700 directory. Use a separate path for each vehicle. The native profile runs without a supervisor socket. Remove the temporary directory after both nodes exit.

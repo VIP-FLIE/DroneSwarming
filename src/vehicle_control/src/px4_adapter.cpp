@@ -465,17 +465,22 @@ struct Px4Adapter::Implementation
     return result;
   }
 
-  /// Publishes the Offboard mode and a position setpoint in PX4 NED.
+  /// Publishes Offboard position-control intent without a position target.
+  void publish_offboard_heartbeat(const std::int64_t timestamp)
+  {
+    px4_msgs::msg::OffboardControlMode control_mode{};
+    control_mode.position = true;
+    control_mode.timestamp = static_cast<std::uint64_t>(timestamp);
+    offboard_mode_publisher->publish(control_mode);
+  }
+
+  /// Publishes the current ENU position and heading in the PX4 NED frame.
   void publish_position_setpoint(
     const Position & position_enu, const std::int64_t timestamp,
     const std::optional<double> yaw_enu_rad)
   {
     const Position position_ned = enu_to_ned(position_enu);
-    px4_msgs::msg::OffboardControlMode control_mode{};
-    control_mode.position = true;
-    control_mode.timestamp = static_cast<std::uint64_t>(timestamp);
-    offboard_mode_publisher->publish(control_mode);
-
+    publish_offboard_heartbeat(timestamp);
     const float unset = std::numeric_limits<float>::quiet_NaN();
     px4_msgs::msg::TrajectorySetpoint setpoint{};
     setpoint.position = {
@@ -607,6 +612,11 @@ Px4Adapter::Px4Adapter(
 VehicleTelemetry Px4Adapter::telemetry() const
 {
   return implementation_->snapshot();
+}
+
+void Px4Adapter::publish_offboard_heartbeat(const std::int64_t timestamp_us)
+{
+  implementation_->publish_offboard_heartbeat(timestamp_us);
 }
 
 void Px4Adapter::publish_position_setpoint(
