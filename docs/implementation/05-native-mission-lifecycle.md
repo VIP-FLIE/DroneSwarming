@@ -10,7 +10,7 @@ maximum sequence number as progress evidence. Seeing tests recorded accepted suc
 waypoint counts. Same-length traffic and external replacement are source-visible protocol risks that need
 fault injection on the pinned stack.
 [Mission upload](../../src/vehicle_control/src/onboard_mission.cpp#L132) ·
-[Executor mission handling](../../src/mission_execution/src/mission_execution_node.cpp#L893) ·
+[Executor mission handling](../../src/mission_execution/src/mission_execution_node.cpp#L996) ·
 [Progress finding](../testing/torture-findings/14-native-mission-progress-validation.md) ·
 [Recorded SITL link limits](../testing/SINGLE-DRONE-READINESS.md#what-the-existing-evidence-establishes)
 
@@ -88,3 +88,30 @@ fault injection on the pinned stack.
   metadata, verify its availability and footprint on amd64 and arm64, and update dependency declarations,
   Docker targets, the native installer, and setup docs where affected. Capture mission identity and stored
   route inspection in the SITL and Pi run artifacts.
+
+## Executor checkpoint evidence
+
+`c677ed5c9f30da24f69f2acd97e8f3389de8224e` validates child waypoint counts and ROS result status and checks
+terminal phases in the original connection epoch. It retains the last validated count on invalid progress.
+The fixture and documentation revision `7e7d992915491a095d4847b3bc2448c24e0461d9` has identical `src/`
+and `scripts/` trees.
+
+The pinned Linux amd64 image `drone-swarming:px4-v1.17.0` resolved to
+`sha256:cc5ca5037f4ad316e67d2c0c6ffac47b4959cdfdf48222d37a1e11a1bbf0003b` with ROS 2 Jazzy,
+PX4 and `px4_msgs` v1.17.0, and MAVSDK 4.2.0. Both runners use isolated Docker networking and private IPC.
+The seeing cases launch `mission_execution` and synthetic ROS peers in domain 83, with a 0.3-second
+telemetry timeout and 0.5-second action-server and starting-position timeouts. Artifact paths are relative
+to `/tmp/droneswarming-campaign.XQz4Se/`.
+
+| Check | Evidence |
+| --- | --- |
+| Historical malformed child progress | The synthetic run based on `2d682dbf73bc369f8ea6fdbc4766f3c8d2e4a547` with Plan 06 changes in the worktree accepted zero completed waypoints on a one-waypoint route and `UINT32_MAX` as successful. See `plan-06/run-logs/seeing-test-20261130T210523Z-BIIYRv/cases/report.md`. |
+| Pinned workspace build | All eight packages built on clean `c677ed5`. See `plan-05/run-logs/packages-test-20261130T211644Z-fYH4c9/build.log`. |
+| Package tests | `colcon test-result --verbose` reported 157 tests, zero errors, zero failures, and zero skips on clean `c677ed5`. `mission_execution` passed 20 command authority tests and six geometry tests. See `plan-05/run-logs/packages-test-20261130T211644Z-fYH4c9/test-result.log` and `test-results/`. |
+| Targeted seeing | Nine native-child cases passed on clean `c677ed5`. They cover invalid counts, status conflicts, local-frame reset, native Hold, landing and disarm, a zero-waypoint prefix, and an incomplete orbit. See `plan-05/run-logs/seeing-test-20261130T211647Z-bTTw9G/cases/report.md`. The installed executor binary SHA-256 is `658d93045d7a25d36dc5be39dbbab5d4bfdb52977e1924e9b970db169da93fe2`. |
+| Targeted seeing rerun | The same nine cases passed on clean `7e7d992`. The installed executor binary SHA-256 matched the first run. See `plan-05/run-logs/seeing-test-20261130T212114Z-3XczAv/cases/report.md`. |
+| Fixture lint | Pinned Ruff passed lint and formatting for `harness.py` and `test_executor_faults.py` on `7e7d992`. |
+
+Open acceptance work includes MAVSDK/PX4 stored-route identity, direct protocol and link-loss SITL checks,
+restart and replacement reconciliation, and the Plan 04 explicit WGS84/AMSL landing integration. The fleet
+landing contract requires a fixed recovery position validated with the immutable geographic route before upload.
