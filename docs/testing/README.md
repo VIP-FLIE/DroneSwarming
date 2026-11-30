@@ -12,6 +12,46 @@ on the host.
 
 FT-01 executes an uploaded PX4 mission and requires the MAVLink link on UDP 14540 and a valid global reference. Other cases use experimental standalone Offboard operations under the opt-in `offboard_simulation` profile. The prototype retained hold expires after 2 seconds. Cases requiring longer post-action holds need local supervisor renewal. See [onboard missions](../architecture/PX4-ONBOARD-MISSIONS.md) for setup and cancellation behavior.
 
+## Isolated verification tiers
+
+Build the pinned image and run the package tests from the checkout:
+
+```bash
+docker compose build development
+./scripts/test-workspace packages
+```
+
+The package tier rebuilds a source snapshot in a fresh container. The launch tests use the ROS 2
+Jazzy domain allocator and localhost discovery. Build logs, package test logs and xUnit reports
+are written to `run-logs/packages-test-<timestamp>-<suffix>/`.
+
+Run the [blind](../../tests/blind_torture/README.md) and
+[seeing](../../tests/seeing_torture/README.md) synthetic tiers with no PX4 or Gazebo process:
+
+```bash
+./scripts/test-workspace blind
+./scripts/test-seeing-torture --case positive_control --case supported_load --trace-rmw
+```
+
+`--case flood` replays the unpaced bursts, including measured reply gaps. The
+[load validation record](OVERLOAD-VALIDATION.md) records the paced and unpaced results.
+
+Run the native square mission with real PX4 and Gazebo in a private, networkless container:
+
+```bash
+./scripts/test-workspace sitl
+```
+
+The headless tier uses 4 CPUs, up to 5 GiB of memory, Gazebo software rendering, and a loopback
+MAVLink ground-station heartbeat. It enables the `native` flight capability profile inside the
+simulator. PX4 uses its normal arming checks and failsafes. The tier captures application and
+simulator logs, a targeted `/vehicle_state` rosbag2 recording, action results, and PX4 ULogs under
+`run-logs/sitl-test-<timestamp>-<suffix>/`. The package, synthetic, and headless tiers use separate
+containers. Hardware qualification requires the evidence in the [readiness review](SINGLE-DRONE-READINESS.md).
+
+`./scripts/check-doc-links` verifies repository-relative documentation targets and headings. It
+counts references under ignored `run-logs/` and the generated diagram directory separately.
+
 ## Start the simulation
 
 Start QGroundControl on the host with UDP auto-connect enabled. Start the normal simulation

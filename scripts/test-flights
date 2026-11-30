@@ -51,6 +51,15 @@ set +e
         source /workspace/install/local_setup.bash
         set -u
     fi
+    runner="$(ros2 pkg prefix flight_test)/lib/flight_test/flight_test_case"
+    sha256sum -- "$runner" > "${console_log%.log}.sha256"
+    {
+        printf 'command='
+        printf '%q ' ros2 run flight_test flight_test_case --case "$case_id"
+        printf '\n'
+        printf 'ros_domain_id=%s\nrmw_implementation=%s\nament_prefix_path=%s\n' \
+            "${ROS_DOMAIN_ID:-}" "${RMW_IMPLEMENTATION:-}" "${AMENT_PREFIX_PATH:-}"
+    } > "${console_log%.log}.command"
     exec ros2 run flight_test flight_test_case --case "$case_id"
 ) 2>&1 | tee "$console_log"
 pipeline_status=("${PIPESTATUS[@]}")
