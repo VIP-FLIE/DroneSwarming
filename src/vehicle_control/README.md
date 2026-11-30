@@ -2,8 +2,6 @@
 
 `vehicle_control` is the only application package that depends on `px4_msgs`. Its PX4 adapter owns DDS topic names, command routing and acknowledgments, telemetry conversion, and ENU/NED conversion. The MAVSDK mission connection owns MAVLink upload and progress for onboard routes. The node publishes `VehicleState` and serves the internal `vehicle_control/takeoff`, `vehicle_control/navigate_to`, `vehicle_control/follow_trajectory`, `vehicle_control/orbit_point`, `vehicle_control/land`, and `vehicle_control/fly_mission` actions. `mission_execution` is their sole application client. External callers use the [mission-execution interface](../mission_execution/README.md). Vehicle control validates and executes the selected operation; mission execution owns intent admission, serialization, and landing preemption.
 
-The adapter matches command acknowledgements by command and destination system/component. PX4 v1.17 does not set `VehicleCommandAck.from_external` when it publishes acknowledgements. Transition logs identify the stage, command, attempt, acknowledgement, and observed state change. Action errors include PX4 result codes and result parameters for non-accepted acknowledgements.
-
 Compiled missions use fixed geographic destinations. Local telemetry and Offboard position setpoints use `local_enu` in meters from PX4's local-position origin. PX4 v1.17 local position and trajectory setpoints use NED, so the adapter maps ENU `(east, north, up)` to PX4 `(north, east, down)`.
 
 `NavigateTo` leaves yaw unspecified when `look_at_target` is false. When enabled, it updates yaw at a maximum setpoint rate of 2 radians per second toward the horizontal bearing from the current position to the absolute `look_at_position` in `local_enu`. Position targets remain in ENU and do not rotate with yaw. Navigation succeeds after position is within its requested tolerance and yaw error is at most 0.2 radians for 0.5 seconds. PX4 controls the resulting attitude and rotor outputs.
@@ -30,9 +28,24 @@ Vehicle lifecycle, goal rejection, and PX4 transition events use ROS logging. Re
 
 The PX4 topic prefix is the full path through `fmu` and is independent of the ROS namespace. For example, application namespace `/uav_1` with PX4 prefix `/uav_1/fmu` resolves app actions under `/uav_1` and PX4 topics under `/uav_1/fmu/in/...` and `/uav_1/fmu/out/...`.
 
+## PX4 command acknowledgments
+
+The adapter subscribes to `out/vehicle_command_ack` with best-effort, volatile QoS and receive depth 16.
+Each command publication starts one local exchange and supersedes the previous exchange. The adapter
+retains the first acknowledgment for the current command, addressed to requester system 255 and
+component 1, within the exchange's connection epoch. When DDS supplies a source timestamp, the adapter
+rejects acknowledgments published before the exchange started. The documented setups run the DDS Agent
+and adapter on the same host. PX4 v1.17 leaves `VehicleCommandAck.from_external` unset on acknowledgments.
+
+The local exchange generation identifies the adapter's publication. An acknowledgment for an earlier
+identical command can match the current exchange if it was published after the new send or if DDS
+provides no source timestamp. Transition confirmation requires fresh vehicle telemetry. Transition logs
+identify the stage, command, attempt, acknowledgment, and observed state change. Action errors include
+the PX4 result code and parameters for non-accepted acknowledgments.
+
 ## Telemetry streams and epochs
 
-The adapter subscribes with best-effort, transient-local QoS and receive depth 1. Each snapshot uses one steady-clock time to evaluate age. The controller's `telemetry_timeout_sec` defaults to 1 second.
+The adapter subscribes to telemetry with best-effort, transient-local QoS and receive depth 1. Each snapshot uses one steady-clock time to evaluate age. The controller's `telemetry_timeout_sec` defaults to 1 second.
 
 | PX4 topic under `px4_topic_prefix` | Validity | Receive expiry |
 | --- | --- | --- |

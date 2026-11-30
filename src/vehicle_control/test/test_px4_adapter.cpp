@@ -78,7 +78,7 @@ TEST(Px4Adapter, PublishesCompleteOrbitCommandParameters)
   rclcpp::shutdown();
 }
 
-TEST(Px4Adapter, AcceptsAcknowledgementWithoutExternalFlagForMatchingClient)
+TEST(Px4Adapter, RetainsOnlyAcknowledgementsForTheCurrentExchange)
 {
   rclcpp::init(0, nullptr);
   {
@@ -92,8 +92,6 @@ TEST(Px4Adapter, AcceptsAcknowledgementWithoutExternalFlagForMatchingClient)
     rclcpp::executors::SingleThreadedExecutor executor;
     executor.add_node(node);
 
-    const std::uint32_t command = px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE;
-    const std::uint64_t generation = adapter.publish_vehicle_command(command, 1.0F, 6.0F, 1);
     const std::chrono::steady_clock::time_point connection_deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (acknowledgement_publisher->get_subscription_count() == 0U &&
@@ -103,27 +101,55 @@ TEST(Px4Adapter, AcceptsAcknowledgementWithoutExternalFlagForMatchingClient)
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     ASSERT_EQ(1U, acknowledgement_publisher->get_subscription_count());
+    const std::vector<rclcpp::TopicEndpointInfo> subscriptions =
+      node->get_subscriptions_info_by_topic("/fmu/out/vehicle_command_ack");
+    ASSERT_EQ(1U, subscriptions.size());
+    EXPECT_EQ(rclcpp::DurabilityPolicy::Volatile, subscriptions.front().qos_profile().durability());
 
+    const std::function<void()> dispatch_acknowledgements = [&executor]() {
+        const std::chrono::steady_clock::time_point deadline =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        while (std::chrono::steady_clock::now() < deadline) {
+          executor.spin_some();
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+      };
+
+    const std::uint32_t command = px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE;
+    const std::uint32_t unrelated_command =
+      px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM;
     px4_msgs::msg::VehicleCommandAck acknowledgement{};
     acknowledgement.command = command;
     acknowledgement.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED;
     acknowledgement.result_param1 = 3U;
     acknowledgement.result_param2 = -17;
-    acknowledgement.target_system = 1U;
+    acknowledgement.target_system = 255U;
     acknowledgement.target_component = 1U;
     acknowledgement.from_external = false;
     acknowledgement_publisher->publish(acknowledgement);
 
-    const std::chrono::steady_clock::time_point ignored_ack_deadline =
-      std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
-    while (std::chrono::steady_clock::now() < ignored_ack_deadline) {
-      executor.spin_some();
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
+    const std::uint64_t generation = adapter.publish_vehicle_command(command, 1.0F, 6.0F, 1);
+    dispatch_acknowledgements();
+    EXPECT_FALSE(adapter.acknowledgement_after(command, generation).has_value());
+
+    acknowledgement.target_system = 1U;
+    acknowledgement_publisher->publish(acknowledgement);
+    dispatch_acknowledgements();
     EXPECT_FALSE(adapter.acknowledgement_after(command, generation).has_value());
 
     acknowledgement.target_system = 255U;
+    acknowledgement.target_component = 2U;
+    acknowledgement_publisher->publish(acknowledgement);
+    dispatch_acknowledgements();
+    EXPECT_FALSE(adapter.acknowledgement_after(command, generation).has_value());
+
     acknowledgement.target_component = 1U;
+    acknowledgement.command = unrelated_command;
+    acknowledgement_publisher->publish(acknowledgement);
+    dispatch_acknowledgements();
+    EXPECT_FALSE(adapter.acknowledgement_after(command, generation).has_value());
+
+    acknowledgement.command = command;
     acknowledgement_publisher->publish(acknowledgement);
 
     std::optional<CommandAcknowledgement> received_acknowledgement;
@@ -138,11 +164,53 @@ TEST(Px4Adapter, AcceptsAcknowledgementWithoutExternalFlagForMatchingClient)
     }
 
     ASSERT_TRUE(received_acknowledgement.has_value());
+
+    acknowledgement.command = unrelated_command;
+    acknowledgement_publisher->publish(acknowledgement);
+    dispatch_acknowledgements();
+    received_acknowledgement = adapter.acknowledgement_after(command, generation);
+    ASSERT_TRUE(received_acknowledgement.has_value());
     EXPECT_EQ(command, received_acknowledgement->command);
     EXPECT_EQ(px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED,
       received_acknowledgement->result);
     EXPECT_EQ(3U, received_acknowledgement->result_parameter_1);
     EXPECT_EQ(-17, received_acknowledgement->result_parameter_2);
+    EXPECT_EQ(generation, received_acknowledgement->generation);
+    EXPECT_FALSE(adapter.acknowledgement_after(unrelated_command, generation).has_value());
+
+    const std::uint64_t next_generation = adapter.publish_vehicle_command(command, 1.0F, 6.0F, 2);
+    EXPECT_GT(next_generation, generation);
+    EXPECT_FALSE(adapter.acknowledgement_after(command, generation).has_value());
+    EXPECT_FALSE(adapter.acknowledgement_after(command, next_generation).has_value());
+    acknowledgement.command = command;
+    acknowledgement_publisher->publish(acknowledgement);
+    dispatch_acknowledgements();
+    EXPECT_TRUE(adapter.acknowledgement_after(command, next_generation).has_value());
+    EXPECT_FALSE(adapter.acknowledgement_after(command, generation).has_value());
+
+    const rclcpp::Publisher<px4_msgs::msg::VehicleStatus>::SharedPtr status_publisher =
+      node->create_publisher<px4_msgs::msg::VehicleStatus>(
+      "/fmu/out/vehicle_status_v1", acknowledgement_qos);
+    const std::chrono::steady_clock::time_point status_connection_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (status_publisher->get_subscription_count() == 0U &&
+      std::chrono::steady_clock::now() < status_connection_deadline)
+    {
+      executor.spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_EQ(1U, status_publisher->get_subscription_count());
+    EXPECT_EQ(0U, adapter.telemetry().connection_epoch);
+    px4_msgs::msg::VehicleStatus status;
+    status.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_DISARMED;
+    const rclcpp::Clock system_clock(RCL_SYSTEM_TIME);
+    for (int sample = 0; sample < 2; ++sample) {
+      status.timestamp = static_cast<std::uint64_t>(system_clock.now().nanoseconds() / 1000);
+      status_publisher->publish(status);
+      dispatch_acknowledgements();
+    }
+    EXPECT_EQ(1U, adapter.telemetry().connection_epoch);
+    EXPECT_FALSE(adapter.acknowledgement_after(command, next_generation).has_value());
     executor.remove_node(node);
   }
   rclcpp::shutdown();

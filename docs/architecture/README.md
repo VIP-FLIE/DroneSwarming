@@ -23,6 +23,11 @@ flowchart LR
 
 `vehicle_control` owns PX4 message types, frame conversion, telemetry freshness checks, mode transitions, MAVLink mission upload, and internal action execution. `flight_test` submits public actions and reads application telemetry for independent measurements.
 
+The PX4 adapter uses DDS command and acknowledgment topics for mode transitions. It retains one
+matching acknowledgment for the current local exchange. The acknowledgment reports the command result.
+Fresh telemetry confirms the vehicle's physical transition.
+[PX4 command acknowledgments](../../src/vehicle_control/README.md#px4-command-acknowledgments)
+
 Internal endpoint names express application ownership. They do not enforce access control against other ROS participants.
 
 ## ROS communication concepts

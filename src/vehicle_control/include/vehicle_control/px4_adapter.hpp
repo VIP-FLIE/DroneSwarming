@@ -70,7 +70,7 @@ struct VehicleTelemetry
   float battery_percentage{0.0F};
 };
 
-/// PX4 command result paired with its receive generation.
+/// PX4 command result paired with its local exchange generation.
 struct CommandAcknowledgement
 {
   std::uint32_t command{0};
@@ -95,19 +95,18 @@ public:
   void publish_position_setpoint(
     const Position & position_enu, std::int64_t timestamp_us,
     std::optional<double> yaw_enu_rad = std::nullopt);
-  /// Publishes a PX4 orbit command with its center expressed in WGS84.
+  /// Publishes a WGS84 orbit command and returns its local exchange generation.
   std::uint64_t publish_orbit_command(
     double signed_radius_m, float tangential_speed_mps, std::uint8_t yaw_behavior,
     const GlobalPosition & center, std::int64_t timestamp_us);
-  /// Publishes a PX4 command and returns the preceding acknowledgment generation.
+  /// Publishes a PX4 command and returns its local exchange generation.
   std::uint64_t publish_vehicle_command(
     std::uint32_t command, float parameter_1, float parameter_2, std::int64_t timestamp_us);
-  /// Publishes a PX4 command with a custom sub-mode and returns its prior acknowledgment
-  /// generation.
+  /// Publishes a PX4 command with a custom sub-mode and returns its local exchange generation.
   std::uint64_t publish_vehicle_command(
     std::uint32_t command, float parameter_1, float parameter_2, float parameter_3,
     std::int64_t timestamp_us);
-  /// Returns a matching acknowledgment received after generation, if available.
+  /// Returns the first matching acknowledgment for the current local exchange, if available.
   std::optional<CommandAcknowledgement> acknowledgement_after(
     std::uint32_t command, std::uint64_t generation) const;
 

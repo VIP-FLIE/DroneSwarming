@@ -2,14 +2,12 @@
 
 ## Issue and evidence
 
-The current ACK subscriber uses a best-effort, depth-one history and overwrites a single slot even when an
-ACK belongs to a different command. A retained synthetic test sent the expected ACK amid unrelated ACK
+The original ACK subscriber used a best-effort, depth-one history and overwrote a single slot even when an
+ACK belonged to a different command. A retained synthetic test sent the expected ACK amid unrelated ACK
 traffic and the command timed out. The trace cannot distinguish subscriber history loss from application
-overwrite. The adapter matches by command enum, fixed requester IDs, and a local generation counter.
-Identical late commands still look alike. The transition helper can reissue a command after a timeout
-without first reconciling the known target state.
-[Adapter cache](../../src/vehicle_control/src/px4_adapter.cpp#L142) ·
-[Transition helper](../../src/vehicle_control/src/vehicle_control_node.cpp#L702) ·
+overwrite. The transition helper can reissue a command after a timeout without first reconciling the
+known target state.
+[Transition helper](../../src/vehicle_control/src/vehicle_control_node.cpp) ·
 [Torture finding](../testing/torture-findings/12-command-acknowledgment-correlation.md)
 
 PX4 v1.17.0 and the pinned message package supply a namespaced `px4_msgs::srv::VehicleCommand` replier. The
@@ -20,6 +18,18 @@ command result. Observation of a flight state establishes the physical transitio
 ·
 [Firmware replier](https://github.com/PX4/PX4-Autopilot/blob/v1.17.0/src/modules/uxrce_dds_client/uxrce_dds_client.cpp#L342)
 · [Service definition](https://github.com/PX4/px4_msgs/blob/v1.17.0/srv/VehicleCommand.srv)
+
+## Application-side checkpoint
+
+The DDS topic adapter uses a best-effort, volatile subscription with receive depth 16 and one retained
+acknowledgment for the current command publication. It checks the command, requester address, connection
+epoch, and DDS publication time when available. A new publication supersedes the prior local generation.
+The topic protocol provides no per-request identifier. An acknowledgment for an identical command
+published after a new send or delivered without a DDS source timestamp remains ambiguous.
+
+The firmware service stays disabled pending transport qualification. Typed controller outcomes, timeout
+reconciliation, owner cancellation, and state confirmation correlated with the send boundary remain open.
+Flight qualification requires fresh physical evidence of the requested state transition.
 
 ## Implementation
 
