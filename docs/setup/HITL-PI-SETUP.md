@@ -185,3 +185,29 @@ ros2 topic info /fmu/out/vehicle_command_ack --verbose
 ```
 
 The firmware command service requires separate transport qualification. [PX4 command exchanges](../implementation/03-px4-command-transactions.md)
+
+## Record the aircraft deployment
+
+The Pi deployment starts the Micro XRCE-DDS Agent and the `vehicle_control_node`,
+`mission_execution_node`, and `mission_planner` processes through
+`single_vehicle.launch.py`. Start the application with the `native` profile and
+`enable_flight_commands:=false`. Use the deployment overlay for every service. Configure service
+restarts with the same disabled startup setting. Preserve PX4 mode and require a new authorization
+and a fresh goal after an application restart. Keep the independent pilot link available during
+companion or ROS loss.
+
+Attach one record per airframe to its flight card. Save the build record, effective launch
+arguments, PX4 parameter export, and measured workload together.
+
+| Record | Required fields |
+| --- | --- |
+| Aircraft identity | Airframe and flight-controller serials, application namespace and vehicle ID, PX4 system ID, XRCE client key and DDS prefix, MAVLink endpoint and physical interface. |
+| Link qualification | DDS endpoint and expected controller, MAVLink endpoint and expected controller, reconnect result for each link, independent pilot recovery channel. |
+| Process configuration | Node and Agent commands, service restart policy, working directories, effective permissions, release revision, and build and configuration hashes. |
+| Resource budget | Measured peak RSS/PSS, CPU, scheduling and publication gaps, storage use and I/O, network traffic, temperature, throttling, and power during prolonged workload and reconnects. |
+| Log retention | Actual log directories, space budget, retention or rotation policy, timestamps, and link to the latest revision and parameter export. |
+| Operating envelope | Surveyed landing/recovery areas and altitude datum, tested payload and weather, battery reserve, expected recovery mode, landed/disarmed evidence, and operator observations. |
+
+The [headless recovery profile](../testing/README.md#px4-recovery-scenarios) uses
+simulation-only parameters and deadlines. Record the approved values from the commissioned aircraft
+and apply the [qualification gates](../testing/SINGLE-DRONE-READINESS.md#qualification-sequence-and-acceptance-evidence).

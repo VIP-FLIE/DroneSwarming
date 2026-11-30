@@ -55,6 +55,34 @@ containers. Hardware qualification requires the evidence in the [readiness revie
 `./scripts/check-doc-links` verifies repository-relative documentation targets and headings. It
 counts references under ignored `run-logs/` and the generated diagram directory separately.
 
+### PX4 recovery scenarios
+
+Run each case in the same isolated headless tier.
+
+```bash
+./scripts/test-workspace sitl --case RECOVERY-01
+./scripts/test-workspace sitl --case RECOVERY-02
+./scripts/test-workspace sitl --case RECOVERY-03
+```
+
+| Case | Injected fault | Required PX4 and application observations |
+| --- | --- | --- |
+| RECOVERY-01 | Pause the application process group in airborne Mission, then terminate and restart it. Keep the XRCE agent and simulated ground station running. | Mission remains active during the pause. Independent MAVLink Hold settles. The restarted application observes Hold without setpoints and rejects a new ROS flight goal. Independent MAVLink Land ends in ground detection and disarm. |
+| RECOVERY-02 | Terminate the XRCE agent in airborne Mission. Keep the application and simulated ground station running. | The application invalidates PX4 status. MAVLink independently observes continued Mission, observes Hold after issuing the mode request, and confirms Land, ground detection, and disarm. |
+| RECOVERY-03 | Terminate the application and stop the simulated ground-station heartbeat in airborne Mission. | With the data-link-loss profile below, PX4 enters armed Land with a failsafe active, then reports ground detection and disarm. |
+
+The recovery scenarios use the `native` profile and a 6 m relative takeoff for the uploaded
+waypoint mission. A loopback MAVLink peer observes PX4 system 1 and supplies a simulated ground
+station while enabled. RECOVERY-03 sets `COM_DL_LOSS_T=5` seconds and `NAV_DLL_ACT=3` (Land) for that
+simulation. Readback also records the actual failsafe delay, disarm delay, Offboard loss action,
+manual control selection, and cruise and landing speeds. PX4 preflight checks remain enabled.
+
+The runner bounds horizontal distance from the starting position to 75 m and the Hold window to
+2 m of horizontal drift after settling below 0.5 m/s. It records fault and command times,
+position, mode and landed observations from MAVLink, parameter readback, process logs, and a
+verdict. The headless tier also archives the application-state bag and PX4 ULog. Keep these
+simulation thresholds separate from the aircraft flight card.
+
 ### Diagnostic builds
 
 Run teardown and numeric-conversion investigations in separate disposable workspaces. Use

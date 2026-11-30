@@ -155,7 +155,7 @@ P0 items block G1 wherever the affected behavior is reachable. P1 items block G2
 
 ### R8. Approve and exercise a PX4 recovery profile. P0
 
-**Missing validation.** One vehicle-control SIGKILL run establishes only one process-loss case. Native missions and Offboard operations have different companion-loss behavior.
+Native missions and Offboard operations have different companion-loss behavior. The [headless recovery scenarios](README.md#px4-recovery-scenarios) exercise process and XRCE-agent loss. The [Plan 09 evidence](../implementation/09-pi-deployment-and-recovery.md#sitl-recovery-evidence) records the simulated conditions and remaining hardware checks.
 
 - Record actual PX4 values for Offboard loss, RC loss, data-link loss, position loss, low battery, geofence action, Return altitude/path, and automatic disarming. Preserve preflight checks.
 - Define whether companion loss during an uploaded route permits completion or requires a different configured recovery. Verify that behavior with the physical communication topology.
