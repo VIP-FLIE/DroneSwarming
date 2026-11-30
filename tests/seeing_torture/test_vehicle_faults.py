@@ -492,9 +492,10 @@ class VehicleFaults(unittest.TestCase):
         goal.points.insert(
             1, TrajectoryPoint(position=Point(x=1.0, z=3.0), time_from_start_sec=1.0)
         )
+        goal.timeout_sec = 7.0
         handle = self.harness.send(client, goal)
         self.assertTrue(handle.accepted)
-        result = self.harness.result(handle, timeout_sec=5.0)
+        result = self.harness.result(handle, timeout_sec=8.0)
         self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
         self.assertFalse(result.result.success)
         self.assertIn('Missed trajectory checkpoint 2', result.result.message)

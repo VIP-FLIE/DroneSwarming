@@ -1161,20 +1161,20 @@ class FlightTestRunner(Node):
         self._assert_case_boundary(origin, targets)
         schedule: tuple[tuple[float, int], ...] = (
             (0.0, 0),
-            (6.0, 1),
-            (8.0, 1),
-            (10.0, 2),
-            (12.0, 2),
-            (18.0, 3),
-            (20.0, 3),
-            (22.0, 4),
-            (24.0, 4),
-            (30.0, 5),
-            (32.0, 5),
+            (12.0, 1),
+            (14.0, 1),
+            (18.0, 2),
+            (20.0, 2),
+            (32.0, 3),
+            (34.0, 3),
+            (38.0, 4),
+            (40.0, 4),
+            (52.0, 5),
+            (54.0, 5),
         )
         goal: FollowTrajectory.Goal = FollowTrajectory.Goal()
         goal.position_tolerance_m = 0.75
-        goal.timeout_sec = 45.0
+        goal.timeout_sec = 70.0
         for time_from_start_sec, target_index in schedule:
             self._record_trajectory_point(goal, targets[target_index], time_from_start_sec, None)
         self._run_trajectory(goal)

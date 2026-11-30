@@ -1744,8 +1744,8 @@ void VehicleControlNode::execute_follow_trajectory(
         feedback->distance_to_target_m = static_cast<float>(position_error_m);
         feedback->yaw_error_rad = static_cast<float>(yaw_error_rad);
         feedback->status = (at_final_point ? "settling" : "tracking") +
-          std::string("; measured checkpoints ") + std::to_string(progress.checkpoints_visited) +
-          "/" + std::to_string(goal->points.size());
+          std::string(" (measured checkpoints ") + std::to_string(progress.checkpoints_visited) +
+          "/" + std::to_string(goal->points.size()) + ")";
         goal_handle->publish_feedback(feedback);
         last_feedback = current_time;
       }

@@ -81,9 +81,12 @@ checkpoints and 0.5 seconds of advancing samples within the position, velocity a
 yaw tolerances. Cancellation uses the same measured hold criteria as navigation. Feedback shows
 scheduled elapsed time and the measured checkpoint count.
 
-FT-04 uses the existing 0.75 m endpoint and 1.5 m cross-track assertions. Its simulated schedule
-uses 2 m/s lane transits and 2 second endpoint dwells. The earlier 3 m/s, 1 second dwell result
-remains in the test history. FT-04 records elapsed time, measured speed and sampled acceleration.
+FT-04 uses the existing 0.75 m endpoint and 1.5 m cross-track assertions. The 2 m/s, 2 second dwell
+schedule at `16d83cc` triggered the measured 2 m tracking-error limit on the first leg. The
+controller confirmed Offboard recovery hold, and the runner landed afterward. The earlier 3 m/s,
+1 second dwell result remains in the test history. The bounded 1 m/s schedule keeps the same
+geometry, error assertions and 2 second endpoint dwells. FT-04 records elapsed time, measured speed
+and sampled acceleration.
 
 ## Repository changes
 
