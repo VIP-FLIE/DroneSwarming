@@ -56,7 +56,7 @@ colcon test
 colcon test-result --verbose
 ```
 
-The project Dockerfile builds PX4 and matching `px4_msgs` from v1.17.0. `drone_bringup` does not start PX4 or a simulator.
+The project Dockerfile builds PX4 and matching `px4_msgs` from v1.17.0. The [Pi build guide](docs/setup/HITL-PI-SETUP.md#build-the-deployment-workspace) gives separate deployment and qualification builds. `drone_bringup` does not start PX4 or a simulator.
 
 ## Optional: launch the application without flight commands
 
