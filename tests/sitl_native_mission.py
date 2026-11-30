@@ -14,14 +14,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 import rclpy
+import sitl_mavlink as mavlink
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import Point
 from pymavlink import mavutil
 from rclpy.action import ActionClient
 from rclpy.action.client import ClientGoalHandle
 from rclpy.node import Node
-
-import sitl_mavlink as mavlink
 from sitl_recovery import (
     APPLICATION_COMMAND,
     MODE_TIMEOUT_SEC,
@@ -32,6 +31,7 @@ from sitl_recovery import (
     start,
     stop,
 )
+
 from swarm_interfaces.action import ExecuteWaypointMission
 
 GCS_SYSTEM_ID = 255
@@ -207,7 +207,7 @@ class MissionStation:
             )
         reply = self.receive(run, 'upload acknowledgment')
         if not isinstance(reply, mavlink.MAVLink_mission_ack_message):
-            raise RuntimeError('expected terminal upload acknowledgment')
+            raise TypeError('expected terminal upload acknowledgment')
         return reply.type, reply.opaque_id
 
 
@@ -318,11 +318,43 @@ def confirm_idle(run: RecoveryRun, station: MissionStation) -> None:
     run.event('ground-state-retained', seconds=IDLE_OBSERVATION_SEC)
 
 
+def verify_busy_upload_denial(
+    run: RecoveryRun, station: MissionStation, client: ActionClient
+) -> None:
+    """Confirm PX4 refuses a second uploader while the ground station owns a transfer."""
+    count = len(WAYPOINTS) + 2
+    stored = station.download(run, count)
+    station.responses.clear()
+    station.link.mav.mission_count_send(*TARGET, count, MISSION_TYPE)
+    request = station.receive(run, 'ground station owns the pending upload')
+    if not isinstance(request, mavlink.MAVLink_mission_request_int_message) or request.seq != 0:
+        raise RuntimeError('PX4 did not admit an ordinary operator upload on the ground')
+    try:
+        goal = submit(run, client, lands=True)
+        terminal = goal.get_result_async()
+        run.wait(terminal.done, 9.0, 'bounded rejection of the competing mission upload')
+        result = terminal.result()
+        if (
+            result.status != GoalStatus.STATUS_ABORTED
+            or result.result.success
+            or result.result.completed_waypoints != 0
+            or 'Mission upload failed' not in result.result.message
+        ):
+            raise RuntimeError(f'unexpected competing uploader outcome: {result.result.message}')
+        run.event('upload-denied', diagnostic=result.result.message)
+    finally:
+        station.link.mav.mission_ack_send(
+            *TARGET, mavlink.MAV_MISSION_OPERATION_CANCELLED, MISSION_TYPE
+        )
+    if station.download(run, count) != stored:
+        raise RuntimeError('rejected competing upload changed the stored mission')
+
+
 def exercise_denials(run: RecoveryRun, station: MissionStation, client: ActionClient) -> None:
     """Check PX4 mission feasibility and explicit arming restriction without changing either."""
     for name in ('COM_ARMABLE', 'MIS_TKO_LAND_REQ'):
         run.link.mav.param_request_read_send(*TARGET, name.encode(), -1)
-        run.wait(lambda: name in station.effective_parameters, 5.0, f'effective {name}')
+        run.wait(lambda name=name: name in station.effective_parameters, 5.0, f'effective {name}')
     if station.effective_parameters != {'COM_ARMABLE': 0, 'MIS_TKO_LAND_REQ': 3}:
         raise RuntimeError(f'unexpected PX4 denial parameters {station.effective_parameters}')
     for lands, stage in ((False, 'Mission verification'), (True, 'mission arming')):
@@ -338,6 +370,7 @@ def exercise_denials(run: RecoveryRun, station: MissionStation, client: ActionCl
         ):
             raise RuntimeError(f'unexpected mission denial: {result.result.message}')
         run.event('start-denied', stage=stage, diagnostic=result.result.message)
+    verify_busy_upload_denial(run, station, client)
     confirm_idle(run, station)
 
 
@@ -401,7 +434,7 @@ def main() -> None:
             else:
                 exercise_denials(run, station, client)
             run.event('verdict', passed=True, maximum_distance_m=run.maximum_distance_m)
-        except (RuntimeError, ValueError, OSError) as error:
+        except (RuntimeError, TypeError, ValueError, OSError) as error:
             run.event('verdict', passed=False, reason=str(error))
             raise
         finally:

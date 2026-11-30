@@ -93,6 +93,26 @@ verdict. The headless tier also archives the application-state bag and PX4 ULog.
 through RECOVERY-06 require the ULog to confirm the specific firmware fault and its subsequent
 armed failsafe Land mode. Keep these simulation thresholds separate from the aircraft flight card.
 
+### Native mission identity and start denials
+
+```bash
+./scripts/test-workspace sitl --case NATIVE-01
+./scripts/test-workspace sitl --case NATIVE-02
+```
+
+NATIVE-01 exercises the standard PX4 mission service through an isolated ground-station endpoint.
+It requests a same-count route replacement in airborne Mission and records the firmware acknowledgment,
+stored IDs, and independent physical recovery. It uploads identical stored content on the ground and
+observes an idle companion restart with flight commands enabled.
+
+NATIVE-02 runs with `MIS_TKO_LAND_REQ=3` and `COM_ARMABLE=0`. It exercises a missing landing item,
+a valid stored route with arming disabled, and a competing upload while the ground-station transfer remains
+open. The vehicle must remain disarmed and out of Mission.
+
+The runner generates a MAVLink 2 dialect from the pinned firmware's bundled XML to capture plan IDs. It
+retains `mission-progress.json`, `independent-px4.jsonl`, application logs, the state bag, and PX4 ULog.
+Both cases run with PX4 checks active in the networkless simulation container.
+
 ### Diagnostic builds
 
 Run teardown and numeric-conversion investigations in separate disposable workspaces. Use
