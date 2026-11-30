@@ -74,3 +74,12 @@ contact monitor. The case makes no building-clearance or collision-safety claim.
 Telemetry CSV output records geographic validity, latitude, longitude, AMSL altitude, uncertainty, connection epoch, local and heading revisions, PX4 sample timestamp, battery validity, and explicit mode and touchdown validity alongside local ENU measurements. A connection or frame change ends a case that uses local measurements. Relative mission input compiles into geographic targets. Standalone trajectory cases retain local ENU coordinates.
 
 FT-07 takes off, flies 3 meters forward at the captured heading, returns to an exact GPS/AMSL target captured after takeoff, moves 2 meters north, and lands. Each observed endpoint must be within 0.75 meters. Run it with `./scripts/test-flights --case FT-07`. Geographic coordinates, frame revision, and local meter measurements are recorded in the telemetry CSV.
+
+
+## Headless native-mission verification
+
+Run `./scripts/test-workspace sitl` at the host checkout after building the project image. The
+isolated container runs FT-01 with the native capability profile, headless Gazebo, PX4, the XRCE
+agent and a loopback GCS heartbeat. It captures `/vehicle_state` in rosbag2 alongside the existing
+flight-case reports and PX4 ULogs. The per-case console files record the runner command, ROS
+domain, middleware, overlay path, executable hash and exit status. [Test tiers](../../docs/testing/README.md#isolated-verification-tiers)

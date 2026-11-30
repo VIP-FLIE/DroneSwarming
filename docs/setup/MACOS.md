@@ -177,3 +177,10 @@ Validation on November 20, 2026 used an x86 host with the Mac desktop image buil
 | Pi installer | Container execution rejected before package installation |
 
 The pinned ARM64 base image independently reported Gazebo Sim 8.15.0 and DDS Agent 2.4.3 under emulation. The complete Apple Silicon GUI flight workflow and native Raspberry Pi workspace build require validation on those machines. Opening native Gazebo demo worlds establishes native rendering availability; it does not validate the container renderer, project plugins, or PX4 links.
+
+
+## Isolated test containers
+
+The [verification tiers](../testing/README.md#isolated-verification-tiers) run package tests,
+synthetic ROS cases, and headless PX4 SITL in separate containers. The headless tier uses software
+rendering and writes reports, telemetry and ULogs to the checkout's ignored `run-logs/` directory.

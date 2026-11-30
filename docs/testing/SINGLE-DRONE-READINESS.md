@@ -54,6 +54,11 @@ These entries describe recorded runs. Package-test counts and torture-scenario c
 | [Seeing positive controls](../../run-logs/seeing-positive-3/report.json) and [takeoff harness correction](../../run-logs/seeing-takeoff-fixed/report.json) | Three positive controls passed; the two corrected takeoff scenarios passed. | Earlier positive-control runs failed during harness development. Do not attribute the two initial takeoff errors to production code. |
 | [Stored-route process-loss result](../../run-logs/20261118T221233Z/onboard-process-loss.json) and [interruption result](../../run-logs/20261118T221233Z/onboard-interruptions.json) | Vehicle-control SIGKILL was followed by stored-route completion, landing, and disarming. Native cancellation and landing preemption passed in that session. | The DDS agent and ground station remained available. Complete Pi power loss and combined link loss were not established. |
 
+The November 30 desktop synthetic replay distinguishes middleware request and response loss from
+application rejection. Its paced one-client workload completed all requests and preserved the
+synthetic Land budget. The measurements apply to the pinned Linux amd64 container. Pi and
+hardware qualification remain open. [Load validation](OVERLOAD-VALIDATION.md)
+
 The seeing reports' recorded production source hashes match the current corresponding files. Source hashes alone do not prove which installed libraries or binaries were loaded. One saved planner scenario log names a `1e300` snapshot probe that is absent from the current snapshot corpus, despite the aggregate report's current suite hashes. Preserve this as an evidence-provenance discrepancy and rerun it from an immutable test snapshot. Do not classify it as acceptance of NaN telemetry.
 
 `run-logs/` is ignored by Git. Archive the cited evidence with the release record; these links will be absent in a fresh clone. The blind and seeing suites and `scripts/test-seeing-torture` were untracked at review time and require review and inclusion in the reproducible test baseline.
