@@ -428,6 +428,25 @@ class VehicleFaults(unittest.TestCase):
         self.assertFalse(self.harness.setpoints)
         self.assertFalse(self.harness.commands)
 
+    def test_termination_returns_active_vehicle_goal_and_withdraws_output(self) -> None:
+        """Drain a live synthetic navigation request before taking down its ROS context."""
+        self.harness.vehicle_control()
+        client = self.harness.client(NavigateTo, 'vehicle_control/navigate_to')
+        handle = self.harness.send(client, navigation_goal())
+        self.assertTrue(handle.accepted)
+        wait_for(lambda: any(point.position[1] == 3.0 for point in self.harness.setpoints))
+        response = handle.get_result_async()
+        process = self.harness.processes[-1]
+        sent_before_stop = len(self.harness.commands)
+        process.send_signal(signal.SIGTERM)
+        wait_for(response.done, 2.0)
+        terminal = resolve(response)
+        self.assertEqual(terminal.status, GoalStatus.STATUS_ABORTED)
+        self.assertFalse(terminal.result.success)
+        self.assertEqual(process.wait(timeout=2.0), 0)
+        self.assert_stream_stopped()
+        self.assertEqual(len(self.harness.commands), sent_before_stop)
+
     def assert_stream_stopped(self) -> None:
         """Check subscriber counts after allowing already-delivered samples to drain."""
         time.sleep(0.12)

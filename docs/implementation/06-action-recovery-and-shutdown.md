@@ -153,3 +153,15 @@ typed worker teardown, restart reconciliation, SITL recovery, and Mac and Pi shu
   subscriptions independently observed Auto Land, touchdown, disarm, and Auto Loiter.
   `run-logs/plan-06-sitl-qualification/94725d4-offboard/runs/20261130T224639Z/` contains the
   verdict, commands, vehicle-state bag, and simulator logs.
+
+## Vehicle worker and process shutdown
+
+The vehicle queues a typed accepted goal and keeps its terminal responsibility at the worker
+boundary. Action bodies report their outcomes. The worker aborts an unfinished goal when execution
+returns unexpectedly and clears that goal's command reservation. It withdraws local control
+before reporting an unexpected worker failure.
+
+The executor and controller share the same signal drain. On SIGINT or SIGTERM the controller
+stops admission, withdraws Offboard authority and interrupts its worker while ROS can still
+deliver the result. Active native operations report the observed interruption to their caller.
+PX4 retains responsibility for any native motion that was already authorized.
