@@ -51,6 +51,24 @@ filesystem and log directory. These are gaps in real PX4 isolation coverage.
    Put all flight commands behind the normal executor gate.
    [PX4 Gazebo multi-vehicle simulation](https://github.com/PX4/PX4-Autopilot/blob/v1.17.0/docs/en/sim_gazebo_gz/multi_vehicle_simulation.md)
 
+## Implementation checkpoint
+
+- `fleet_observe.launch.py` reads version 1 manifest identities and rejects duplicate airframe IDs,
+  application IDs, namespaces, DDS prefixes, XRCE client keys, PX4 system IDs, and MAVLink listeners.
+  The [two-aircraft example](../../src/drone_bringup/config/simulated_fleet.json) uses localhost
+  discovery, the `native` capability profile, and a disabled flight command gate.
+- The [peer observation window](../../src/swarm_coordination/README.md#receiver-contract) fixes one
+  namespace, aircraft ID, and boot ID. It rejects stale sequences and expires observations using
+  receiver-local monotonic time. Synthetic tests cover crossed routes and session rebind behavior.
+- On 2026-11-30, the amd64 project container built seven packages through `drone_bringup` and
+  `swarm_coordination`. The two selected packages reported seven CTest entries, with zero errors,
+  failures, or skips. The fleet graph test observed both flight-disabled stacks and their assigned
+  topic prefixes in ROS domain 80. The container used `--network none`, private IPC, Fast DDS and
+  `ROS_LOCALHOST_ONLY=1`. The image ID, source hashes, and raw logs are in the campaign artifact
+  directory `artifacts-plan-10/`.
+- Real controller identity checks, multi-instance SITL, operator and peer permissions, ROS peer
+  transport, and Linux, Mac and Pi network qualification remain open.
+
 ## Acceptance tests
 
 - Launch two actual PX4 peers with independent origins, ports, ROS namespaces, bridge keys and IDs. Command
