@@ -165,3 +165,10 @@ The executor and controller share the same signal drain. On SIGINT or SIGTERM th
 stops admission, withdraws Offboard authority and interrupts its worker while ROS can still
 deliver the result. Active native operations report the observed interruption to their caller.
 PX4 retains responsibility for any native motion that was already authorized.
+
+At `69e3927`, the focused seven-case simulation campaign passed. SIGTERM during supervised
+navigation produced an aborted action, stopped setpoints and heartbeats, emitted no further
+command, and exited with status zero. The run also passed executor and planner SIGTERM, lease
+expiry, settled cancellation, and prestream stop. The same exact revision passed the two
+scoped packages and FT-00. Both C++ nodes exited cleanly when the simulator launcher
+sent SIGINT after the aircraft landed and disarmed.
