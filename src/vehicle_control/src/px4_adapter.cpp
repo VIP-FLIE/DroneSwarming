@@ -31,6 +31,19 @@ using PublisherId = std::array<std::uint8_t, RMW_GID_STORAGE_SIZE>;
 constexpr std::chrono::seconds slow_stream_timeout(2);
 constexpr std::chrono::milliseconds minimum_confirmation_interval(5);
 constexpr std::uint64_t unix_year_2000_us = 946684800000000ULL;
+constexpr std::size_t acknowledgement_history_depth = 16;
+constexpr std::uint8_t command_requester_system = 255;
+constexpr std::uint8_t command_requester_component = 1;
+constexpr std::uint8_t autopilot_component = 1;
+
+struct CommandExchange
+{
+  std::uint32_t command;
+  std::uint64_t generation;
+  std::uint64_t connection_epoch;
+  std::int64_t publication_wall_time_ns;
+  std::optional<CommandAcknowledgement> acknowledgement;
+};
 
 struct IncomingObservation
 {
@@ -253,18 +266,28 @@ struct Px4Adapter::Implementation
       });
 
     acknowledgement_subscription = node.create_subscription<px4_msgs::msg::VehicleCommandAck>(
-      prefix + "/out/vehicle_command_ack", px4_stream_qos(),
-      [this](const px4_msgs::msg::VehicleCommandAck & message) {
+      prefix + "/out/vehicle_command_ack",
+      rclcpp::QoS(rclcpp::KeepLast(acknowledgement_history_depth)).best_effort().durability_volatile(),
+      [this](const px4_msgs::msg::VehicleCommandAck & message, const rclcpp::MessageInfo & info) {
         // PX4 v1.17 leaves this command-origin flag unset in acknowledgements.
-        if (message.target_system != 255U || message.target_component != 1U)
+        if (message.target_system != command_requester_system ||
+          message.target_component != command_requester_component)
         {
           return;
         }
         std::lock_guard<std::mutex> lock(mutex);
-        ++acknowledgement_generation;
-        last_acknowledgement = CommandAcknowledgement{
+        const std::int64_t source_timestamp_ns = info.get_rmw_message_info().source_timestamp;
+        if (!command_exchange || command_exchange->acknowledgement ||
+          message.command != command_exchange->command ||
+          telemetry.connection_epoch != command_exchange->connection_epoch ||
+          (status_history.accepted && status_history.candidate) ||
+          (source_timestamp_ns > 0 && source_timestamp_ns < command_exchange->publication_wall_time_ns))
+        {
+          return;
+        }
+        command_exchange->acknowledgement = CommandAcknowledgement{
           message.command, message.result, message.result_param1, message.result_param2,
-          acknowledgement_generation};
+          command_exchange->generation};
       });
   }
 
@@ -364,7 +387,7 @@ struct Px4Adapter::Implementation
     global_history = {};
     land_history = {};
     battery_history = {};
-    last_acknowledgement.reset();
+    command_exchange.reset();
   }
 
   /// Evaluates all stream ages at one instant while holding the telemetry mutex.
@@ -444,7 +467,7 @@ struct Px4Adapter::Implementation
     }
   }
 
-  /// Publishes one PX4 command and returns the prior acknowledgment generation.
+  /// Publishes one PX4 command and returns its local exchange generation.
   std::uint64_t publish_vehicle_command(
     const std::uint32_t command, const float parameter_1, const float parameter_2,
     const std::int64_t timestamp)
@@ -453,8 +476,7 @@ struct Px4Adapter::Implementation
       command, parameter_1, parameter_2, 0.0F, timestamp);
   }
 
-  /// Publishes a PX4 command with a custom sub-mode and returns its prior acknowledgment
-  /// generation.
+  /// Publishes a PX4 command with a custom sub-mode and returns its local exchange generation.
   std::uint64_t publish_vehicle_command(
     const std::uint32_t command, const float parameter_1, const float parameter_2,
     const float parameter_3, const std::int64_t timestamp)
@@ -463,18 +485,12 @@ struct Px4Adapter::Implementation
       command, parameter_1, parameter_2, parameter_3, 0.0F, 0.0, 0.0, 0.0F, timestamp);
   }
 
-  /// Publishes a full PX4 command and returns the preceding acknowledgment generation.
+  /// Replaces the previous exchange and serializes publication with acknowledgment callbacks.
   std::uint64_t publish_vehicle_command(
     const std::uint32_t command, const float parameter_1, const float parameter_2,
     const float parameter_3, const float parameter_4, const double parameter_5,
     const double parameter_6, const float parameter_7, const std::int64_t timestamp)
   {
-    std::uint64_t generation_before_publish = 0;
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      generation_before_publish = acknowledgement_generation;
-    }
-
     px4_msgs::msg::VehicleCommand message{};
     message.timestamp = static_cast<std::uint64_t>(timestamp);
     message.param1 = parameter_1;
@@ -486,12 +502,20 @@ struct Px4Adapter::Implementation
     message.param7 = parameter_7;
     message.command = command;
     message.target_system = system_id;
-    message.target_component = 1;
-    message.source_system = 255;
-    message.source_component = 1;
+    message.target_component = autopilot_component;
+    message.source_system = command_requester_system;
+    message.source_component = command_requester_component;
     message.from_external = true;
+
+    std::lock_guard<std::mutex> lock(mutex);
+    command_exchange.reset();
+    const std::int64_t publication_wall_time_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
     command_publisher->publish(message);
-    return generation_before_publish;
+    ++command_generation;
+    command_exchange = CommandExchange{
+      command, command_generation, telemetry.connection_epoch, publication_wall_time_ns, std::nullopt};
+    return command_generation;
   }
 
   VehicleTelemetry telemetry{};
@@ -505,8 +529,8 @@ struct Px4Adapter::Implementation
   StreamHistory battery_history;
   std::optional<PublisherId> retired_status_publisher;
   std::int64_t epoch_dds_start_ns{0};
-  std::uint64_t acknowledgement_generation{0};
-  std::optional<CommandAcknowledgement> last_acknowledgement;
+  std::uint64_t command_generation{0};
+  std::optional<CommandExchange> command_exchange;
   std::uint8_t system_id;
   rclcpp::Publisher<px4_msgs::msg::OffboardControlMode>::SharedPtr offboard_mode_publisher;
   rclcpp::Publisher<px4_msgs::msg::TrajectorySetpoint>::SharedPtr setpoint_publisher;
@@ -571,11 +595,12 @@ std::optional<CommandAcknowledgement> Px4Adapter::acknowledgement_after(
   const std::uint32_t command, const std::uint64_t generation) const
 {
   std::lock_guard<std::mutex> lock(implementation_->mutex);
-  if (implementation_->last_acknowledgement &&
-    implementation_->last_acknowledgement->generation > generation &&
-    implementation_->last_acknowledgement->command == command)
+  const std::optional<CommandExchange> & exchange = implementation_->command_exchange;
+  if (exchange && exchange->generation == generation && exchange->command == command &&
+    exchange->connection_epoch == implementation_->telemetry.connection_epoch &&
+    !(implementation_->status_history.accepted && implementation_->status_history.candidate))
   {
-    return implementation_->last_acknowledgement;
+    return exchange->acknowledgement;
   }
   return std::nullopt;
 }
