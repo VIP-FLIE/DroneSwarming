@@ -61,8 +61,19 @@ publications.
 ./scripts/test-workspace sitl --case FT-01 --command-transport service
 ```
 
-Service routing across multiple PX4 controllers, Pi arm64 and bench transport qualification, and
-macOS arm64 simulation remain open. The topic transport remains the startup default.
+The clean `58dee8d` Linux amd64 build passed the dual-controller SITL routing checks with the service
+selected in a test-only launch overlay. The ready endpoints were
+`/fleet_sim_px4/alpha/fmu/vehicle_command` and `/fleet_sim_px4/bravo/fmu/vehicle_command`.
+Alpha and Bravo each completed a sequential and a concurrent native route and landed disarmed.
+PX4 ULogs recorded one application arm command and one mode command per controller per route,
+addressed to the commissioned system ID and autopilot component. In the sequential trials, the
+non-selected controller reported no addressed acknowledgments or arming.
+
+Crossed DDS and crossed MAVLink each rejected four Land goals across the public and internal
+interfaces. The crossed runs recorded zero application commands in the controller logs, zero
+command-topic messages, zero addressed firmware acknowledgments, and zero armed samples.
+Pi arm64, physical flight-controller transport qualification, and macOS arm64 simulation remain open.
+The topic transport remains the startup default.
 
 ## Implementation
 
