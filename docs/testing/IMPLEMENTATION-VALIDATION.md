@@ -64,6 +64,9 @@ matching rebuilt ROS overlay on participants in the same graph.
 | `dfd63c5` | Coordinator admission and restart | Five suites passed all 26 tests. A missing admission response becomes unknown after 10 seconds. The durable claim prevents duplicate flight and preserves the Land ordering barrier until admission is correlated. |
 | `67c207d`, `7e438b8`, `76c7d6a` | Native replacement, startup denial, and independent Hold | Actual PX4 accepted the replacement with a different plan ID, the old ROS action aborted with zero credited waypoints, and the equal-content upload and enabled idle restart preserved the stored plan. PX4 rejected the invalid mission and the competing upload and denied arming for the valid route under the denial profile. The final integrated Hold-settling check passed native replacement and DDS-loss recovery. |
 | `ad47b11` | Vehicle worker failures | Eight deterministic cases exercised the same lifecycle boundary as production on unexpected return, exception, and terminal publication failure. All passed 40 repetitions. The affected package passed all 80 tests. |
+| `a8ec2fe` | Revised FT-02 timed stop and return | All six scorer tests and actual FT-02 passed. The revised 0.8 m/s reference preserved the 12 m route and its limits. Measured endpoint errors were 0.045 m outbound and 0.090 m on return, and the aircraft landed and disarmed. |
+| `58dee8d` with observer `a8f0ea1` | FT-04 timing from native Gazebo statistics | FT-04 passed. A 54.220 s simulation interval took 54.258 s of Gazebo real time, for a measured real-time factor of 0.999292. |
+| `cc6201b` against exact `58dee8d` application | Planner handoff replay | The original fixture passed 11 of 12, and a traced original passed 9 of 10. Staging the independent planner canary before starting the executor preserved the original assertions and passed all 16 repetitions. |
 
 Qualification artifacts are under the primary clone's ignored `run-logs/qualification/` directory.
 The folder names identify the case and revision. Historical and ignored evidence is separate from
@@ -76,18 +79,24 @@ tracked source and test fixtures.
 | Unpaced request bursts lose responses | At `58dee8d`, the blind executor and planner cases exceeded their 5 s and 10 s bounds. The seeing campaign's vehicle, executor and planner received 13/48, 12/48 and 17/128 replies within 5 seconds. Earlier instrumentation observed server responses for every request it took at the tested rate. The paced qualification cases passed. The original burst cases remain in the campaign. [Overload measurements](OVERLOAD-VALIDATION.md) |
 | Oversized standalone flight goals reached the fake controller | The blind suite identified a 121 m takeoff and oversized orbit settings at the public boundary. Admission now rejects them before dispatch. The focused blind regression passed for `6570e04`. [Limits and checks](../implementation/04-preflight-and-limits.md#standalone-public-admission) |
 | An empty native route attempted MAVSDK discovery | A legacy route with zero waypoint targets, implicit landing and no fixed landing coordinate reached the mission backend. The native action now rejects it before discovery. The targeted blind regression passed for `168b6e9`. |
-| ROS launch-fixture response timeouts | Some branch-local planner-flow repetitions saw Fast DDS goal-response failures. The exact full package run at `164bfca` passed. Full-suite and package verdicts remain tied to their recorded workload and revision. |
+| Fast DDS startup response timeout | The initial `58dee8d` blind full run lost the first direct planning reply. An exact replay also lost the executor's planning reply. The traced server took the executor's request, then the response send timed out at about 100 ms. The staged fixture passed 16 repetitions. The underlying middleware race remains open. [Trace and replay](OVERLOAD-VALIDATION.md#planner-service-startup-replay) |
 | Timed lane reference outran measured position | At `16d83cc`, FT-04 exceeded 2 m tracking error for half a second at a 2 m/s reference speed. Recovery hold and landing completed. At `2d0a7fc`, the 1 m/s schedule passed with identical route geometry and spatial tolerances. |
 | FT-02 reference outran measured position | The earlier 3 m/s out-and-back at `58dee8d` exceeded the sustained 2 m tracking guard. The controller confirmed a recovery hold and the test landed. The revised schedule preserves the 12 m route, position and yaw tolerances and external corridor. |
 | Scoped Hold fixture anchored on a transient slow sample | The first combined replacement test reached armed PX4 Hold and correctly aborted the replaced ROS route. An isolated sub-0.5 m/s sample was followed by further braking and drift just above the 2 m limit. The corrected fixture requires 0.5 seconds of advancing settled samples and preserves the 2 m drift limit. Native replacement and DDS-loss recovery then passed. |
 | Fixed-sector nodes rejected valid real telemetry before arming | The initial ROS fixture used a leading slash in the estimator frame ID while vehicle control publishes the namespaced frame without one. Matching the actual controller frame and identity fixed readiness. Both standalone baseline and peer-loss flights passed. |
-| Isolated runner setup errors | The first combined package command supplied the wrong Ruff boolean syntax, and its immediate identical-source rerun passed. The native fault runner originally generated its dialect inside the test tree. It now writes the generated dialect into the run artifacts. |
+| Isolated runner setup errors | The first combined package command supplied the wrong Ruff boolean syntax, and its identical-source rerun passed. The native fault runner now writes the generated dialect into its writable run directory. Editing the first combined launcher in place interrupted post-flight aggregation after all eight individual flight statuses had been recorded. The final launcher uses a fixed copy. |
 
 ## Qualification gates
 
-The software and flight-simulation results above qualify only those cases. Native Pi 4, Mac ARM64
-simulation, props-off aircraft integration, radio and independent pilot recovery, commissioned site
-limits, and physical two-aircraft acceptance require their corresponding evidence. The plan index
-keeps unqualified work open.
+The plan index remains open for the release gates below. Each completed plan moves only after its
+required evidence is recorded.
 [Pi and recovery plan](../implementation/09-pi-deployment-and-recovery.md) ·
 [Readiness gates](SINGLE-DRONE-READINESS.md#qualification-sequence-and-acceptance-evidence)
+
+| Gate | Evidence still required |
+| --- | --- |
+| Native build and timing | Clean native Pi 4 and Apple Silicon runs, Pi executable and link identity, and measured resource, latency and shutdown bounds |
+| Aircraft commissioning | Supervised props-off estimator and link checks, physical recovery and independent pilot access, measured site geometry, landing dispersion, energy and endurance |
+| Optional trajectory backend comparison | An isolated comparison against matching PX4 ROS 2 Interface Library `release/1.17` and runtime cost on arm64. The matching dependency was absent from the pinned image and local overlays. |
+| Deployed fleet | Commissioned agent permissions and boot binding, asymmetric network and new-boot rejoin, physical clearance, recovery containment, and measured aircraft/radio workload |
+| Remaining fault coverage | Fault windows and simulator limitations are listed in each plan. The original unpaced DDS stress cases continue to report missed responses. |
