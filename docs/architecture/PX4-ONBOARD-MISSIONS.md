@@ -42,7 +42,9 @@ ros2 launch drone_bringup single_vehicle.launch.py \
 
 - The first local SITL vehicle sends its mission-capable MAVLink stream to UDP 14540. QGroundControl uses UDP 14550.
 - Each vehicle requires a separate mission endpoint and matching system ID. ROS namespaces and DDS topic prefixes do not configure MAVLink routing.
-- DDS remains required for status, position, command acknowledgments, and stop confirmation.
+- DDS carries position, command acknowledgments, and the independent PX4 status used to confirm mode
+  changes, arming, disarming, and stopping. An unconfirmed startup command leaves the mission outcome
+  uncertain until a physical effect or recovery transition is observed.
 - A valid global reference is required even when public input uses relative ENU offsets. Local-only waypoint execution is unsupported by these mission endpoints.
 - Only one uploader may control the stored mission during a run. Uploading or selecting mission items through QGroundControl during an active ROS mission invalidates the wrapper's progress assumptions.
 - Hardware needs a configured MAVLink link in addition to DDS. The [Pi setup](../setup/HITL-PI-SETUP.md) describes the native build and serial-link requirements. The [remote simulation guide](../setup/pi-desktop-sim.md#configure-the-mission-link) describes desktop-to-Pi routing.

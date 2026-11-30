@@ -14,6 +14,7 @@ find_package(swarm_geometry REQUIRED)
 find_package(MAVSDK 4.2.0 EXACT REQUIRED)
 
 add_library(vehicle_control_core
+  src/command_transition.cpp
   src/coordinates.cpp
   src/orbit_progress.cpp
   src/onboard_mission.cpp

@@ -24,7 +24,7 @@ Revolution tracking requires advancing estimator sample timestamps in one connec
 
 `OrbitPoint` leaves yaw uncontrolled by default. Set `face_center` to true to request PX4 center-facing yaw. The action then requires valid yaw telemetry, checks the wrapped heading error while the vehicle is on the orbit circle, and fails after two seconds outside `yaw_tolerance_rad`. It completes only while yaw is within tolerance. Zero tolerance selects 0.524 radians. A nonzero yaw tolerance requires `face_center`.
 
-After completion or cancellation in intact native Orbit, `OrbitPoint` captures the current position, streams Offboard setpoints for one second, requests Offboard, and waits for position and velocity to settle. It reports success or cancellation only after Offboard hold is confirmed. A mode departure, invalid telemetry, changed frame, or implausible displacement during Orbit causes failure and leaves the active PX4 mode in control. A lost `DO_ORBIT` acknowledgment triggers an explicit check of `VehicleStatus.nav_state` before the action decides whether Orbit began.
+After completion or cancellation in intact native Orbit, `OrbitPoint` captures the current position, streams Offboard setpoints for one second, requests Offboard, and waits for position and velocity to settle. It reports success or cancellation only after Offboard hold is confirmed. A mode departure, invalid telemetry, changed frame, or implausible displacement during Orbit causes failure and leaves the active PX4 mode in control. Orbit entry requires a fresh post-send `VehicleStatus.nav_state` observation in the original connection epoch.
 
 Vehicle lifecycle, goal rejection, and PX4 transition events use ROS logging. Rejection logs include goal values, telemetry freshness, and yaw validity. Failed action results include measured progress, PX4 state, and applicable tolerances. The control setpoint timer does not emit per-setpoint log messages.
 
@@ -32,18 +32,23 @@ The PX4 topic prefix is the full path through `fmu` and is independent of the RO
 
 ## PX4 command acknowledgments
 
-The adapter subscribes to `out/vehicle_command_ack` with best-effort, volatile QoS and receive depth 16.
-Each command publication starts one local exchange and supersedes the previous exchange. The adapter
-retains the first acknowledgment for the current command, addressed to requester system 255 and
-component 1, within the exchange's connection epoch. When DDS supplies a source timestamp, the adapter
-rejects acknowledgments published before the exchange started. The documented setups run the DDS Agent
-and adapter on the same host. PX4 v1.17 leaves `VehicleCommandAck.from_external` unset on acknowledgments.
+The adapter publishes to `in/vehicle_command` with reliable, volatile QoS. It subscribes to
+`out/vehicle_command_ack` with best-effort, volatile QoS and receive depth 16. One command exchange may
+be open per adapter. Each exchange belongs to the admitted operation and the current PX4 connection
+epoch. The send guard checks the current control phase for local operations.
 
-The local exchange generation identifies the adapter's publication. An acknowledgment for an earlier
-identical command can match the current exchange if it was published after the new send or if DDS
-provides no source timestamp. Transition confirmation requires fresh vehicle telemetry. Transition logs
-identify the stage, command, attempt, acknowledgment, and observed state change. Action errors include
-the PX4 result code and parameters for non-accepted acknowledgments.
+The adapter retains one addressed acknowledgment for requester system 255 and component 1. A terminal
+result can replace an intermediate result. The adapter rejects responses after the acknowledgment
+deadline and responses with a DDS publication timestamp before the send. A reply for a repeated command
+enum or a reply without a DDS publication timestamp has ambiguous correlation. The topic protocol has
+no per-request identifier. PX4 v1.17 leaves `VehicleCommandAck.from_external` unset on acknowledgments.
+
+The controller requires independently published post-send status in the same connection epoch for a
+sent command to succeed. The publication boundary uses DDS source time or synchronized PX4 time. The
+documented setups run the DDS Agent and adapter on the same host. Fresh post-send status can confirm a
+lost acknowledgment. A rejection, timeout, cancellation, or authority loss ends collection and causes
+no automatic retransmission. Logs retain raw PX4 result fields and distinguish unavailable, rejected,
+confirmed, accepted-unconfirmed, progress-unconfirmed, and unknown outcomes.
 
 ## Telemetry streams and epochs
 

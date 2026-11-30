@@ -35,13 +35,17 @@ constexpr std::size_t acknowledgement_history_depth = 16;
 constexpr std::uint8_t command_requester_system = 255;
 constexpr std::uint8_t command_requester_component = 1;
 constexpr std::uint8_t autopilot_component = 1;
+using Px4Command = px4_msgs::msg::VehicleCommand;
+using Px4Acknowledgement = px4_msgs::msg::VehicleCommandAck;
+constexpr std::array<std::uint32_t, 4> supported_commands{
+  Px4Command::VEHICLE_CMD_COMPONENT_ARM_DISARM, Px4Command::VEHICLE_CMD_DO_SET_MODE,
+  Px4Command::VEHICLE_CMD_NAV_LAND, Px4Command::VEHICLE_CMD_DO_ORBIT};
 
-struct CommandExchange
+struct PendingCommand
 {
   std::uint32_t command;
-  std::uint64_t generation;
-  std::uint64_t connection_epoch;
-  std::int64_t publication_wall_time_ns;
+  CommandExchange exchange;
+  bool has_previous_send;
   std::optional<CommandAcknowledgement> acknowledgement;
 };
 
@@ -49,7 +53,6 @@ struct IncomingObservation
 {
   TelemetryObservation timing;
   PublisherId publisher;
-  std::int64_t dds_timestamp_ns;
 };
 
 struct StreamHistory
@@ -84,9 +87,9 @@ bool is_recent_publication(const IncomingObservation & incoming, const Timeout t
   const std::int64_t tolerance_us =
     std::chrono::duration_cast<std::chrono::microseconds>(timeout).count();
   const std::int64_t wall_now_us = wall_now_ns / 1000;
-  if (incoming.dds_timestamp_ns > 0 &&
-    (incoming.dds_timestamp_ns / 1000 < wall_now_us - tolerance_us ||
-    incoming.dds_timestamp_ns / 1000 > wall_now_us + tolerance_us))
+  if (incoming.timing.dds_timestamp_ns > 0 &&
+    (incoming.timing.dds_timestamp_ns / 1000 < wall_now_us - tolerance_us ||
+    incoming.timing.dds_timestamp_ns / 1000 > wall_now_us + tolerance_us))
   {
     return false;
   }
@@ -111,7 +114,26 @@ rclcpp::QoS px4_stream_qos()
 /// Returns reliable QoS settings for PX4 command topics.
 rclcpp::QoS px4_command_qos()
 {
-  return rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
+  return rclcpp::QoS(rclcpp::KeepLast(1)).reliable().durability_volatile();
+}
+
+/// Classifies the PX4 result while preserving unknown protocol values for diagnostics.
+CommandAcknowledgementKind acknowledgement_kind(const std::uint8_t result)
+{
+  switch (result) {
+    case Px4Acknowledgement::VEHICLE_CMD_RESULT_ACCEPTED:
+      return CommandAcknowledgementKind::Accepted;
+    case Px4Acknowledgement::VEHICLE_CMD_RESULT_IN_PROGRESS:
+      return CommandAcknowledgementKind::InProgress;
+    case Px4Acknowledgement::VEHICLE_CMD_RESULT_TEMPORARILY_REJECTED:
+    case Px4Acknowledgement::VEHICLE_CMD_RESULT_DENIED:
+    case Px4Acknowledgement::VEHICLE_CMD_RESULT_UNSUPPORTED:
+    case Px4Acknowledgement::VEHICLE_CMD_RESULT_FAILED:
+    case Px4Acknowledgement::VEHICLE_CMD_RESULT_CANCELLED:
+      return CommandAcknowledgementKind::Rejected;
+    default:
+      return CommandAcknowledgementKind::Unknown;
+  }
 }
 
 }  // namespace
@@ -277,17 +299,23 @@ struct Px4Adapter::Implementation
         }
         std::lock_guard<std::mutex> lock(mutex);
         const std::int64_t source_timestamp_ns = info.get_rmw_message_info().source_timestamp;
-        if (!command_exchange || command_exchange->acknowledgement ||
-          message.command != command_exchange->command ||
-          telemetry.connection_epoch != command_exchange->connection_epoch ||
-          (status_history.accepted && status_history.candidate) ||
-          (source_timestamp_ns > 0 && source_timestamp_ns < command_exchange->publication_wall_time_ns))
+        if (!pending_command || message.command != pending_command->command ||
+          telemetry.connection_epoch != pending_command->exchange.connection_epoch ||
+          SteadyClock::now() >= pending_command->exchange.acknowledgement_deadline ||
+          status_history.candidate ||
+          (source_timestamp_ns > 0 && source_timestamp_ns < pending_command->exchange.send_wall_time_ns))
         {
           return;
         }
-        command_exchange->acknowledgement = CommandAcknowledgement{
-          message.command, message.result, message.result_param1, message.result_param2,
-          command_exchange->generation};
+        const std::optional<CommandAcknowledgement> & prior = pending_command->acknowledgement;
+        if (prior && (prior->kind == CommandAcknowledgementKind::Accepted ||
+          prior->kind == CommandAcknowledgementKind::Rejected))
+        {
+          return;
+        }
+        pending_command->acknowledgement = CommandAcknowledgement{
+          acknowledgement_kind(message.result), message.result, message.result_param1,
+          message.result_param2, pending_command->has_previous_send || source_timestamp_ns <= 0};
       });
   }
 
@@ -297,14 +325,15 @@ struct Px4Adapter::Implementation
     const std::uint64_t sample_us, const rclcpp::MessageInfo & info, const Timeout stream_timeout)
   {
     const rmw_message_info_t & metadata = info.get_rmw_message_info();
-    IncomingObservation incoming{{SteadyClock::now(), timestamp_us, std::nullopt},
-      {}, metadata.source_timestamp};
+    IncomingObservation incoming{{SteadyClock::now(), timestamp_us, std::nullopt,
+      metadata.source_timestamp}, {}};
     if (sample_us != 0U) {
       incoming.timing.sample_timestamp_us = sample_us;
     }
     std::copy_n(metadata.publisher_gid.data, incoming.publisher.size(), incoming.publisher.begin());
     const bool is_status = &history == &status_history;
-    if ((incoming.dds_timestamp_ns > 0 && incoming.dds_timestamp_ns < epoch_dds_start_ns) ||
+    if ((incoming.timing.dds_timestamp_ns > 0 &&
+      incoming.timing.dds_timestamp_ns < epoch_dds_start_ns) ||
       (is_status && retired_status_publisher == incoming.publisher) ||
       !is_recent_publication(incoming, stream_timeout))
     {
@@ -363,7 +392,7 @@ struct Px4Adapter::Implementation
       if (history.accepted->publisher != incoming.publisher) {
         retired_status_publisher = history.accepted->publisher;
       }
-      begin_epoch(incoming.dds_timestamp_ns);
+      begin_epoch(incoming.timing.dds_timestamp_ns);
     } else if (telemetry.connection_epoch == 0U) {
       ++telemetry.connection_epoch;
     }
@@ -387,14 +416,19 @@ struct Px4Adapter::Implementation
     global_history = {};
     land_history = {};
     battery_history = {};
-    command_exchange.reset();
+    pending_command.reset();
   }
 
   /// Evaluates all stream ages at one instant while holding the telemetry mutex.
   VehicleTelemetry snapshot() const
   {
     std::lock_guard<std::mutex> lock(mutex);
-    const SteadyClock::time_point now = SteadyClock::now();
+    return snapshot_at(SteadyClock::now());
+  }
+
+  /// Evaluates current telemetry freshness while the caller holds the adapter mutex.
+  VehicleTelemetry snapshot_at(const SteadyClock::time_point now) const
+  {
     VehicleTelemetry result = telemetry;
     const bool is_connection_pending = status_history.accepted && status_history.candidate;
     const bool has_fresh_local = !is_connection_pending &&
@@ -467,40 +501,28 @@ struct Px4Adapter::Implementation
     }
   }
 
-  /// Publishes one PX4 command and returns its local exchange generation.
-  std::uint64_t publish_vehicle_command(
-    const std::uint32_t command, const float parameter_1, const float parameter_2,
-    const std::int64_t timestamp)
+  /// Reserves one exchange and publishes against the final matching telemetry snapshot.
+  std::optional<CommandExchange> begin_command(
+    const CommandRequest & request, const std::int64_t timestamp, const std::uint64_t operation,
+    const VehicleTelemetry & expected, const SteadyClock::time_point acknowledgement_deadline,
+    const SteadyClock::time_point transition_deadline)
   {
-    return publish_vehicle_command(
-      command, parameter_1, parameter_2, 0.0F, timestamp);
-  }
+    const std::array<std::uint32_t, supported_commands.size()>::const_iterator command =
+      std::find(supported_commands.begin(), supported_commands.end(), request.command);
+    if (command == supported_commands.end() || timestamp <= 0 || operation == 0U) {
+      return std::nullopt;
+    }
 
-  /// Publishes a PX4 command with a custom sub-mode and returns its local exchange generation.
-  std::uint64_t publish_vehicle_command(
-    const std::uint32_t command, const float parameter_1, const float parameter_2,
-    const float parameter_3, const std::int64_t timestamp)
-  {
-    return publish_vehicle_command(
-      command, parameter_1, parameter_2, parameter_3, 0.0F, 0.0, 0.0, 0.0F, timestamp);
-  }
-
-  /// Replaces the previous exchange and serializes publication with acknowledgment callbacks.
-  std::uint64_t publish_vehicle_command(
-    const std::uint32_t command, const float parameter_1, const float parameter_2,
-    const float parameter_3, const float parameter_4, const double parameter_5,
-    const double parameter_6, const float parameter_7, const std::int64_t timestamp)
-  {
-    px4_msgs::msg::VehicleCommand message{};
+    Px4Command message{};
     message.timestamp = static_cast<std::uint64_t>(timestamp);
-    message.param1 = parameter_1;
-    message.param2 = parameter_2;
-    message.param3 = parameter_3;
-    message.param4 = parameter_4;
-    message.param5 = parameter_5;
-    message.param6 = parameter_6;
-    message.param7 = parameter_7;
-    message.command = command;
+    message.param1 = request.parameter_1;
+    message.param2 = request.parameter_2;
+    message.param3 = request.parameter_3;
+    message.param4 = request.parameter_4;
+    message.param5 = request.parameter_5;
+    message.param6 = request.parameter_6;
+    message.param7 = request.parameter_7;
+    message.command = request.command;
     message.target_system = system_id;
     message.target_component = autopilot_component;
     message.source_system = command_requester_system;
@@ -508,14 +530,44 @@ struct Px4Adapter::Implementation
     message.from_external = true;
 
     std::lock_guard<std::mutex> lock(mutex);
-    command_exchange.reset();
-    const std::int64_t publication_wall_time_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+    const SteadyClock::time_point now = SteadyClock::now();
+    const VehicleTelemetry current = snapshot_at(now);
+    if (pending_command || now >= acknowledgement_deadline ||
+      acknowledgement_deadline > transition_deadline || !current.status_valid ||
+      !current.position_valid || !current.land_state_valid || current.failsafe ||
+      current.in_transition_mode || current.connection_epoch != expected.connection_epoch ||
+      current.navigation_state != expected.navigation_state || current.armed != expected.armed ||
+      current.landed != expected.landed || current.local_frame_revision != expected.local_frame_revision ||
+      current.heading_revision != expected.heading_revision ||
+      command_publisher->get_subscription_count() == 0U)
+    {
+      return std::nullopt;
+    }
+    const std::int64_t send_wall_time_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::system_clock::now().time_since_epoch()).count();
-    command_publisher->publish(message);
     ++command_generation;
-    command_exchange = CommandExchange{
-      command, command_generation, telemetry.connection_epoch, publication_wall_time_ns, std::nullopt};
-    return command_generation;
+    const std::size_t command_index = static_cast<std::size_t>(command - supported_commands.begin());
+    pending_command = PendingCommand{request.command, {
+        command_generation, operation, current.connection_epoch, SteadyClock::now(),
+        acknowledgement_deadline, transition_deadline, send_wall_time_ns,
+        current.status_observation.source_timestamp_us, current.navigation_state, false},
+      command_was_sent[command_index], std::nullopt};
+    command_was_sent[command_index] = true;
+    try {
+      command_publisher->publish(message);
+    } catch (const rclcpp::exceptions::RCLError & error) {
+      pending_command->exchange.publication_error = true;
+      RCLCPP_ERROR(rclcpp::get_logger("px4_adapter"), "PX4 command publication error: %s", error.what());
+    }
+    return pending_command->exchange;
+  }
+
+  /// Checks identity without relying on a topic reply or a recycled operation.
+  bool owns_command(const CommandExchange & exchange) const
+  {
+    return pending_command && pending_command->exchange.generation == exchange.generation &&
+           pending_command->exchange.operation == exchange.operation &&
+           pending_command->exchange.connection_epoch == exchange.connection_epoch;
   }
 
   VehicleTelemetry telemetry{};
@@ -530,7 +582,8 @@ struct Px4Adapter::Implementation
   std::optional<PublisherId> retired_status_publisher;
   std::int64_t epoch_dds_start_ns{0};
   std::uint64_t command_generation{0};
-  std::optional<CommandExchange> command_exchange;
+  std::optional<PendingCommand> pending_command;
+  std::array<bool, supported_commands.size()> command_was_sent{};
   std::uint8_t system_id;
   rclcpp::Publisher<px4_msgs::msg::OffboardControlMode>::SharedPtr offboard_mode_publisher;
   rclcpp::Publisher<px4_msgs::msg::TrajectorySetpoint>::SharedPtr setpoint_publisher;
@@ -563,46 +616,41 @@ void Px4Adapter::publish_position_setpoint(
   implementation_->publish_position_setpoint(position_enu, timestamp_us, yaw_enu_rad);
 }
 
-std::uint64_t Px4Adapter::publish_orbit_command(
+CommandRequest orbit_command(
   const double signed_radius_m, const float tangential_speed_mps,
-  const std::uint8_t yaw_behavior, const GlobalPosition & center,
-  const std::int64_t timestamp_us)
+  const std::uint8_t yaw_behavior, const GlobalPosition & center)
 {
-  return implementation_->publish_vehicle_command(
+  return {
     px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_ORBIT,
     static_cast<float>(signed_radius_m), tangential_speed_mps,
     static_cast<float>(yaw_behavior), std::numeric_limits<float>::quiet_NaN(),
     center.latitude_deg, center.longitude_deg,
-    static_cast<float>(center.altitude_amsl_m), timestamp_us);
+    static_cast<float>(center.altitude_amsl_m)};
 }
 
-std::uint64_t Px4Adapter::publish_vehicle_command(
-  const std::uint32_t command, const float parameter_1, const float parameter_2,
-  const std::int64_t timestamp_us)
+std::optional<CommandExchange> Px4Adapter::begin_command(
+  const CommandRequest & request, const std::int64_t timestamp_us, const std::uint64_t operation,
+  const VehicleTelemetry & expected, const SteadyClock::time_point acknowledgement_deadline,
+  const SteadyClock::time_point transition_deadline)
 {
-  return implementation_->publish_vehicle_command(command, parameter_1, parameter_2, timestamp_us);
+  return implementation_->begin_command(
+    request, timestamp_us, operation, expected, acknowledgement_deadline, transition_deadline);
 }
 
-std::uint64_t Px4Adapter::publish_vehicle_command(
-  const std::uint32_t command, const float parameter_1, const float parameter_2,
-  const float parameter_3, const std::int64_t timestamp_us)
-{
-  return implementation_->publish_vehicle_command(
-    command, parameter_1, parameter_2, parameter_3, timestamp_us);
-}
-
-std::optional<CommandAcknowledgement> Px4Adapter::acknowledgement_after(
-  const std::uint32_t command, const std::uint64_t generation) const
+std::optional<CommandAcknowledgement> Px4Adapter::command_acknowledgement(
+  const CommandExchange & exchange) const
 {
   std::lock_guard<std::mutex> lock(implementation_->mutex);
-  const std::optional<CommandExchange> & exchange = implementation_->command_exchange;
-  if (exchange && exchange->generation == generation && exchange->command == command &&
-    exchange->connection_epoch == implementation_->telemetry.connection_epoch &&
-    !(implementation_->status_history.accepted && implementation_->status_history.candidate))
-  {
-    return exchange->acknowledgement;
+  return implementation_->owns_command(exchange) ? implementation_->pending_command->acknowledgement :
+         std::nullopt;
+}
+
+void Px4Adapter::finish_command(const CommandExchange & exchange)
+{
+  std::lock_guard<std::mutex> lock(implementation_->mutex);
+  if (implementation_->owns_command(exchange)) {
+    implementation_->pending_command.reset();
   }
-  return std::nullopt;
 }
 
 std::string normalize_px4_topic_prefix(const std::string & topic_prefix)

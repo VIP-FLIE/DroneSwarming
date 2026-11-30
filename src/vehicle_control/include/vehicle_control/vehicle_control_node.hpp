@@ -12,7 +12,7 @@
 #include <string>
 #include <thread>
 
-#include "vehicle_control/px4_adapter.hpp"
+#include "vehicle_control/command_transition.hpp"
 #include "vehicle_control/trajectory.hpp"
 #include "vehicle_control/onboard_mission.hpp"
 
@@ -108,20 +108,24 @@ private:
     const std::function<bool()> & is_cancelled,
     bool require_land_state,
     std::string & failure_message);
-  /// Retries a PX4 command until its telemetry transition predicate succeeds.
-  bool request_transition(
-    const std::string & transition_name, std::uint32_t command,
-    float parameter_1, float parameter_2, float parameter_3,
+  /// Publishes at most once and reconciles its outcome through fresh vehicle status.
+  CommandOutcome request_transition(
+    const std::string & transition_name, const CommandRequest & command,
     const std::function<bool(const VehicleTelemetry &)> & predicate,
     const std::function<bool()> & is_cancelled,
     std::string & failure_message,
-    std::optional<LocalPhase> required_local_phase = std::nullopt);
-  /// Waits for an accepted acknowledgment matching command and generation.
-  bool wait_for_command_acknowledgement(
-    std::uint32_t command, std::uint64_t generation,
-    const std::chrono::steady_clock::time_point & deadline,
-    const std::function<bool()> & is_cancelled,
-    std::string & failure_message);
+    std::optional<LocalPhase> required_local_phase = std::nullopt,
+    std::chrono::steady_clock::time_point operation_deadline =
+    std::chrono::steady_clock::time_point::max(),
+    std::optional<LocalPhase> handoff_phase = std::nullopt,
+    const VehicleTelemetry * expected_native_state = nullptr);
+  /// Reconciles one published exchange while its operation and deadline are valid.
+  CommandOutcome wait_for_command_result(
+    const CommandExchange & exchange, std::optional<LocalPhase> local_phase,
+    const std::function<bool(const VehicleTelemetry &)> & predicate,
+    const std::function<bool()> & is_cancelled);
+  /// Reports whether shutdown has requested that the worker stop taking side effects.
+  bool command_worker_stopping();
   /// Waits through prestream while checking telemetry freshness and cancellation.
   bool wait_for_prestream(
     const std::function<bool()> & is_cancelled, std::string & failure_message);
@@ -168,7 +172,7 @@ private:
   /// Uploads a global route and monitors PX4-owned takeoff, waypoints, and landing.
   void execute_onboard_mission(const std::shared_ptr<FlyMissionHandle> & goal_handle);
   /// Confirms native Hold or landed disarm without overriding an operator-selected mode.
-  bool stop_onboard_mission(std::string & failure_message);
+  bool stop_onboard_mission(std::string & failure_message, bool startup_uncertain = false);
 
   std::shared_ptr<Px4Adapter> px4_adapter_;
   std::unique_ptr<OnboardMission> onboard_mission_;
@@ -187,6 +191,8 @@ private:
   std::uint8_t px4_system_id_{1};
   Position reserved_start_position_{};
   GoalKind active_goal_{GoalKind::None};
+  std::uint64_t active_operation_{0};
+  std::uint64_t active_connection_epoch_{0};
   std::optional<LocalControl> local_control_;
   bool landing_command_started_{false};
   std::mutex control_mutex_;

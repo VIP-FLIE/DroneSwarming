@@ -215,6 +215,55 @@ class VehicleFaults(unittest.TestCase):
         self.assertFalse(self.harness.setpoints)
         self.assertEqual(self.harness.commands[0].command, VehicleCommand.VEHICLE_CMD_NAV_LAND)
 
+    def test_command_exchange_confirms_landing_without_acknowledgments(self) -> None:
+        """Use post-send PX4 state to reconcile landing, disarm, and Hold."""
+        source = self.harness.vehicle_control(capability_profile='native')
+        with self.harness.lock:
+            source.acknowledge_commands = False
+            source.apply_unacknowledged_commands = True
+        landing = self.harness.client(Land, 'vehicle_control/land')
+        handle = self.harness.send(landing, Land.Goal(timeout_sec=3.0))
+        self.assertTrue(handle.accepted)
+        result = self.harness.result(handle)
+        self.assertEqual(result.status, GoalStatus.STATUS_SUCCEEDED)
+        self.assertTrue(result.result.landed)
+        self.assertEqual(
+            [message.command for message in self.harness.commands],
+            [
+                VehicleCommand.VEHICLE_CMD_NAV_LAND,
+                VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM,
+                VehicleCommand.VEHICLE_CMD_DO_SET_MODE,
+            ],
+        )
+
+    def test_command_exchange_keeps_wrong_acknowledgment_unknown(self) -> None:
+        """Finish once without retrying when the state holds and the ACK has another address."""
+        source = self.harness.vehicle_control(capability_profile='native')
+        with self.harness.lock:
+            source.acknowledgement_target = 42
+            source.apply_command_transitions = False
+        landing = self.harness.client(Land, 'vehicle_control/land')
+        handle = self.harness.send(landing, Land.Goal(timeout_sec=3.0))
+        self.assertTrue(handle.accepted)
+        result = self.harness.result(handle)
+        self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assertIn('outcome is unknown', result.result.message)
+        self.assertEqual(len(self.harness.commands), 1)
+        self.assertEqual(self.harness.commands[0].command, VehicleCommand.VEHICLE_CMD_NAV_LAND)
+
+    def test_command_exchange_distinguishes_acknowledgment_from_effect(self) -> None:
+        """Keep PX4 acceptance unconfirmed when the next status retains the old mode."""
+        source = self.harness.vehicle_control(capability_profile='native')
+        with self.harness.lock:
+            source.apply_command_transitions = False
+        landing = self.harness.client(Land, 'vehicle_control/land')
+        handle = self.harness.send(landing, Land.Goal(timeout_sec=3.0))
+        self.assertTrue(handle.accepted)
+        result = self.harness.result(handle)
+        self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assertIn('reported acceptance without a confirmed transition', result.result.message)
+        self.assertEqual(len(self.harness.commands), 1)
+
     def test_retained_hold_expires_with_fresh_offboard_telemetry(self) -> None:
         """An authorized local result provides only a bounded position hold."""
         self.harness.vehicle_control()

@@ -22,7 +22,8 @@ constexpr double landing_timeout_sec = 90.0;
 constexpr double start_position_tolerance_m = 1.0;
 }
 
-bool VehicleControlNode::stop_onboard_mission(std::string & failure_message)
+bool VehicleControlNode::stop_onboard_mission(
+  std::string & failure_message, const bool startup_uncertain)
 {
   const std::function<bool()> is_shutdown = []() {return !rclcpp::ok();};
   const VehicleTelemetry telemetry = px4_adapter_->telemetry();
@@ -34,11 +35,19 @@ bool VehicleControlNode::stop_onboard_mission(std::string & failure_message)
     failure_message = "PX4 failsafe is active; leaving recovery under PX4 control";
     return false;
   }
+  if (startup_uncertain && ((telemetry.landed && !telemetry.armed) ||
+    (!telemetry.landed &&
+    telemetry.navigation_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER)))
+  {
+    failure_message = "Mission startup outcome is unknown and no active transition was observed";
+    return false;
+  }
   if (telemetry.landed) {
     return !telemetry.armed || request_transition(
-      "mission ground disarm", px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM,
-      0.0F, 0.0F, 0.0F, [](const VehicleTelemetry & current) {return !current.armed;},
-      is_shutdown, failure_message);
+      "mission ground disarm", {px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM},
+      [](const VehicleTelemetry & current) {return !current.armed;},
+      is_shutdown, failure_message, std::nullopt, std::chrono::steady_clock::time_point::max(),
+      std::nullopt, &telemetry).succeeded();
   }
   if (telemetry.navigation_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER) {
     return true;
@@ -49,11 +58,12 @@ bool VehicleControlNode::stop_onboard_mission(std::string & failure_message)
     return false;
   }
   return request_transition(
-    "mission Hold", px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE,
-    custom_mode_enabled, auto_mode, hold_submode,
+    "mission Hold", {px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE,
+      custom_mode_enabled, auto_mode, hold_submode},
     [](const VehicleTelemetry & current) {
       return current.navigation_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
-    }, is_shutdown, failure_message);
+    }, is_shutdown, failure_message, std::nullopt, std::chrono::steady_clock::time_point::max(),
+    std::nullopt, &telemetry).succeeded();
 }
 
 void VehicleControlNode::execute_onboard_mission(
@@ -64,9 +74,9 @@ void VehicleControlNode::execute_onboard_mission(
   const std::function<bool()> is_cancelled = [goal_handle]() {
       return goal_handle->is_canceling() || !rclcpp::ok();
     };
-  const std::function<bool()> is_shutdown = []() {return !rclcpp::ok();};
   bool mission_started = false;
   bool arm_requested = false;
+  bool startup_uncertain = false;
   std::string failure_message;
   try {
     const VehicleTelemetry reference = px4_adapter_->telemetry();
@@ -89,25 +99,36 @@ void VehicleControlNode::execute_onboard_mission(
     }
     RCLCPP_INFO(get_logger(), "Uploaded %zu PX4 mission items for %zu waypoints", plan.items.size(),
       goal->waypoint_positions.size());
-    arm_requested = true;
-    if (!request_transition(
-        "mission arming", px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM,
-        1.0F, 0.0F, 0.0F, [](const VehicleTelemetry & current) {return current.armed;},
-        is_shutdown, failure_message))
-    {
+    const CommandOutcome arming = request_transition(
+      "mission arming", {px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM, 1.0F},
+      [](const VehicleTelemetry & current) {return current.armed;},
+      is_cancelled, failure_message, std::nullopt, std::chrono::steady_clock::time_point::max(),
+      std::nullopt, &after_upload);
+    startup_uncertain = arming.has_uncertain_effect();
+    arm_requested = arming.kind == CommandOutcomeKind::Confirmed || startup_uncertain;
+    if (!arming.succeeded()) {
       throw std::runtime_error(failure_message);
     }
     if (is_cancelled()) {
       throw std::runtime_error("Onboard mission canceled after arming confirmation");
     }
-    mission_started = true;
-    if (!request_transition(
-        "Auto Mission", px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE,
-        custom_mode_enabled, auto_mode, mission_submode,
-        [](const VehicleTelemetry & current) {
-          return current.navigation_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_MISSION;
-        }, is_shutdown, failure_message))
+    const VehicleTelemetry after_arming = px4_adapter_->telemetry();
+    if (!after_arming.status_valid || !after_arming.land_state_valid ||
+      !after_arming.armed || !after_arming.landed ||
+      after_arming.navigation_state != after_upload.navigation_state)
     {
+      throw std::runtime_error("PX4 state changed before Auto Mission entry");
+    }
+    const CommandOutcome start = request_transition(
+      "Auto Mission", {px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE,
+        custom_mode_enabled, auto_mode, mission_submode},
+      [](const VehicleTelemetry & current) {
+        return current.navigation_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_MISSION;
+      }, is_cancelled, failure_message, std::nullopt, std::chrono::steady_clock::time_point::max(),
+      std::nullopt, &after_arming);
+    startup_uncertain = start.has_uncertain_effect();
+    mission_started = start.kind == CommandOutcomeKind::Confirmed || startup_uncertain;
+    if (!start.succeeded()) {
       throw std::runtime_error(failure_message);
     }
     std::int32_t previous_item = -1;
@@ -176,7 +197,8 @@ void VehicleControlNode::execute_onboard_mission(
     throw std::runtime_error("Onboard mission canceled");
   } catch (const std::exception & exception) {
     result->message = exception.what();
-    const bool stopped = (!mission_started && !arm_requested) || stop_onboard_mission(failure_message);
+    const bool stopped = (!mission_started && !arm_requested) ||
+      stop_onboard_mission(failure_message, startup_uncertain);
     if (!stopped) {
       result->message += "; mission stop unconfirmed: " + failure_message;
     }

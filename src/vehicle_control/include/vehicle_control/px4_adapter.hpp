@@ -21,6 +21,7 @@ struct TelemetryObservation
   std::chrono::steady_clock::time_point received{};
   std::uint64_t source_timestamp_us{0};
   std::optional<std::uint64_t> sample_timestamp_us;
+  std::int64_t dds_timestamp_ns{0};
 
   /// Checks the receive age against a deadline in the adapter's monotonic clock.
   bool is_fresh(
@@ -70,15 +71,56 @@ struct VehicleTelemetry
   float battery_percentage{0.0F};
 };
 
-/// PX4 command result paired with its local exchange generation.
+enum class CommandAcknowledgementKind : std::uint8_t
+{
+  Accepted,
+  InProgress,
+  Rejected,
+  Unknown
+};
+
+/// Raw PX4 command result and the local confidence in its correlation.
 struct CommandAcknowledgement
 {
-  std::uint32_t command{0};
+  CommandAcknowledgementKind kind{CommandAcknowledgementKind::Unknown};
   std::uint8_t result{0};
   std::uint8_t result_parameter_1{0};
   std::int32_t result_parameter_2{0};
-  std::uint64_t generation{0};
+  bool is_ambiguous{true};
 };
+
+/// Parameters encoded into one PX4 command topic message.
+struct CommandRequest
+{
+  std::uint32_t command;
+  float parameter_1{0.0F};
+  float parameter_2{0.0F};
+  float parameter_3{0.0F};
+  float parameter_4{0.0F};
+  double parameter_5{0.0};
+  double parameter_6{0.0};
+  float parameter_7{0.0F};
+};
+
+/// Identity, timing, and pre-send status captured under the adapter mutex.
+struct CommandExchange
+{
+  std::uint64_t generation;
+  std::uint64_t operation;
+  std::uint64_t connection_epoch;
+  std::chrono::steady_clock::time_point sent_at;
+  std::chrono::steady_clock::time_point acknowledgement_deadline;
+  std::chrono::steady_clock::time_point transition_deadline;
+  std::int64_t send_wall_time_ns;
+  std::uint64_t preceding_status_timestamp_us;
+  std::uint8_t initial_navigation_state;
+  bool publication_error{false};
+};
+
+/// Encodes a native orbit using a WGS84 center and signed radius.
+CommandRequest orbit_command(
+  double signed_radius_m, float tangential_speed_mps, std::uint8_t yaw_behavior,
+  const GlobalPosition & center);
 
 /// Owns PX4 topic translation, telemetry decoding, and command publishing.
 class Px4Adapter
@@ -95,20 +137,15 @@ public:
   void publish_position_setpoint(
     const Position & position_enu, std::int64_t timestamp_us,
     std::optional<double> yaw_enu_rad = std::nullopt);
-  /// Publishes a WGS84 orbit command and returns its local exchange generation.
-  std::uint64_t publish_orbit_command(
-    double signed_radius_m, float tangential_speed_mps, std::uint8_t yaw_behavior,
-    const GlobalPosition & center, std::int64_t timestamp_us);
-  /// Publishes a PX4 command and returns its local exchange generation.
-  std::uint64_t publish_vehicle_command(
-    std::uint32_t command, float parameter_1, float parameter_2, std::int64_t timestamp_us);
-  /// Publishes a PX4 command with a custom sub-mode and returns its local exchange generation.
-  std::uint64_t publish_vehicle_command(
-    std::uint32_t command, float parameter_1, float parameter_2, float parameter_3,
-    std::int64_t timestamp_us);
-  /// Returns the first matching acknowledgment for the current local exchange, if available.
-  std::optional<CommandAcknowledgement> acknowledgement_after(
-    std::uint32_t command, std::uint64_t generation) const;
+  /// Publishes only if the expected status and epoch still hold and the exchange slot is free.
+  std::optional<CommandExchange> begin_command(
+    const CommandRequest & request, std::int64_t timestamp_us, std::uint64_t operation,
+    const VehicleTelemetry & expected, std::chrono::steady_clock::time_point acknowledgement_deadline,
+    std::chrono::steady_clock::time_point transition_deadline);
+  /// Returns the current exchange's best available acknowledgment for diagnostics.
+  std::optional<CommandAcknowledgement> command_acknowledgement(const CommandExchange & exchange) const;
+  /// Releases the owned exchange and ignores any further acknowledgments for it.
+  void finish_command(const CommandExchange & exchange);
 
 private:
   struct Implementation;
