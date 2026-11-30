@@ -133,6 +133,24 @@ swarm_interfaces::msg::GeographicPosition resolve_offset(
 }
 }  // namespace
 
+bool is_standalone_takeoff_climb_valid(const float altitude_m)
+{
+  return altitude_m > 0.0F && static_cast<double>(altitude_m) <= hard_maximum_altitude_m;
+}
+
+bool are_standalone_orbit_bounds_valid(
+  const swarm_interfaces::action::OrbitPoint::Goal & goal, const MissionLimits & limits)
+{
+  const double radius_m = static_cast<double>(goal.radius_m);
+  const double speed_mps = static_cast<double>(goal.tangential_speed_mps);
+  return radius_m >= minimum_orbit_radius_m && radius_m <= limits.maximum_orbit_radius_m &&
+         speed_mps > 0.0 && speed_mps <= limits.maximum_orbit_speed_mps &&
+         speed_mps * speed_mps / radius_m < maximum_orbit_acceleration_mps2 &&
+         std::hypot(goal.center_position.x, goal.center_position.y) <=
+         limits.maximum_orbit_center_distance_m &&
+         goal.timeout_sec > 0.0F && static_cast<double>(goal.timeout_sec) <= maximum_orbit_timeout_sec;
+}
+
 swarm_interfaces::action::NavigateTo::Goal resolve_navigation(
   const swarm_interfaces::action::NavigateTo::Goal & goal,
   const swarm_interfaces::msg::VehicleState & start)
