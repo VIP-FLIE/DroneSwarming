@@ -2039,6 +2039,8 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
         radial_error_m = sample.radial_error_m;
         completed_revolutions = sample.completed_revolutions;
         if (sample.is_discontinuous) {
+          // Revoke authority before concurrent cancellation can use the rejected position.
+          release_local_control();
           std::ostringstream diagnostic;
           diagnostic << "PX4 position samples were discontinuous during Orbit (sample_timestamp="
                      << sample_timestamp_us << " us, interval=" << sample.elapsed_sec

@@ -529,13 +529,15 @@ class VehicleFaults(unittest.TestCase):
     def test_orbit_subthreshold_teleports_cannot_forge_revolution(self) -> None:
         """Reject 45-degree jumps before crediting angular travel or issuing a mode change."""
         source = self.harness.vehicle_control()
+        radius_m = 2.0
         with self.harness.lock:
-            source.local.y = 2.0
+            source.local.y = radius_m
+        wait_for(lambda: self.harness.states[-1].position.x == radius_m)
         client = self.harness.client(OrbitPoint, 'vehicle_control/orbit_point')
         goal = OrbitPoint.Goal(
             frame_id='local_enu',
             center_position=Point(z=3.0),
-            radius_m=2.0,
+            radius_m=radius_m,
             tangential_speed_mps=1.0,
             revolutions=1.0,
             timeout_sec=4.0,
@@ -548,8 +550,8 @@ class VehicleFaults(unittest.TestCase):
         for index in range(10):
             angle_rad: float = index * math.pi / 4.0
             with self.harness.lock:
-                source.local.y = 2.0 * math.cos(angle_rad)
-                source.local.x = 2.0 * math.sin(angle_rad)
+                source.local.y = radius_m * math.cos(angle_rad)
+                source.local.x = radius_m * math.sin(angle_rad)
             time.sleep(0.1)
         outcome = self.harness.result(handle, 8.0)
         self.assertEqual(outcome.status, GoalStatus.STATUS_ABORTED)
@@ -568,6 +570,7 @@ class VehicleFaults(unittest.TestCase):
         maximum_angle_rad: float = (revolutions + 0.04) * math.tau
         with self.harness.lock:
             source.local.y = radius_m
+        wait_for(lambda: self.harness.states[-1].position.x == radius_m)
         client = self.harness.client(OrbitPoint, 'vehicle_control/orbit_point')
         goal = OrbitPoint.Goal(
             frame_id='local_enu',
