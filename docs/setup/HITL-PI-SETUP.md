@@ -174,3 +174,14 @@ done
 ```
 
 Require an arm64 installation, AArch64 ELF headers, and no unresolved shared libraries. Confirm that `vehicle_control_node` uses the MAVSDK library from the pinned native install and record the effective PX4 release from the connected controller during supervised bench qualification.
+
+Record the effective `px4_topic_prefix` and `px4_system_id` during supervised bench qualification with
+flight commands disabled. Save the resolved DDS command and acknowledgment endpoints. Substitute the
+configured prefix for `/fmu` in these commands.
+
+```bash
+ros2 topic info /fmu/in/vehicle_command --verbose
+ros2 topic info /fmu/out/vehicle_command_ack --verbose
+```
+
+The firmware command service requires separate transport qualification. [PX4 command exchanges](../implementation/03-px4-command-transactions.md)

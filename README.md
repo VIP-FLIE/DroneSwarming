@@ -95,11 +95,16 @@ In pane 3, check one vehicle-state message and confirm the mission action is ava
 ```bash
 ros2 topic echo --once /vehicle_state
 ros2 action list
+ros2 topic info /fmu/in/vehicle_command --verbose
+ros2 topic info /fmu/out/vehicle_command_ack --verbose
 ros2 action send_goal /execute_waypoint_mission \
   swarm_interfaces/action/ExecuteWaypointMission \
   "{frame_id: relative_enu, takeoff_altitude_m: 3.0, waypoint_offsets: [{x: 3.0, y: 0.0, z: 3.0}, {x: 3.0, y: 3.0, z: 3.0}, {x: 0.0, y: 3.0, z: 3.0}, {x: 0.0, y: 0.0, z: 3.0}], position_tolerance_m: 0.5, waypoint_timeout_sec: 30.0, land_after_waypoints: true}" \
   --feedback
 ```
+
+The command endpoints use the configured `px4_topic_prefix`. The application uses the PX4 command and
+acknowledgment topics while the firmware service awaits separate qualification.
 
 The native profile supports uploaded routes and native landing. Experimental standalone maneuvers require the `offboard_simulation` profile in controlled simulation. The mission climbs 3 m, flies a 3 m square at 3 m relative to the position captured at mission start, then lands through an uploaded PX4 mission. Every waypoint offset uses the same captured geographic start. The mission executor sends fixed geographic destinations to `vehicle_control`, which encodes them directly into mission items. PX4 owns takeoff, waypoint progression, and landing; the Pi publishes no Offboard setpoint stream for this route.
 

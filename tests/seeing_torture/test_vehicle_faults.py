@@ -461,7 +461,7 @@ class VehicleFaults(unittest.TestCase):
         self.assertTrue(self.harness.result(handle).result.success)
 
     def test_takeoff_missing_acknowledgements_are_bounded(self) -> None:
-        """A blackholed ACK stream must use at most three transition attempts."""
+        """A lost ACK and unchanged status leave one attempted mode transition unknown."""
         source = self.harness.vehicle_control()
         with self.harness.lock:
             source.status.arming_state = VehicleStatus.ARMING_STATE_DISARMED
@@ -475,6 +475,7 @@ class VehicleFaults(unittest.TestCase):
         self.assertTrue(handle.accepted)
         result = self.harness.result(handle, 4.0)
         self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assertIn('outcome is unknown', result.result.message)
         self.assertEqual(
             len(
                 [
@@ -483,7 +484,7 @@ class VehicleFaults(unittest.TestCase):
                     if command.command == VehicleCommand.VEHICLE_CMD_DO_SET_MODE
                 ]
             ),
-            3,
+            1,
         )
         self.assertFalse(
             any(
@@ -493,7 +494,7 @@ class VehicleFaults(unittest.TestCase):
         )
 
     def test_takeoff_rejects_foreign_acknowledgements(self) -> None:
-        """ACKs addressed to another companion must not authorize arming."""
+        """Foreign acknowledgments leave the mode change unresolved without fresh state."""
         source = self.harness.vehicle_control()
         with self.harness.lock:
             source.status.arming_state = VehicleStatus.ARMING_STATE_DISARMED
@@ -501,12 +502,15 @@ class VehicleFaults(unittest.TestCase):
             source.land.landed = True
             source.local.z = 0.0
             source.acknowledgement_target = 254
+            source.apply_command_transitions = False
         wait_for(lambda: not self.harness.states[-1].armed and self.harness.states[-1].landed)
         client = self.harness.client(Takeoff, 'vehicle_control/takeoff')
         handle = self.harness.send(client, Takeoff.Goal(altitude_m=3.0))
         self.assertTrue(handle.accepted)
         result = self.harness.result(handle, 4.0)
         self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assertIn('outcome is unknown', result.result.message)
+        self.assertEqual(len(self.harness.commands), 1)
         self.assertFalse(
             any(
                 command.command == VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM
