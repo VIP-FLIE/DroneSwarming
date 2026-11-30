@@ -67,6 +67,19 @@ on every participant.
 | Limits and validated mission input | 04 | 05 owns stored mission identity and progress. 07 consumes the same local bounds |
 | Per-aircraft manifest and peer message transport | 10 | 09 verifies hardware bindings. 11 defines task status and ownership semantics |
 
+## Function state and testability
+
+- Keep state ownership and side effects in the component that orchestrates the operation. Node callbacks,
+  workers, and adapters acquire observations, coordinate their effects, and apply state changes under the
+  appropriate ownership and synchronization rules.
+- Reduce the amount and scope of mutable state as calls descend from the orchestration layer. Pass lower-level
+  decisions explicit inputs such as telemetry snapshots, limits, deadlines, and events. Return computed values
+  or proposed transitions. Keep deterministic validation, geometry, timing, and transition rules free of I/O
+  and shared state where their contracts permit it.
+- Unit-test decisions with explicit inputs, including invalid observations, boundary values, and expired
+  deadlines. Use integration tests to verify the caller applies the returned decision to the correct operation
+  and handles observable side effects. Extract functions around independently testable rules or invariants.
+
 ## Boundaries and acceptance
 
 - Keep the planner side-effect-free, the executor responsible for application intent, and PX4 responsible
