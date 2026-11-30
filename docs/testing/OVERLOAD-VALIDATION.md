@@ -75,3 +75,31 @@ with multiple simultaneous clients remain unverified.
 Local artifacts are under `run-logs/seeing-test-20261130T221607Z-7AukPB/`. Each case's
 `events.jsonl` includes configured workload, observed request creation and client completion,
 sampled concurrency and Land timestamps.
+
+## Planner service startup replay
+
+The integrated synthetic run at revision `58dee8dfb355a05916bf6d1d96a2e168c25aa790` recorded
+one additional blind handoff failure. The test's initial direct planning request timed out
+after five seconds. The planner reported a Fast DDS response-send timeout. The exact compiled
+overlay and `rmw_fastrtps_cpp` 8.4.4 were reused for all replays in networkless containers with
+private IPC.
+
+| Fixture | Result | Observed failure phase |
+| --- | --- | --- |
+| Original, 12 isolated repetitions | 11 passed, 1 failed | The direct plan passed, then the executor's planner discovery expired |
+| Original with RMW tracing, 10 isolated repetitions | 9 passed, 1 failed | The planner took the executor's request, then RMW response submission timed out |
+| Staged, 16 isolated repetitions | 16 passed | The direct plan and executor handoff both completed |
+
+The traced failure returned RMW status 2 after approximately 100 ms in the planner response
+send call. The public action returned `Mission planner response timed out`. The pinned
+implementation returns that timeout if the server response writer cannot confirm a match with
+the client's response reader within its blocking budget. [Fast DDS RMW 8.4.4 response path](https://github.com/ros2/rmw_fastrtps/blob/8.4.4/rmw_fastrtps_shared_cpp/src/rmw_response.cpp#L129-L157)
+
+The staged fixture completes the direct planner check and destroys its client before launching
+the executor. Run `./scripts/test-workspace blind --case test_executor.PlannerPeerTorture.test_real_planner_executor_handoff`
+and repeat the exact `--case` argument to replay. The staged results cover this fixture and the
+observed Fast DDS startup race remains open.
+
+The initial failure is in `run-logs/integrated-58dee8d.Q8kP8w/blind/cases/018-test_executor.PlannerPeerTorture.test_real_planner_executor_handoff/`.
+The replay artifacts are in `run-logs/blind-handoff-58dee8d.X979zj/`, `run-logs/blind-handoff-trace.nHCqgq/`
+and `run-logs/blind-handoff-staged.Mz9wl7/`. The traced response failure is in `trace-3.tsv`.
