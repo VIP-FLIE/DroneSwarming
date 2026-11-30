@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import math
 import time
 import unittest
+from typing import TYPE_CHECKING
 
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import Point
@@ -19,6 +21,12 @@ from swarm_interfaces.action import (
 )
 from swarm_interfaces.msg import GeographicPosition
 from swarm_interfaces.srv import PlanFlight
+
+from burst import OfferedLoad, offered_burst
+
+if TYPE_CHECKING:
+    from rclpy.action.client import ClientGoalHandle
+    from rclpy.task import Future
 
 from harness import (
     ControlledAction,
@@ -127,6 +135,61 @@ class ExecutorFaults(unittest.TestCase):
         backend.release.set()
         accepted = next(handle for handle in handles if handle.accepted)
         self.assertTrue(self.harness.result(accepted).result.success)
+
+    def test_supported_load_preserves_authority_and_land_budget(self) -> None:
+        """Require one navigation owner and a bounded Land response during goal traffic."""
+        navigation = ControlledAction(self.harness, NavigateTo, 'navigate_to')
+        navigation.hold = True
+        landing = ControlledAction(self.harness, Land, 'land')
+        landing.hold = True
+        landing.landed = True
+        state = self.harness.mission_execution(airborne=True)
+        client = self.harness.client(NavigateTo, 'mission_execution/navigate_to')
+        land_client = self.harness.client(Land, 'mission_execution/land')
+        ordinary = self.harness.send(client, navigation_goal())
+        self.assertTrue(ordinary.accepted)
+        wait_for(navigation.started.is_set)
+
+        duplicate_workload = OfferedLoad(requests=16, rate_hz=200, payload_bytes=8)
+        duplicates = offered_burst(
+            self.harness, duplicate_workload, lambda _: client.send_goal_async(navigation_goal())
+        )
+        self.assertTrue(all(not handle.accepted for handle in duplicates))
+        self.assertEqual(len(navigation.received), 1)
+
+        land_admission: Future[ClientGoalHandle] | None = None
+        land_started_sec = 0.0
+        land_result_budget_sec = 3.0
+        land_request_index = 8
+
+        def submit(index: int) -> Future[ClientGoalHandle]:
+            """Start Land while invalid ordinary goals continue arriving."""
+            nonlocal land_admission, land_started_sec
+            if index == land_request_index:
+                land_started_sec = time.monotonic()
+                self.harness.record_event('land_requested', budget_sec=land_result_budget_sec)
+                land_admission = land_client.send_goal_async(Land.Goal(timeout_sec=2.0))
+            return client.send_goal_async(navigation_goal(east_m=math.nan))
+
+        invalid_workload = OfferedLoad(requests=48, rate_hz=200, payload_bytes=8)
+        invalid = offered_burst(self.harness, invalid_workload, submit)
+        self.assertTrue(all(not handle.accepted for handle in invalid))
+        self.assertIsNotNone(land_admission)
+        land_handle = resolve(land_admission, 1.0)
+        self.assertTrue(land_handle.accepted)
+        wait_for(landing.started.is_set, 1.0)
+        self.assertEqual(navigation.cancellations, 1)
+        self.assertFalse(self.harness.result(ordinary).result.success)
+        publish_mission_phase(state, holding=False, offboard=False)
+        landing.release.set()
+        landed = self.harness.result(land_handle, 1.0)
+        elapsed_sec = time.monotonic() - land_started_sec
+        self.harness.record_event('land_completed', elapsed_sec=elapsed_sec)
+        self.assertTrue(landed.result.success, landed.result.message)
+        self.assertTrue(landed.result.landed)
+        self.assertLessEqual(elapsed_sec, land_result_budget_sec)
+        self.assertEqual(len(navigation.received), 1)
+        self.assertEqual(len(landing.received), 1)
 
     def test_late_acceptance_is_canceled_before_next_dispatch(self) -> None:
         """Timed-out goal responses must retain ownership until the late child terminates."""

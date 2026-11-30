@@ -11,11 +11,12 @@ from itertools import pairwise
 
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import Point
-from harness import Harness, navigation_goal, resolve, resolve_batch, trajectory_goal, wait_for
 from px4_msgs.msg import VehicleCommand, VehicleStatus
 from rosgraph_msgs.msg import Clock
-
 from swarm_interfaces.action import FollowTrajectory, Land, NavigateTo, OrbitPoint, Takeoff
+
+from burst import OfferedLoad, offered_burst
+from harness import Harness, navigation_goal, resolve, resolve_batch, trajectory_goal, wait_for
 
 
 class VehicleFaults(unittest.TestCase):
@@ -386,6 +387,25 @@ class VehicleFaults(unittest.TestCase):
             for value in [math.nan, math.inf, -math.inf] * 16
         ]
         self.assertTrue(all(not handle.accepted for handle in resolve_batch(futures)))
+        self.harness.assert_alive()
+        handle = self.harness.send(client, navigation_goal(east_m=0.0))
+        self.assertTrue(handle.accepted)
+        self.assertTrue(self.harness.result(handle).result.success)
+
+    def test_supported_load_vehicle_rejects_invalid_goals_and_recovers(self) -> None:
+        """Return all invalid admissions while keeping a subsequent valid goal responsive."""
+        self.harness.vehicle_control()
+        client = self.harness.client(NavigateTo, 'vehicle_control/navigate_to')
+        invalid_coordinates = (math.nan, math.inf, -math.inf)
+        workload = OfferedLoad(requests=48, rate_hz=200, payload_bytes=8)
+        handles = offered_burst(
+            self.harness,
+            workload,
+            lambda index: client.send_goal_async(
+                navigation_goal(east_m=invalid_coordinates[(index - 1) % len(invalid_coordinates)])
+            ),
+        )
+        self.assertTrue(all(not handle.accepted for handle in handles))
         self.harness.assert_alive()
         handle = self.harness.send(client, navigation_goal(east_m=0.0))
         self.assertTrue(handle.accepted)

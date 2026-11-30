@@ -25,6 +25,7 @@ PACKAGES = (
 )
 SOURCE_SUFFIXES = {
     '.action',
+    '.c',
     '.cmake',
     '.cpp',
     '.hpp',

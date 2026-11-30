@@ -100,6 +100,19 @@ elif [[ "$requires_build" == true ]]; then
         2>&1 | tee /artifacts/build.log
     source install/setup.bash
 fi
+for argument in "$@"; do
+    if [[ "$argument" == --trace-rmw ]]; then
+        ros="/opt/ros/jazzy"
+        gcc -std=c11 -Wall -Wextra -Werror -Wpedantic -fPIC -shared \
+            -isystem "$ros/include/rmw" -isystem "$ros/include/rcutils" \
+            -isystem "$ros/include/rosidl_runtime_c" -isystem "$ros/include/rosidl_typesupport_interface" \
+            -isystem "$ros/include/rosidl_dynamic_typesupport" \
+            tests/observe_rmw.c -L "$ros/lib" -lrmw_implementation -ldl -o /tmp/observe_rmw.so
+        export DRONE_TEST_RMW_TRACE_LIBRARY=/tmp/observe_rmw.so
+        sha256sum "$DRONE_TEST_RMW_TRACE_LIBRARY" > /artifacts/rmw-trace-library.sha256
+        break
+    fi
+done
 case "$tier" in
     blind) exec python3 tests/blind_torture/run.py --artifact-dir /artifacts/cases "$@" ;;
     seeing) exec python3 tests/seeing_torture/run.py --output /artifacts/cases "$@" ;;
