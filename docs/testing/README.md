@@ -14,6 +14,8 @@ FT-01 executes an uploaded PX4 mission and requires the MAVLink link on UDP 1454
 
 ## Isolated verification tiers
 
+[Implementation and qualification report](IMPLEMENTATION-VALIDATION.md)
+
 Build the pinned image and run the package tests from the checkout.
 
 ```bash

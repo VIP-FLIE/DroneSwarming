@@ -1,0 +1,63 @@
+# Implementation and qualification report
+
+The reference branch is `mavlinkARM-Mac-Sim` at `ca0ecd9`. The integration branch is
+`codex/implementation-integration`. Test results below identify the source revision used for each
+run. The local flight runs used the pinned Linux amd64 image, PX4 v1.17.0, ROS 2 Jazzy and MAVSDK
+4.2.0. The simulation containers had no network interface beyond loopback.
+[Version pins](../../.env) · [Implementation plans](../implementation/README.md)
+
+## Behavior changes
+
+| Area | Integrated behavior |
+| --- | --- |
+| Telemetry | Position, heading, status, landing, battery and geographic streams have separate freshness and validity. PX4 epochs and estimator revisions revoke old local observations. Fixed WGS84 and AMSL targets retain their original coordinates after a local reset. |
+| Flight authority | Startup profiles gate flight operations at the executor and vehicle. Offboard output requires an authenticated local executor lease for the matching goal. Expiry, takeover, controller state loss and release stop the stream. The native profile supports stored missions and optional standalone Takeoff at the commissioned PX4 height. |
+| PX4 command outcomes | The topic fallback serializes uncertain command exchanges and confirms the independent PX4 state in the same connection epoch. Accepted, denied, unavailable and unconfirmed states remain distinct. The PX4 service requires its own transport qualification. |
+| Native missions | The runtime verifies the uploaded plan ID and item readback before native start. Counts come from ordered progress for that plan. Completion requires selection of the final physical position item and the expected terminal state. Version 2 routes can specify a separate WGS84 and AMSL landing destination. |
+| Preflight | Planner and executor check the complete route before native dispatch. Local and geographic operations share a physical envelope. Standalone takeoff and orbit reject out-of-range requests before reserving a child. |
+| Recovery | The executor correlates each child with its public action, maintains reservations through uncertain outcomes and drains on shutdown. Public landing checks touchdown, disarm and Offboard exit against independent telemetry. |
+| Fleet groundwork | The commissioned manifest validates per-aircraft configuration. The reserve model checks fixed sector and recovery volumes and preserves reservations through peer loss and rejoin. |
+
+Less invasive changes include namespaced flight-test artifacts and locks, explicit test and no-test
+build metadata, validated command-line selection of headless flight cases, durable manifests and
+test XML, scheduled CI definitions, and refreshed planning and deployment examples. The plan index
+records the completion rule and the function-state objective. Decision functions consume explicit
+inputs and return values or proposed transitions. Node callbacks, workers, and adapters apply the
+effects.
+[Test tiers](README.md#isolated-verification-tiers) ·
+[Function state and testability](../implementation/README.md#function-state-and-testability)
+
+## Verified runs
+
+| Revision | Check | Result |
+| --- | --- | --- |
+| `164bfca` | Exact Linux amd64 workspace build and package tests | Eight packages built. All 235 tests passed with zero failures, errors or skips. |
+| `c82dfb6` | FT-00 supervised Offboard SITL | Takeoff vertical error 0.015 m and hover drift 0.275 m, against 0.5 m thresholds. Landing telemetry confirmed touchdown, disarm and Offboard exit. |
+| `94725d4` | Independent Offboard lease probe | Actual PX4 takeoff followed by a three-second retained hold with 62 additional position setpoints. Public Land and raw navigation and landing telemetry confirmed touchdown and disarm. |
+| `86fdc2e` | Standard native FT-01 SITL | Four waypoint visits and landing passed. The case retained independent ROS telemetry and the PX4 ULog. |
+| `1494e87` | Native FT-01 using confirmed command transitions | All four waypoint visits passed, with worst error 0.494 m against 0.5 m. No Offboard setpoint was produced across 588 telemetry rows. |
+| `168b6e9` | Explicit native landing in SITL | An ROI, distinct landing point and verified mission progress completed. Measured horizontal touchdown error was 1.083 m. The same revision passed 174 scoped package checks, ten seeing cases and one targeted blind regression. |
+| `ad93849` | Commissioned native standalone takeoff and land in SITL | The public and internal endpoints rejected an unsupported 3.0 m climb without wire effects. MAVSDK confirmed the PX4 setting of 2.5 m. Independent PX4 telemetry recorded 2.281 m of climb, native Hold and landing with disarm. The observer saw zero Offboard heartbeats or position setpoints. |
+| `10b2db8` | Fixed-sector and ordered peer-observation tests | Fourteen deterministic tests passed for plan validation, session ordering, and reservation retention. |
+
+Qualification artifacts are under the primary clone's ignored `run-logs/qualification/` directory.
+The folder names identify the case and revision. Historical and ignored evidence is separate from
+tracked source and test fixtures.
+
+## Fault campaign findings
+
+| Finding | Evidence and status |
+| --- | --- |
+| Unpaced request bursts lose responses | Full blind and seeing runs at `86fdc2e` reproduced dropped or late replies under the original unpaced workloads. Instrumentation observed server responses for every request the server took. The paced qualification cases passed. The original burst cases remain in the campaign. [Overload measurements](OVERLOAD-VALIDATION.md) |
+| Oversized standalone flight goals reached the fake controller | The blind suite identified a 121 m takeoff and oversized orbit settings at the public boundary. Admission now rejects them before dispatch. The focused blind regression passed for `6570e04`. [Limits and checks](../implementation/04-preflight-and-limits.md#standalone-public-admission) |
+| An empty native route attempted MAVSDK discovery | A legacy route with zero waypoint targets, implicit landing and no fixed landing coordinate reached the mission backend. The native action now rejects it before discovery. The targeted blind regression passed for `168b6e9`. |
+| ROS launch-fixture response timeouts | Some branch-local planner-flow repetitions saw Fast DDS goal-response failures. The exact full package run at `164bfca` passed. Full-suite and package verdicts remain tied to their recorded workload and revision. |
+
+## Qualification gates
+
+The software and flight-simulation results above qualify only those cases. Native Pi 4, Mac ARM64
+simulation, props-off aircraft integration, radio and independent pilot recovery, commissioned site
+limits, and physical two-aircraft acceptance require their corresponding evidence. The plan index
+keeps unqualified work open.
+[Pi and recovery plan](../implementation/09-pi-deployment-and-recovery.md) ·
+[Readiness gates](SINGLE-DRONE-READINESS.md#qualification-sequence-and-acceptance-evidence)
