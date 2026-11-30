@@ -41,6 +41,14 @@ def generate_launch_description() -> LaunchDescription:
             'max_orbit_center_distance_m',
         )
     }
+    route_limits = {
+        'maximum_plan_altitude_m': ParameterValue(
+            LaunchConfiguration('maximum_plan_altitude_m'), value_type=float
+        ),
+        'maximum_plan_distance_m': ParameterValue(
+            LaunchConfiguration('maximum_plan_distance_m'), value_type=float
+        ),
+    }
 
     launch_arguments = [
         DeclareLaunchArgument(
@@ -137,6 +145,7 @@ def generate_launch_description() -> LaunchDescription:
                     LaunchConfiguration('px4_system_id'), value_type=int
                 ),
                 **flight_settings,
+                **route_limits,
                 'setpoint_rate_hz': ParameterValue(
                     LaunchConfiguration('setpoint_rate_hz'), value_type=float
                 ),
@@ -172,12 +181,8 @@ def generate_launch_description() -> LaunchDescription:
         arguments=['--ros-args', '--log-level', log_level],
         parameters=[
             {
-                'maximum_altitude_m': ParameterValue(
-                    LaunchConfiguration('maximum_plan_altitude_m'), value_type=float
-                ),
-                'maximum_horizontal_distance_m': ParameterValue(
-                    LaunchConfiguration('maximum_plan_distance_m'), value_type=float
-                ),
+                'maximum_altitude_m': route_limits['maximum_plan_altitude_m'],
+                'maximum_horizontal_distance_m': route_limits['maximum_plan_distance_m'],
                 **orbit_limits,
             }
         ],
@@ -198,12 +203,7 @@ def generate_launch_description() -> LaunchDescription:
                     LaunchConfiguration('telemetry_timeout_sec'), value_type=float
                 ),
                 'vehicle_id': LaunchConfiguration('vehicle_id'),
-                'maximum_plan_altitude_m': ParameterValue(
-                    LaunchConfiguration('maximum_plan_altitude_m'), value_type=float
-                ),
-                'maximum_plan_distance_m': ParameterValue(
-                    LaunchConfiguration('maximum_plan_distance_m'), value_type=float
-                ),
+                **route_limits,
                 'starting_position_timeout_sec': ParameterValue(
                     LaunchConfiguration('starting_position_timeout_sec'), value_type=float
                 ),

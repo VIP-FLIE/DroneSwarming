@@ -100,6 +100,8 @@ constexpr std::chrono::seconds orbit_yaw_error_duration(2);
 constexpr double maximum_trajectory_position_tolerance_m = 2.0;
 constexpr double maximum_trajectory_goal_timeout_sec = 240.0;
 constexpr double max_orbit_centripetal_acceleration_mps2 = 2.0;
+constexpr double maximum_configured_orbit_distance_m = 1000.0;
+constexpr double maximum_configured_orbit_speed_mps = 10.0;
 constexpr double orbit_radial_tolerance_floor_m = 0.5;
 constexpr double orbit_relative_radial_tolerance = 0.1;
 constexpr double orbit_altitude_tolerance_m = 0.5;
@@ -275,6 +277,14 @@ VehicleControlNode::VehicleControlNode()
   startup_setting.additional_constraints.clear();
   rcl_interfaces::msg::ParameterDescriptor fixed_setting;
   fixed_setting.read_only = true;
+  onboard_limits_.maximum_altitude_m = declare_parameter<double>(
+    "maximum_plan_altitude_m", onboard_limits_.maximum_altitude_m, fixed_setting);
+  onboard_limits_.maximum_distance_m = declare_parameter<double>(
+    "maximum_plan_distance_m", onboard_limits_.maximum_distance_m, fixed_setting);
+  validate_onboard_limits(onboard_limits_);
+  if (native_takeoff_altitude_m > onboard_limits_.maximum_altitude_m) {
+    throw std::invalid_argument("native_takeoff_altitude_m exceeds maximum_plan_altitude_m");
+  }
   const std::string topic_prefix =
     declare_parameter<std::string>("px4_topic_prefix", "/fmu", fixed_setting);
   rcl_interfaces::msg::ParameterDescriptor transport_setting = fixed_setting;
@@ -333,8 +343,11 @@ VehicleControlNode::VehicleControlNode()
     default_navigation_timeout_sec_ > maximum_timeout_sec ||
     !std::isfinite(default_position_tolerance_m_) || default_position_tolerance_m_ <= 0.0 ||
     !std::isfinite(max_orbit_radius_m_) || max_orbit_radius_m_ < 1.0 ||
+    max_orbit_radius_m_ > maximum_configured_orbit_distance_m ||
     !std::isfinite(max_orbit_speed_mps_) || max_orbit_speed_mps_ <= 0.0 ||
+    max_orbit_speed_mps_ > maximum_configured_orbit_speed_mps ||
     !std::isfinite(max_orbit_center_distance_m_) || max_orbit_center_distance_m_ <= 0.0 ||
+    max_orbit_center_distance_m_ > maximum_configured_orbit_distance_m ||
     !std::isfinite(command_ack_timeout_sec_) || command_ack_timeout_sec_ <= 0.0 ||
     command_ack_timeout_sec_ > maximum_timeout_sec ||
     !std::isfinite(transition_timeout_sec_) || transition_timeout_sec_ <= 0.0 ||
@@ -572,7 +585,8 @@ VehicleControlNode::VehicleControlNode()
         return rclcpp_action::GoalResponse::REJECT;
       }
       try {
-        static_cast<void>(build_onboard_plan(*goal, px4_adapter_->telemetry(), default_position_tolerance_m_));
+        static_cast<void>(build_onboard_plan(
+            *goal, px4_adapter_->telemetry(), default_position_tolerance_m_, onboard_limits_));
       } catch (const std::exception & exception) {
         RCLCPP_WARN(get_logger(), "Rejecting onboard mission: %s", exception.what());
         return rclcpp_action::GoalResponse::REJECT;

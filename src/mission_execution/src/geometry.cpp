@@ -221,6 +221,9 @@ void validate_mission_limits(const MissionLimits & limits)
   validate_limit(limits.maximum_altitude_m, hard_maximum_altitude_m, "Mission altitude limit (m)");
   validate_limit(limits.maximum_distance_m, hard_maximum_distance_m, "Mission horizontal limit (m)");
   validate_limit(limits.maximum_orbit_radius_m, hard_maximum_distance_m, "Orbit radius limit (m)");
+  if (limits.maximum_orbit_radius_m < minimum_orbit_radius_m) {
+    throw std::invalid_argument("Orbit radius limit must be at least 1 m");
+  }
   validate_limit(limits.maximum_orbit_speed_mps, hard_maximum_orbit_speed_mps, "Orbit speed limit (m/s)");
   validate_limit(
     limits.maximum_orbit_center_distance_m, hard_maximum_distance_m, "Orbit local-origin limit (m)");

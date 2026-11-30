@@ -148,10 +148,26 @@ mavsdk::MissionRaw::MissionItem global_item(
 
 }  // namespace
 
+void validate_onboard_limits(const OnboardLimits & limits)
+{
+  if (!(limits.maximum_altitude_m > 0.0 && limits.maximum_altitude_m <= maximum_altitude_m) ||
+    !(limits.maximum_distance_m > 0.0 && limits.maximum_distance_m <= maximum_distance_m))
+  {
+    throw std::invalid_argument("Native route limits must be within 120 m vertical and 1000 m horizontal");
+  }
+}
+
 OnboardPlan build_onboard_plan(
   const swarm_interfaces::action::FlyMission::Goal & goal,
-  const VehicleTelemetry & reference, const double default_tolerance_m)
+  const VehicleTelemetry & reference, const double default_tolerance_m, const OnboardLimits & limits)
 {
+  validate_onboard_limits(limits);
+  const auto within_route_limits = [&limits](const std::optional<Position> & offset) {
+      return offset && std::abs((*offset)[2]) <=
+             limits.maximum_altitude_m + swarm_geometry::projection_tolerance_m &&
+             std::hypot((*offset)[0], (*offset)[1]) <=
+             limits.maximum_distance_m + swarm_geometry::projection_tolerance_m;
+    };
   const std::optional<GlobalPosition> current = reference.geographic_position;
   const GlobalPosition start = swarm_geometry::from_message(goal.starting_position);
   const std::optional<Position> start_offset = current ? global_to_enu(*current, start) : std::nullopt;
@@ -168,10 +184,15 @@ OnboardPlan build_onboard_plan(
   {
     throw std::invalid_argument("Onboard mission requires a valid geographic start and bounded inputs");
   }
-  if (!takeoff_offset || (*takeoff_offset)[2] <= 0.0 || (*takeoff_offset)[2] > maximum_altitude_m + swarm_geometry::projection_tolerance_m ||
+  const float effective_tolerance_m = goal.position_tolerance_m == 0.0F ?
+    static_cast<float>(default_tolerance_m) : goal.position_tolerance_m;
+  if (effective_tolerance_m <= 0.0F) {
+    throw std::invalid_argument("Native waypoint tolerance must encode as positive");
+  }
+  if (!within_route_limits(takeoff_offset) || (*takeoff_offset)[2] <= 0.0 ||
     std::hypot((*takeoff_offset)[0], (*takeoff_offset)[1]) > start_position_tolerance_m + swarm_geometry::projection_tolerance_m)
   {
-    throw std::invalid_argument("Mission takeoff must be a vertical climb of at most 120 m");
+    throw std::invalid_argument("Mission takeoff must be a positive vertical climb within the configured route limits");
   }
   OnboardPlan plan;
   plan.items.push_back(global_item(goal.takeoff_position, MAV_CMD_NAV_TAKEOFF));
@@ -181,24 +202,19 @@ OnboardPlan build_onboard_plan(
     }
     const std::optional<Position> offset = global_to_enu(
       swarm_geometry::from_message(goal.look_at_position), start);
-    if (!offset || std::abs((*offset)[2]) > maximum_altitude_m + swarm_geometry::projection_tolerance_m ||
-      std::hypot((*offset)[0], (*offset)[1]) > maximum_distance_m + swarm_geometry::projection_tolerance_m)
-    {
-      throw std::invalid_argument("Mission point of interest exceeds the 1000 m horizontal or 120 m vertical envelope");
+    if (!within_route_limits(offset)) {
+      throw std::invalid_argument("Mission point of interest exceeds the configured route limits");
     }
     plan.items.push_back(global_item(goal.look_at_position, MAV_CMD_DO_SET_ROI_LOCATION));
   }
   for (const swarm_interfaces::msg::GeographicPosition & point : goal.waypoint_positions) {
     const std::optional<Position> offset = global_to_enu(swarm_geometry::from_message(point), start);
-    if (!offset || (*offset)[2] <= 0.0 || (*offset)[2] > maximum_altitude_m + swarm_geometry::projection_tolerance_m ||
-      std::hypot((*offset)[0], (*offset)[1]) > maximum_distance_m + swarm_geometry::projection_tolerance_m)
-    {
-      throw std::invalid_argument("Mission waypoint exceeds the 1000 m horizontal or 120 m vertical envelope");
+    if (!within_route_limits(offset) || (*offset)[2] <= 0.0) {
+      throw std::invalid_argument("Mission waypoint climb or position exceeds the configured route limits");
     }
     mavsdk::MissionRaw::MissionItem item = global_item(point, MAV_CMD_NAV_WAYPOINT);
     item.param1 = waypoint_dwell_sec;
-    item.param2 = goal.position_tolerance_m == 0.0F ?
-      static_cast<float>(default_tolerance_m) : goal.position_tolerance_m;
+    item.param2 = effective_tolerance_m;
     plan.waypoint_indexes.push_back(static_cast<std::int32_t>(plan.items.size()));
     plan.items.push_back(item);
   }
@@ -219,10 +235,8 @@ OnboardPlan build_onboard_plan(
     const swarm_interfaces::msg::GeographicPosition & landing = goal.has_explicit_landing_position ?
       goal.landing_position : goal.waypoint_positions.back();
     const std::optional<Position> offset = global_to_enu(swarm_geometry::from_message(landing), start);
-    if (!offset || std::abs((*offset)[2]) > maximum_altitude_m + swarm_geometry::projection_tolerance_m ||
-      std::hypot((*offset)[0], (*offset)[1]) > maximum_distance_m + swarm_geometry::projection_tolerance_m)
-    {
-      throw std::invalid_argument("Mission landing exceeds the 1000 m horizontal or 120 m vertical envelope");
+    if (!within_route_limits(offset)) {
+      throw std::invalid_argument("Mission landing exceeds the configured route limits");
     }
     plan.items.push_back(global_item(landing, MAV_CMD_NAV_LAND));
   }

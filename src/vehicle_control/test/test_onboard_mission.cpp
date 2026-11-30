@@ -69,6 +69,25 @@ TEST(OnboardPlan, EncodesGlobalTakeoffWaypointsAndLandingWithAmslAltitude)
   EXPECT_TRUE(std::isnan(plan.items[1].param4));
 }
 
+TEST(OnboardPlan, AppliesCommissionedBoundsBeforeEncodingAndRechecksZeroDefaults)
+{
+  auto goal = route();
+  EXPECT_NO_THROW(build_onboard_plan(goal, reference(), 0.5, {3.1, 3.1}));
+  EXPECT_THROW(build_onboard_plan(goal, reference(), 0.5, {2.5, 10.0}), std::invalid_argument);
+  EXPECT_THROW(build_onboard_plan(goal, reference(), 0.5, {5.0, 2.5}), std::invalid_argument);
+  EXPECT_THROW(build_onboard_plan(goal, reference(), 0.5, {5.0, 1000.1}), std::invalid_argument);
+
+  goal.has_explicit_landing_position = true;
+  goal.landing_position = swarm_geometry::to_message(*enu_to_global(
+    {5.0, 0.0, 0.0}, goal.starting_position.latitude_deg,
+    goal.starting_position.longitude_deg, goal.starting_position.altitude_amsl_m));
+  EXPECT_THROW(build_onboard_plan(goal, reference(), 0.5, {5.0, 4.0}), std::invalid_argument);
+  EXPECT_NO_THROW(build_onboard_plan(goal, reference(), 0.5, {5.0, 6.0}));
+
+  goal.position_tolerance_m = 0.0F;
+  EXPECT_THROW(build_onboard_plan(goal, reference(), 1.0e-50), std::invalid_argument);
+}
+
 TEST(OnboardPlan, RoiIsClearedBeforeLandingAndProgressIndexesExcludeRoiItems)
 {
   swarm_interfaces::action::FlyMission::Goal goal = route();

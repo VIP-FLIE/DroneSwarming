@@ -367,6 +367,13 @@ def test_explicit_values_preserve_float32_and_geographic_precision() -> None:
     assert plan.waypoint_positions[0].altitude_amsl_m == 503.1
 
 
+def test_configured_radius_limit_must_allow_the_smallest_supported_orbit() -> None:
+    """Reject an unusable radius ceiling at startup in the same range as the controller."""
+    with pytest.raises(ValueError, match='at least 1 m'):
+        PlanningLimits(maximum_orbit_radius_m=0.9)
+    assert PlanningLimits(maximum_orbit_radius_m=1.0).maximum_orbit_radius_m == 1.0
+
+
 def test_encoded_scalar_cannot_exceed_stricter_altitude_limit() -> None:
     limit_m: float = 1.00000006
     mission = assignment() | {'takeoff_altitude_m': limit_m}

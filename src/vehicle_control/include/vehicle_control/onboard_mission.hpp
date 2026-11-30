@@ -25,10 +25,20 @@ struct OnboardPlan
   std::vector<std::int32_t> waypoint_indexes;
 };
 
-/// Validates bounded ENU inputs and projects one immutable mission into global items.
+/// Launch-centered limits for native route validation.
+struct OnboardLimits
+{
+  double maximum_altitude_m{120.0};
+  double maximum_distance_m{1000.0};
+};
+
+/// Checks configured native bounds against the controller's hard limits.
+void validate_onboard_limits(const OnboardLimits & limits);
+
+/// Validates geographic inputs and encodes one immutable native mission.
 OnboardPlan build_onboard_plan(
   const swarm_interfaces::action::FlyMission::Goal & goal,
-  const VehicleTelemetry & reference, double default_tolerance_m);
+  const VehicleTelemetry & reference, double default_tolerance_m, const OnboardLimits & limits = {});
 
 /// PX4 mission progress at the point it was received on the bound MAVLink link.
 struct MissionCurrent
