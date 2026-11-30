@@ -127,7 +127,12 @@ protected:
     orbit_ = std::make_unique<ControlledAction<OrbitPoint>>(peer_, "orbit_point");
     land_ = std::make_unique<ControlledAction<Land>>(peer_, "land");
     publisher_ = peer_->create_publisher<swarm_interfaces::msg::VehicleState>("vehicle_state", 10);
-    state_.header.frame_id = "local_enu";
+    state_.header.frame_id = test_namespace.substr(1) + "/local_enu";
+    state_.connection_epoch = 1;
+    state_.status_valid = true;
+    state_.land_state_valid = true;
+    state_.local_frame_revision = 1;
+    state_.heading_revision = 1;
     state_.position_valid = true;
     state_.global_position_valid = true;
     state_.global_reference_valid = true;

@@ -343,10 +343,12 @@ MissionExecutionNode::MissionExecutionNode(const rclcpp::NodeOptions & options)
   default_waypoint_timeout_sec_ = declare_parameter<double>("default_waypoint_timeout_sec", 30.0);
   maximum_plan_altitude_m_ = declare_parameter<double>("maximum_plan_altitude_m", 30.0);
   maximum_plan_distance_m_ = declare_parameter<double>("maximum_plan_distance_m", 100.0);
+  const std::string vehicle_namespace(get_namespace());
+  local_frame_id_ = vehicle_namespace == "/" ? "local_enu" :
+    vehicle_namespace.substr(1) + "/local_enu";
   vehicle_id_ = declare_parameter<std::string>("vehicle_id", "");
   if (vehicle_id_.empty()) {
-    vehicle_id_ = get_namespace() == std::string("/") ? "uav_1" :
-      std::string(get_namespace()).substr(1);
+    vehicle_id_ = vehicle_namespace == "/" ? "uav_1" : vehicle_namespace.substr(1);
     std::replace(vehicle_id_.begin(), vehicle_id_.end(), '/', '_');
   }
   if (!std::regex_match(vehicle_id_, std::regex("[A-Za-z][A-Za-z0-9_-]{0,63}"))) {
@@ -509,17 +511,28 @@ bool MissionExecutionNode::command_is_interrupted()
   return landing_pending_ || stopping_.load() || !rclcpp::ok();
 }
 
+bool MissionExecutionNode::has_fresh_state() const
+{
+  return has_vehicle_state_ && latest_vehicle_state_.connection_epoch != 0U &&
+         latest_vehicle_state_.header.frame_id == local_frame_id_ &&
+         std::chrono::steady_clock::now() - vehicle_state_received_ <=
+         std::chrono::duration<double>(telemetry_timeout_sec_);
+}
+
 std::string MissionExecutionNode::state_error(
   const bool is_takeoff, const bool is_landing, const bool requires_yaw)
 {
   std::lock_guard<std::mutex> lock(state_mutex_);
-  if (!has_vehicle_state_ || !latest_vehicle_state_.position_valid ||
-    latest_vehicle_state_.header.frame_id != "local_enu" ||
-    !is_finite_point(latest_vehicle_state_.position) ||
-    std::chrono::steady_clock::now() - vehicle_state_received_ >
-    std::chrono::duration<double>(telemetry_timeout_sec_))
+  if (!has_fresh_state() || !latest_vehicle_state_.position_valid ||
+    !is_finite_point(latest_vehicle_state_.position))
   {
     return "No fresh, valid local_enu vehicle position was received";
+  }
+  if (!latest_vehicle_state_.status_valid || !latest_vehicle_state_.land_state_valid) {
+    return "Vehicle arm, mode, or land state is unknown";
+  }
+  if (latest_vehicle_state_.failsafe && !is_landing) {
+    return "Vehicle failsafe is active";
   }
   if (requires_yaw && (!latest_vehicle_state_.yaw_valid ||
     !std::isfinite(latest_vehicle_state_.yaw_rad)))
@@ -682,32 +695,28 @@ swarm_interfaces::msg::VehicleState MissionExecutionNode::starting_state(
     if (is_interrupted()) {
       throw std::runtime_error("Command interrupted before a starting position was available");
     }
-    if (has_vehicle_state_ && latest_vehicle_state_.position_valid &&
-      latest_vehicle_state_.header.frame_id == "local_enu" &&
-      is_finite_point(latest_vehicle_state_.position) &&
-      std::chrono::steady_clock::now() - vehicle_state_received_ <=
-      std::chrono::duration<double>(telemetry_timeout_sec_))
+    if (has_fresh_state() && latest_vehicle_state_.position_valid &&
+      latest_vehicle_state_.global_position_valid && is_finite_point(latest_vehicle_state_.position) &&
+      swarm_geometry::is_valid(swarm_geometry::from_message(latest_vehicle_state_.geographic_position)))
     {
       return latest_vehicle_state_;
     }
     state_condition_.wait_for(lock, callback_poll_interval);
   }
-  throw std::runtime_error("No fresh, valid local_enu vehicle position was received");
+  throw std::runtime_error("No fresh, valid local and geographic start position was received");
 }
 
 std::string MissionExecutionNode::frame_error(
   const swarm_interfaces::msg::VehicleState & captured_state)
 {
   std::lock_guard<std::mutex> lock(state_mutex_);
-  if (!has_vehicle_state_ || !latest_vehicle_state_.position_valid ||
-    latest_vehicle_state_.header.frame_id != "local_enu" ||
-    !is_finite_point(latest_vehicle_state_.position) ||
-    std::chrono::steady_clock::now() - vehicle_state_received_ >
-    std::chrono::duration<double>(telemetry_timeout_sec_))
+  if (!has_fresh_state() || !latest_vehicle_state_.position_valid ||
+    !is_finite_point(latest_vehicle_state_.position))
   {
     return "Vehicle position became stale or invalid during the translated mission";
   }
-  if (latest_vehicle_state_.local_frame_revision != captured_state.local_frame_revision ||
+  if (latest_vehicle_state_.connection_epoch != captured_state.connection_epoch ||
+    latest_vehicle_state_.local_frame_revision != captured_state.local_frame_revision ||
     (captured_state.global_reference_valid && !latest_vehicle_state_.global_reference_valid))
   {
     return "Local coordinate frame changed; translated mission targets are no longer valid";
@@ -715,15 +724,16 @@ std::string MissionExecutionNode::frame_error(
   return {};
 }
 
-std::string MissionExecutionNode::global_state_error()
+std::string MissionExecutionNode::global_state_error(const std::uint64_t connection_epoch)
 {
   std::lock_guard<std::mutex> lock(state_mutex_);
-  if (!has_vehicle_state_ || !latest_vehicle_state_.global_position_valid ||
-    !swarm_geometry::is_valid(swarm_geometry::from_message(latest_vehicle_state_.geographic_position)) ||
-    std::chrono::steady_clock::now() - vehicle_state_received_ >
-    std::chrono::duration<double>(telemetry_timeout_sec_))
+  if (!has_fresh_state() || !latest_vehicle_state_.global_position_valid ||
+    !swarm_geometry::is_valid(swarm_geometry::from_message(latest_vehicle_state_.geographic_position)))
   {
     return "No fresh, valid geographic vehicle position was received";
+  }
+  if (latest_vehicle_state_.connection_epoch != connection_epoch) {
+    return "Vehicle connection epoch changed after the starting position was captured";
   }
   return {};
 }
@@ -774,7 +784,7 @@ void MissionExecutionNode::execute_flight_plan(
     if (is_interrupted()) {
       throw std::runtime_error("JSON mission interrupted after planning");
     }
-    const std::string frame_failure = global_state_error();
+    const std::string frame_failure = global_state_error(initial_state.connection_epoch);
     if (!frame_failure.empty()) {
       throw std::runtime_error(frame_failure);
     }
@@ -895,9 +905,9 @@ void MissionExecutionNode::execute_mission(
     const ChildActionOutcome onboard_outcome = run_child_action<swarm_interfaces::action::FlyMission>(
       onboard_client_, child_pending_, onboard_goal,
       deadline_after(action_server_timeout_sec_), deadline_after(route_timeout), parent_is_canceling,
-      [this]() {
+      [this, connection_epoch = initial_state.connection_epoch]() {
         const std::string state_failure = state_error(true, false, false);
-        return state_failure.empty() ? global_state_error() : state_failure;
+        return state_failure.empty() ? global_state_error(connection_epoch) : state_failure;
       },
       [publish_feedback, completed_waypoints](const swarm_interfaces::action::FlyMission::Feedback & feedback) {
         completed_waypoints->store(feedback.completed_waypoints);
@@ -912,8 +922,6 @@ void MissionExecutionNode::execute_mission(
       finish_unsuccessful<ActionT>(goal_handle, result, onboard_outcome.cancellation_completed);
       return;
     }
-    const std::function<std::string()> execution_error = [this]() {return global_state_error();};
-
     if (goal->orbit_after_waypoints) {
       const std::chrono::steady_clock::time_point handoff_deadline =
         deadline_after(action_server_timeout_sec_);
@@ -982,7 +990,7 @@ void MissionExecutionNode::execute_mission(
         [this]() {return state_error(false, true, false);},
         [publish_feedback](const swarm_interfaces::action::Land::Feedback & feedback) {
           publish_feedback(0, 0.0F, feedback.status);
-        }, [](const swarm_interfaces::action::Land::Result &) {}, execution_error);
+        }, [](const swarm_interfaces::action::Land::Result &) {});
       if (!land_outcome.succeeded) {
         result->message = "Landing failed: " + land_outcome.message;
         finish_unsuccessful<ActionT>(goal_handle, result, land_outcome.cancellation_completed);

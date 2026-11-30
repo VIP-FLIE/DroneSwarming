@@ -18,9 +18,11 @@ import rclpy
 from ament_index_python.packages import get_package_prefix
 from geometry_msgs.msg import Point
 from px4_msgs.msg import (
+    BatteryStatus,
     TrajectorySetpoint,
     VehicleCommand,
     VehicleCommandAck,
+    VehicleGlobalPosition,
     VehicleLandDetected,
     VehicleLocalPosition,
     VehicleStatus,
@@ -31,6 +33,7 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rosidl_runtime_py.convert import message_to_ordereddict
+from swarm_geometry.geography import GeographicOrigin, enu_to_geographic
 from swarm_interfaces.action import (
     ExecuteFlightPlan,
     ExecuteWaypointMission,
@@ -148,7 +151,11 @@ def resolve_batch[FutureValue](
 def starting_state(*, airborne: bool = False) -> VehicleState:
     """Supply one internally consistent geographic and local snapshot."""
     state = VehicleState()
-    state.header.frame_id = 'local_enu'
+    state.header.frame_id = f"{NAMESPACE.strip('/')}/local_enu"
+    state.connection_epoch = 1
+    state.status_valid = True
+    state.land_state_valid = True
+    state.heading_revision = 1
     state.position_valid = True
     state.velocity_valid = True
     state.yaw_valid = True
@@ -272,13 +279,16 @@ class Harness:
         wait_for(lambda: source.publications >= STARTUP_STATE_PUBLICATIONS)
         return source
 
-    def vehicle_control(self, *, enabled: bool = True) -> Px4Source:
+    def vehicle_control(
+        self, *, enabled: bool = True, use_sim_time: bool = False
+    ) -> Px4Source:
         """Enable commands only against synthetic PX4 inside the networkless container."""
         source = Px4Source(self)
         self.launch(
             'vehicle_control',
             {
                 'enable_flight_commands': str(enabled).lower(),
+                'use_sim_time': str(use_sim_time).lower(),
                 'px4_topic_prefix': PX4_PREFIX,
                 'mission_connection_url': 'udpin://127.0.0.1:14683',
                 'telemetry_timeout_sec': '0.3',
@@ -288,7 +298,13 @@ class Harness:
             },
         )
         wait_for(lambda: bool(self.states), DISCOVERY_TIMEOUT_SEC)
-        wait_for(lambda: self.states[-1].position_valid, DISCOVERY_TIMEOUT_SEC)
+        wait_for(
+            lambda: self.states[-1].position_valid
+            and self.states[-1].status_valid
+            and self.states[-1].land_state_valid
+            and self.states[-1].global_position_valid,
+            DISCOVERY_TIMEOUT_SEC,
+        )
         return source
 
     def client(self, action_type: ActionType, name: str) -> ActionClient:
@@ -422,9 +438,16 @@ class Px4Source:
             vehicle_type=VehicleStatus.VEHICLE_TYPE_ROTARY_WING,
         )
         self.land = VehicleLandDetected(landed=False)
+        self.battery = BatteryStatus(connected=True, remaining=0.9)
+        self.global_position = VehicleGlobalPosition(
+            lat_lon_valid=True, alt_valid=True, eph=0.2, epv=0.4
+        )
+        self.start_monotonic_ns: int = time.monotonic_ns()
         self.publish_position = True
         self.publish_status = True
         self.publish_land = True
+        self.publish_global = True
+        self.publish_battery = True
         self.acknowledge_commands = True
         self.acknowledgement_target = 255
         self.advance_timestamps = True
@@ -442,6 +465,12 @@ class Px4Source:
         )
         self.land_publisher = harness.node.create_publisher(
             VehicleLandDetected, f'{PX4_PREFIX}/out/vehicle_land_detected', qos
+        )
+        self.global_publisher = harness.node.create_publisher(
+            VehicleGlobalPosition, f'{PX4_PREFIX}/out/vehicle_global_position', qos
+        )
+        self.battery_publisher = harness.node.create_publisher(
+            BatteryStatus, f'{PX4_PREFIX}/out/battery_status_v1', qos
         )
         self.acknowledgement_publisher = harness.node.create_publisher(
             VehicleCommandAck, f'{PX4_PREFIX}/out/vehicle_command_ack', qos
@@ -473,14 +502,30 @@ class Px4Source:
         """Allow independent stream loss, stale sample replay, and estimator resets."""
         with self.harness.lock:
             if self.advance_timestamps:
-                self.local.timestamp += 20_000
-                self.local.timestamp_sample = self.local.timestamp
+                timestamp_us: int = (time.monotonic_ns() - self.start_monotonic_ns) // 1000
+                self.local.timestamp = timestamp_us
+                self.local.timestamp_sample = timestamp_us
+                self.status.timestamp = timestamp_us
+                self.land.timestamp = timestamp_us
+                self.battery.timestamp = timestamp_us
+                self.global_position.timestamp = timestamp_us
+                self.global_position.timestamp_sample = timestamp_us
             if self.publish_position:
                 self.position_publisher.publish(self.local)
             if self.publish_status:
                 self.status_publisher.publish(self.status)
             if self.publish_land:
                 self.land_publisher.publish(self.land)
+            if self.publish_global:
+                position: GeographicOrigin = enu_to_geographic(
+                    self.local.y, self.local.x, -self.local.z, GeographicOrigin(47.0, 8.0, 500.0)
+                )
+                self.global_position.lat = position.latitude_deg
+                self.global_position.lon = position.longitude_deg
+                self.global_position.alt = position.altitude_amsl_m
+                self.global_publisher.publish(self.global_position)
+            if self.publish_battery:
+                self.battery_publisher.publish(self.battery)
 
     def setpoint(self, message: TrajectorySetpoint) -> None:
         """Retain the actual float32 command emitted at the PX4 boundary."""

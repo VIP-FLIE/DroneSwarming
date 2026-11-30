@@ -616,19 +616,9 @@ bool VehicleControlNode::has_fresh_position(const VehicleTelemetry & telemetry) 
 bool VehicleControlNode::has_same_local_reference(
   const VehicleTelemetry & current, const VehicleTelemetry & reference) const
 {
-  constexpr double latitude_tolerance_deg = 1.0e-8;
-  constexpr double longitude_tolerance_deg = 1.0e-8;
-  constexpr double altitude_tolerance_m = 0.01;
   return current.xy_global && current.z_global && reference.xy_global && reference.z_global &&
-         current.reference_timestamp == reference.reference_timestamp &&
-         current.xy_reset_counter == reference.xy_reset_counter &&
-         current.z_reset_counter == reference.z_reset_counter &&
-         std::abs(current.reference_latitude_deg - reference.reference_latitude_deg) <=
-         latitude_tolerance_deg &&
-         std::abs(current.reference_longitude_deg - reference.reference_longitude_deg) <=
-         longitude_tolerance_deg &&
-         std::abs(current.reference_altitude_amsl_m - reference.reference_altitude_amsl_m) <=
-         altitude_tolerance_m;
+         current.connection_epoch == reference.connection_epoch &&
+         current.local_frame_revision == reference.local_frame_revision;
 }
 
 bool VehicleControlNode::wait_until(
@@ -858,6 +848,9 @@ void VehicleControlNode::publish_state()
 
 void VehicleControlNode::publish_control_setpoint()
 {
+  if (!enable_flight_commands_) {
+    return;
+  }
   const VehicleTelemetry telemetry = px4_adapter_->telemetry();
   const bool landed_and_disarmed = telemetry.land_state_valid && telemetry.landed &&
     telemetry.status_valid && !telemetry.armed;
@@ -1142,14 +1135,19 @@ void VehicleControlNode::execute_navigation(const std::shared_ptr<NavigateHandle
       if (!establish_offboard_hold(failure_message)) {
         throw std::runtime_error(failure_message);
       }
-      if (px4_adapter_->telemetry().local_frame_revision != reference_telemetry.local_frame_revision) {
+      const VehicleTelemetry current = px4_adapter_->telemetry();
+      if (current.connection_epoch != reference_telemetry.connection_epoch ||
+        current.local_frame_revision != reference_telemetry.local_frame_revision ||
+        (goal->look_at_target && (!current.yaw_valid ||
+        current.heading_revision != reference_telemetry.heading_revision)))
+      {
         throw std::runtime_error("Local frame changed while establishing navigation hold");
       }
       std::lock_guard<std::mutex> lock(control_mutex_);
       target_position_ = target_position;
       if (goal->look_at_target) {
         look_at_position_enu_ = look_at_position;
-        target_yaw_rad_ = px4_adapter_->telemetry().yaw_enu_rad;
+        target_yaw_rad_ = current.yaw_enu_rad;
         look_at_setpoint_updated_at_ = std::chrono::steady_clock::now();
       }
     }
@@ -1188,9 +1186,10 @@ void VehicleControlNode::execute_navigation(const std::shared_ptr<NavigateHandle
       }
       const VehicleTelemetry telemetry = px4_adapter_->telemetry();
       if (!has_fresh_control_telemetry(telemetry, false) ||
+        telemetry.connection_epoch != reference_telemetry.connection_epoch ||
         telemetry.local_frame_revision != reference_telemetry.local_frame_revision ||
         (goal->look_at_target && (!telemetry.yaw_valid ||
-        !std::isfinite(telemetry.yaw_enu_rad))))
+        telemetry.heading_revision != reference_telemetry.heading_revision)))
       {
         failure_message = "PX4 telemetry became stale, invalid, or its local frame reset during navigation";
         throw std::runtime_error(failure_message);
@@ -1330,14 +1329,17 @@ void VehicleControlNode::execute_follow_trajectory(
     goal->control_yaw ? "true" : "false", yaw_tolerance_rad, timeout_sec);
 
   try {
-    if (!px4_adapter_->telemetry().offboard && !establish_offboard_hold(failure_message)) {
+    const VehicleTelemetry reference = px4_adapter_->telemetry();
+    if (!reference.offboard && !establish_offboard_hold(failure_message)) {
       throw std::runtime_error(failure_message);
     }
     VehicleTelemetry telemetry = px4_adapter_->telemetry();
-    if (!has_fresh_control_telemetry(telemetry, false) || !telemetry.armed ||
-      !telemetry.offboard || telemetry.landed ||
+    if (!has_fresh_control_telemetry(telemetry, true) || !telemetry.armed ||
+      !telemetry.offboard || telemetry.landed || telemetry.failsafe ||
+      telemetry.connection_epoch != reference.connection_epoch ||
+      telemetry.local_frame_revision != reference.local_frame_revision ||
       (goal->control_yaw && (!telemetry.yaw_valid ||
-      !std::isfinite(telemetry.yaw_enu_rad))))
+      telemetry.heading_revision != reference.heading_revision)))
     {
       throw std::runtime_error(
               "PX4 state changed before FollowTrajectory execution");
@@ -1377,10 +1379,12 @@ void VehicleControlNode::execute_follow_trajectory(
       }
 
       telemetry = px4_adapter_->telemetry();
-      if (!has_fresh_control_telemetry(telemetry, false) || !telemetry.armed ||
-        !telemetry.offboard || telemetry.landed ||
+      if (!has_fresh_control_telemetry(telemetry, true) || !telemetry.armed ||
+        !telemetry.offboard || telemetry.landed || telemetry.failsafe ||
+        telemetry.connection_epoch != reference.connection_epoch ||
+        telemetry.local_frame_revision != reference.local_frame_revision ||
         (goal->control_yaw && (!telemetry.yaw_valid ||
-        !std::isfinite(telemetry.yaw_enu_rad))))
+        telemetry.heading_revision != reference.heading_revision)))
       {
         throw std::runtime_error(
                 "PX4 left armed Offboard flight or telemetry became invalid during FollowTrajectory");
@@ -1869,8 +1873,9 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
     approach_feedback->status = feedback_status;
     goal_handle->publish_feedback(approach_feedback);
     std::chrono::steady_clock::time_point last_feedback = std::chrono::steady_clock::now();
-    std::chrono::steady_clock::time_point last_position_received =
-      reference_telemetry.local_observation.received;
+    std::uint64_t last_position_timestamp_us =
+      reference_telemetry.local_observation.sample_timestamp_us.value_or(
+      reference_telemetry.local_observation.source_timestamp_us);
     RCLCPP_INFO(
       get_logger(), "Orbit mode stable; waiting for commanded radius %.2f m and altitude %.2f m",
       radius_m, center_position[2]);
@@ -1879,19 +1884,23 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
         throw std::runtime_error("goal canceled during OrbitPoint");
       }
       const VehicleTelemetry current = px4_adapter_->telemetry();
-      if (!has_fresh_control_telemetry(current, false) || !current.armed || current.landed ||
+      if (!has_fresh_control_telemetry(current, true) || !current.armed || current.landed ||
         current.navigation_state != px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_ORBIT ||
-        current.in_transition_mode || !current.velocity_valid ||
-        (goal->face_center && (!current.yaw_valid || !std::isfinite(current.yaw_enu_rad))))
+        current.in_transition_mode || !current.velocity_valid || current.failsafe ||
+        (goal->face_center && (!current.yaw_valid ||
+        current.heading_revision != reference_telemetry.heading_revision)))
       {
         throw std::runtime_error("PX4 Orbit mode was interrupted or telemetry became invalid");
       }
       if (!has_same_local_reference(current, reference_telemetry)) {
         throw std::runtime_error("PX4 local position reference or reset counter changed during Orbit");
       }
-      if (current.local_observation.received != last_position_received) {
+      const std::uint64_t position_timestamp_us =
+        current.local_observation.sample_timestamp_us.value_or(
+        current.local_observation.source_timestamp_us);
+      if (position_timestamp_us > last_position_timestamp_us) {
         const OrbitProgressSample sample = orbit_progress.update(current.position_enu);
-        last_position_received = current.local_observation.received;
+        last_position_timestamp_us = position_timestamp_us;
         radial_error_m = sample.radial_error_m;
         completed_revolutions = sample.completed_revolutions;
         feedback_status = sample.in_orbit_band ? "orbiting" : "approaching_circle";
