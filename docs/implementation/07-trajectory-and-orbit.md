@@ -98,6 +98,25 @@ error of 0.731 m and maximum moving cross-track error of 0.731 m. The 54.4 secon
 synthetic regressions passed for the missed visit, frame and heading loss, measured cancellation
 and orbit progress.
 
+At clean application revision `58dee8d` with observer `a8f0ea1`, FT-04 passed all five ordered
+endpoints and landed and disarmed. The maximum endpoint error was 0.735 m against 0.75 m, and
+the maximum moving cross-track error was 0.718 m against 1.5 m. The trajectory ran for 54.60 s,
+reached 1.116 m/s, and recorded 0.750 m/s² maximum sampled acceleration.
+
+Gazebo published 531 unpaused native statistics samples within that trajectory's feedback
+interval. The first and last samples spanned 54.220 s of simulation time and 54.258430 s of
+Gazebo real time, yielding a real-time factor of 0.999292. The observation uses Gazebo's
+`WorldStatistics.sim_time` and `real_time` fields. Evidence is under
+`run-logs/qualification/ft04-gazebo-timing-a8f0ea1/`.
+
+## PX4 ROS 2 Interface Library availability
+
+The pinned Linux amd64 image contains PX4's interface-library documentation. The image and built
+`58dee8d` workspace have no `px4_ros2_cpp` package. The local package index and source checkout scan
+found no matching library usable for an offline build. The SITL comparison and arm64 dependency and
+runtime-cost checks remain pending on access to the matching `release/1.17` source. The inventory
+logs are in the FT-04 timing evidence directory.
+
 ## Repository changes
 
 - Update `vehicle_control/src/trajectory.cpp`, `orbit_progress.cpp`, the action implementations and source

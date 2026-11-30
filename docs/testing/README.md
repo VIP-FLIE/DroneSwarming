@@ -210,6 +210,12 @@ for valid yaw telemetry before sending the heading command. FT-04 and FT-05 comm
 trajectories with yaw control disabled. A case attempts to land if a required yaw estimate remains
 invalid.
 
+Headless FT-04 records Gazebo Transport `/world/vip_windy/stats` in
+`console/gazebo-world-stats.log` as CSV. Use the first and last native samples within the
+`follow_trajectory` feedback interval to divide the change in Gazebo simulation time by the
+change in Gazebo real time. The monotonic receive column aligns the native samples with
+`action-feedback.jsonl`.
+
 FT-02 passes when the trajectory action succeeds, the vehicle visits the outbound and return
 positions in order within 0.75 meters, stays within 1.5 meters of the three-dimensional path,
 remains below 5 meters per second horizontal speed, and lands. The speed ceiling detects gross

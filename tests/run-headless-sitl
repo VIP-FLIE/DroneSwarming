@@ -151,6 +151,9 @@ start gcs-heartbeat python3 "$test_workspace/tests/gcs_heartbeat.py"
 start px4 "$test_workspace/scripts/px4-sitl" --daemon
 start application ros2 launch drone_bringup single_vehicle.launch.py "${application_arguments[@]}"
 start telemetry ros2 bag record -o "$DRONE_RUN_DIR/vehicle-state-bag" --topics /vehicle_state
+if [[ "$case_id" == FT-04 ]]; then
+    start gazebo-world-stats python3 -u "$test_workspace/tests/sitl_world_stats.py" "$PX4_GZ_WORLD"
+fi
 
 if [[ "$command_transport" == service ]]; then
     discovery_deadline=$((SECONDS + 30))
