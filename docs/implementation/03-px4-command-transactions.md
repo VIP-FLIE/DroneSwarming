@@ -34,6 +34,15 @@ ambiguous. A lost or ambiguous acknowledgment can still be reconciled through an
 transition. The controller attempts each transition once. The firmware service remains disabled pending
 transport qualification on the pinned deployment.
 
+### Native SITL verification
+
+The merged revision `1494e87` built all eight packages and passed `FT-01` in the pinned Linux amd64
+image. The test used the `native` capability profile with flight commands enabled, isolated Docker
+networking, and the `vip_windy` world. PX4 checks and failsafes remained enabled. The controller confirmed
+arming, Auto Mission entry, and disarm. PX4 completed all four waypoints within 0.5 m, landed, and
+disarmed. All 588 logged vehicle-state rows recorded zero Offboard setpoint publications.
+Evidence is under `run-logs/qualification/native-ft01-1494e87/`.
+
 ## Implementation
 
 1. Probe namespaced service availability on the pinned container and Pi/bench PX4 release. Inspect the
