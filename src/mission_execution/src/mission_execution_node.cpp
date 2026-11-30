@@ -12,6 +12,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "mission_execution/child_lifecycle.hpp"
 #include "mission_execution/geometry.hpp"
 #include <swarm_geometry/geography.hpp>
 
@@ -43,11 +44,24 @@ struct ChildActionState
   using GoalHandle = rclcpp_action::ClientGoalHandle<ActionT>;
   using WrappedResult = typename GoalHandle::WrappedResult;
 
+  ChildLifecycle lifecycle;
   std::mutex mutex;
   std::condition_variable condition;
   std::optional<WrappedResult> result;
   typename GoalHandle::SharedPtr accepted_goal;
-  bool cancel_on_response{false};
+
+  /// Commits a correlated transition with the child mutex held.
+  bool record(
+    const ChildEvent event,
+    const std::optional<rclcpp_action::GoalUUID> & child_id = std::nullopt)
+  {
+    const std::optional<ChildLifecycle> next = advance_child(lifecycle, event, child_id);
+    if (!next) {
+      return false;
+    }
+    lifecycle = *next;
+    return true;
+  }
 };
 
 /// Retains verified native feedback for one dispatched route until its action ends.
@@ -67,12 +81,50 @@ struct ChildActionOutcome
   bool cancellation_completed{true};
 };
 
+/// Identifies action result codes that establish a transport terminal state.
+bool is_terminal_child_code(const rclcpp_action::ResultCode code)
+{
+  return code == rclcpp_action::ResultCode::SUCCEEDED ||
+         code == rclcpp_action::ResultCode::ABORTED ||
+         code == rclcpp_action::ResultCode::CANCELED;
+}
+
+/// Sends one cancellation for the accepted goal while retaining its reservation until terminal.
+template<typename ActionT>
+void request_child_cancel(
+  const typename rclcpp_action::Client<ActionT>::SharedPtr & client,
+  const std::shared_ptr<ChildActionState<ActionT>> & child_state,
+  const typename rclcpp_action::ClientGoalHandle<ActionT>::SharedPtr & goal)
+{
+  {
+    std::lock_guard<std::mutex> lock(child_state->mutex);
+    if (!child_state->record(ChildEvent::SendCancel)) {
+      return;
+    }
+  }
+  try {
+    if (rclcpp::ok()) {
+      client->async_cancel_goal(goal);
+      return;
+    }
+  } catch (const rclcpp_action::exceptions::UnknownGoalHandleError &) {
+    // Terminal delivery can erase the goal before the cancellation call acquires it.
+  } catch (const std::exception & exception) {
+    RCLCPP_ERROR(
+      rclcpp::get_logger("mission_execution"), "Child cancellation request failed: %s",
+      exception.what());
+  }
+  std::lock_guard<std::mutex> lock(child_state->mutex);
+  child_state->record(ChildEvent::LoseContact);
+}
+
 /// Runs a child action and forwards its feedback.
 /// Propagates parent cancellation and waits for the child's terminal result.
 template<typename ActionT, typename GoalT, typename FeedbackCallback>
 ChildActionOutcome run_child_action(
   const typename rclcpp_action::Client<ActionT>::SharedPtr & client,
   const std::shared_ptr<std::atomic<bool>> & child_pending,
+  const rclcpp_action::GoalUUID & parent_id,
   const GoalT & goal,
   const std::chrono::steady_clock::time_point & response_deadline,
   const std::chrono::steady_clock::time_point & result_deadline,
@@ -117,6 +169,7 @@ ChildActionOutcome run_child_action(
   }
   std::shared_ptr<ChildActionState<ActionT>> child_state =
     std::make_shared<ChildActionState<ActionT>>();
+  child_state->lifecycle.parent_id = parent_id;
   const std::weak_ptr<Client> weak_client = client;
   typename Client::SendGoalOptions options;
   options.feedback_callback = [feedback_callback](
@@ -129,23 +182,37 @@ ChildActionOutcome run_child_action(
       bool should_cancel = false;
       {
         std::lock_guard<std::mutex> lock(child_state->mutex);
+        if (!accepted_goal) {
+          if (child_state->record(ChildEvent::Reject)) {
+            child_pending->store(false);
+          }
+          return;
+        }
+        if (!child_state->record(ChildEvent::Accept, accepted_goal->get_goal_id())) {
+          return;
+        }
         child_state->accepted_goal = accepted_goal;
-        should_cancel = child_state->cancel_on_response;
+        should_cancel = child_state->lifecycle.phase == ChildPhase::CancelRequested;
       }
-      if (!accepted_goal) {
-        child_pending->store(false);
-      } else if (should_cancel) {
+      if (should_cancel) {
         const std::shared_ptr<Client> active_client = weak_client.lock();
-        if (active_client && rclcpp::ok()) {
-          active_client->async_cancel_goal(accepted_goal);
+        if (active_client) {
+          request_child_cancel<ActionT>(active_client, child_state, accepted_goal);
         }
       }
     };
   options.result_callback = [child_state, child_pending](const WrappedResult & result) {
       {
         std::lock_guard<std::mutex> lock(child_state->mutex);
+        const ChildEvent event = is_terminal_child_code(result.code) ?
+          ChildEvent::ReportTerminal : ChildEvent::ReportUnknown;
+        if (!child_state->record(event, result.goal_id)) {
+          return;
+        }
         child_state->result = result;
-        child_pending->store(false);
+        if (child_state->lifecycle.phase == ChildPhase::Terminal) {
+          child_pending->store(false);
+        }
       }
       child_state->condition.notify_all();
     };
@@ -166,11 +233,11 @@ ChildActionOutcome run_child_action(
       typename GoalHandle::SharedPtr late_goal;
       {
         std::lock_guard<std::mutex> lock(child_state->mutex);
-        child_state->cancel_on_response = true;
         late_goal = child_state->accepted_goal;
+        child_state->record(late_goal ? ChildEvent::RequestCancel : ChildEvent::LoseContact);
       }
-      if (late_goal && rclcpp::ok()) {
-        client->async_cancel_goal(late_goal);
+      if (late_goal) {
+        request_child_cancel<ActionT>(client, child_state, late_goal);
       }
       return {false, response_error + "; late acceptance will be canceled", false};
     }
@@ -179,6 +246,12 @@ ChildActionOutcome run_child_action(
   if (!child_goal) {
     return {false, "Vehicle-control rejected the child action goal"};
   }
+  {
+    std::lock_guard<std::mutex> lock(child_state->mutex);
+    if (child_state->record(ChildEvent::Accept, child_goal->get_goal_id())) {
+      child_state->accepted_goal = child_goal;
+    }
+  }
 
   bool cancellation_sent = false;
   bool child_timed_out = false;
@@ -186,6 +259,8 @@ ChildActionOutcome run_child_action(
   std::chrono::steady_clock::time_point cancel_deadline = result_deadline;
   for (;;) {
     if (!rclcpp::ok()) {
+      std::lock_guard<std::mutex> lock(child_state->mutex);
+      child_state->record(ChildEvent::LoseContact);
       return {false, "ROS shutdown interrupted the command", false};
     }
     const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
@@ -198,6 +273,9 @@ ChildActionOutcome run_child_action(
       terminal_result = child_state->result;
     }
     if (terminal_result) {
+      if (!is_terminal_child_code(terminal_result->code)) {
+        return {false, "Child terminal state is unknown; further dispatch is blocked", false};
+      }
       if (terminal_result->result) {
         copy_result(terminal_result->code, *terminal_result->result);
       }
@@ -225,7 +303,11 @@ ChildActionOutcome run_child_action(
     if (!cancellation_sent &&
       (parent_is_canceling() || !execution_failure.empty() || now >= result_deadline))
     {
-      client->async_cancel_goal(child_goal);
+      {
+        std::lock_guard<std::mutex> lock(child_state->mutex);
+        child_state->record(ChildEvent::RequestCancel);
+      }
+      request_child_cancel<ActionT>(client, child_state, child_goal);
       cancellation_sent = true;
       child_timed_out = now >= result_deadline;
       // PX4 landing can reject cancellation after committing to descent.
@@ -234,6 +316,8 @@ ChildActionOutcome run_child_action(
         now + cancellation_grace_period;
     }
     if (cancellation_sent && now >= cancel_deadline) {
+      std::lock_guard<std::mutex> lock(child_state->mutex);
+      child_state->record(ChildEvent::LoseContact);
       return {false, "Child cancellation has no confirmed terminal result; further dispatch is blocked", false};
     }
     std::unique_lock<std::mutex> lock(child_state->mutex);
@@ -740,7 +824,7 @@ void MissionExecutionNode::execute_operation(
       operation = ChildOperation::Landing;
     }
     const ChildActionOutcome outcome = run_child_action<ActionT>(
-      client, child_pending_, child_goal,
+      client, child_pending_, goal_handle->get_goal_id(), child_goal,
       deadline_after(action_server_timeout_sec_), deadline_after(result_timeout_sec),
       is_interrupted,
       [this, is_landing, requires_yaw]() {
@@ -998,7 +1082,7 @@ void MissionExecutionNode::execute_mission(
     bool reports_success = false;
     const std::uint64_t connection_epoch = initial_state.connection_epoch;
     const ChildActionOutcome onboard_outcome = run_child_action<swarm_interfaces::action::FlyMission>(
-      onboard_client_, child_pending_, onboard_goal,
+      onboard_client_, child_pending_, goal_handle->get_goal_id(), onboard_goal,
       deadline_after(action_server_timeout_sec_), checked_deadline(
         std::chrono::steady_clock::now(), budget.total_sec, maximum_route_result_timeout_sec),
       parent_is_canceling,
@@ -1113,7 +1197,7 @@ void MissionExecutionNode::execute_mission(
         child_result_timeout_sec_, static_cast<double>(goal->orbit_timeout_sec) + 30.0);
       float completed_revolutions = 0.0F;
       const ChildActionOutcome orbit_outcome = run_child_action<swarm_interfaces::action::OrbitPoint>(
-        orbit_client_, child_pending_, orbit_goal,
+        orbit_client_, child_pending_, goal_handle->get_goal_id(), orbit_goal,
         deadline_after(action_server_timeout_sec_), deadline_after(orbit_result_timeout),
         parent_is_canceling,
         [this, connection_epoch]() {
@@ -1160,7 +1244,7 @@ void MissionExecutionNode::execute_mission(
       land_goal.timeout_sec = 0.0F;
       bool has_landed = false;
       const ChildActionOutcome land_outcome = run_child_action<swarm_interfaces::action::Land>(
-        land_client_, child_pending_, land_goal,
+        land_client_, child_pending_, goal_handle->get_goal_id(), land_goal,
         deadline_after(action_server_timeout_sec_), deadline_after(child_result_timeout_sec_),
         parent_is_canceling,
         [this, connection_epoch]() {

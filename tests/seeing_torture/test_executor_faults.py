@@ -184,6 +184,23 @@ class ExecutorFaults(unittest.TestCase):
         self.assertEqual(len(landing.received), 0)
         self.assertGreaterEqual(backend.cancellations, 1)
 
+    def test_duplicate_cancel_does_not_reissue_child_cancel(self) -> None:
+        """Repeated public cancels send a single request to the active child goal."""
+        backend = ControlledAction(self.harness, NavigateTo, 'navigate_to')
+        backend.hold = True
+        backend.ignore_cancel = True
+        self.harness.mission_execution(airborne=True)
+        client = self.harness.client(NavigateTo, 'mission_execution/navigate_to')
+        handle = self.harness.send(client, navigation_goal())
+        wait_for(backend.started.is_set)
+        resolve(handle.cancel_goal_async())
+        wait_for(lambda: backend.cancellations == 1)
+        resolve(handle.cancel_goal_async())
+        backend.release.set()
+        result = self.harness.result(handle)
+        self.assertFalse(result.result.success)
+        self.assertEqual(backend.cancellations, 1)
+
     def test_telemetry_loss_during_child_prevents_success(self) -> None:
         """A child cannot report public success after losing telemetry and refusing cancellation."""
         backend = ControlledAction(self.harness, NavigateTo, 'navigate_to')

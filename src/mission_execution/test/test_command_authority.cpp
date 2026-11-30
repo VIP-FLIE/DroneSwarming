@@ -13,6 +13,7 @@
 
 #include <gtest/gtest.h>
 
+#include "mission_execution/child_lifecycle.hpp"
 #include "mission_execution/mission_execution_node.hpp"
 #include <swarm_geometry/geography.hpp>
 
@@ -29,6 +30,50 @@ using Land = swarm_interfaces::action::Land;
 using FlyMission = swarm_interfaces::action::FlyMission;
 using Mission = swarm_interfaces::action::ExecuteWaypointMission;
 constexpr std::chrono::seconds test_timeout(3);
+
+TEST(ChildLifecycle, LateAcceptanceRetainsReservationThroughOneCancellation)
+{
+  const rclcpp_action::GoalUUID parent{1};
+  const rclcpp_action::GoalUUID child{2};
+  const ChildLifecycle pending{parent, std::nullopt};
+  const std::optional<ChildLifecycle> unknown = advance_child(pending, ChildEvent::LoseContact);
+  ASSERT_TRUE(unknown);
+  EXPECT_EQ(unknown->phase, ChildPhase::Unknown);
+  const std::optional<ChildLifecycle> accepted = advance_child(*unknown, ChildEvent::Accept, child);
+  ASSERT_TRUE(accepted);
+  EXPECT_EQ(accepted->parent_id, parent);
+  EXPECT_EQ(accepted->child_id, child);
+  EXPECT_EQ(accepted->phase, ChildPhase::CancelRequested);
+  EXPECT_FALSE(advance_child(*accepted, ChildEvent::Accept, child));
+  const std::optional<ChildLifecycle> draining = advance_child(*accepted, ChildEvent::SendCancel);
+  ASSERT_TRUE(draining);
+  EXPECT_EQ(draining->phase, ChildPhase::Draining);
+  EXPECT_FALSE(advance_child(*draining, ChildEvent::SendCancel));
+  EXPECT_FALSE(advance_child(*draining, ChildEvent::ReportTerminal, parent));
+  const std::optional<ChildLifecycle> terminal =
+    advance_child(*draining, ChildEvent::ReportTerminal, child);
+  ASSERT_TRUE(terminal);
+  EXPECT_EQ(terminal->phase, ChildPhase::Terminal);
+  EXPECT_FALSE(advance_child(*terminal, ChildEvent::ReportTerminal, child));
+}
+
+TEST(ChildLifecycle, UnknownResultRequiresCorrelatedTerminalEvidence)
+{
+  const rclcpp_action::GoalUUID parent{1};
+  const rclcpp_action::GoalUUID child{2};
+  const ChildLifecycle active{parent, child, ChildPhase::Active};
+  const std::optional<ChildLifecycle> unknown =
+    advance_child(active, ChildEvent::ReportUnknown, child);
+  ASSERT_TRUE(unknown);
+  EXPECT_EQ(unknown->phase, ChildPhase::Unknown);
+  EXPECT_FALSE(advance_child(*unknown, ChildEvent::Reject));
+  EXPECT_FALSE(advance_child(*unknown, ChildEvent::Accept, parent));
+  EXPECT_FALSE(advance_child(*unknown, ChildEvent::ReportTerminal, parent));
+  const std::optional<ChildLifecycle> terminal =
+    advance_child(*unknown, ChildEvent::ReportTerminal, child);
+  ASSERT_TRUE(terminal);
+  EXPECT_EQ(terminal->phase, ChildPhase::Terminal);
+}
 
 /// Polls observable ROS state without blocking executor callbacks.
 bool wait_until(const std::function<bool()> & predicate)
