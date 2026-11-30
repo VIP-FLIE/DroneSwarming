@@ -164,12 +164,18 @@ The executable probe, raw snapshots, and process logs are under
 `/tmp/droneswarming-o1-validation/final/sitl/`. The DDS QoS export from the earlier observation run is
 `/tmp/droneswarming-o1-validation/sitl-measure/global-qos.log`.
 
+### Queued position observations
+
+The seeing test paused the isolated vehicle-control process while the synthetic PX4 peer published a new
+position and frame reset. A separate subscriber observed the publication. The test held those observations
+past the 0.3-second receive deadline before resuming the controller and confirmed that the buffered
+position could not establish readiness. Five runs passed on the pinned Fast DDS image against controller
+source `85ab05d`. An advancing local stream restored readiness in each run.
+Evidence is under `run-logs/qualification/queued-position-85ab05d/`.
+
 ### Outstanding checks
 
-- Run delayed transient-local backlog injection against the targeted RMW and transport. The synthetic
-  chronology cases cover duplicate and out-of-order source times while the ROS header advances.
 - Qualify withdrawal of retained local position and yaw targets with Plan 02 and verify coordinated
   active-child recovery with Plan 06.
-- Run the documented flight-enabled SITL mission and the native Mac simulation and Pi arm64 validation
-  paths. Run supervised props-off link and estimator checks before selecting deployed uncertainty
-  limits. The observation-only SITL probe provides no flight or physical qualification.
+- Run the native Mac simulation, Pi arm64 validation, and supervised props-off link and estimator checks
+  before selecting deployed uncertainty limits. [Flight-enabled Linux SITL](05-native-mission-lifecycle.md#flight-enabled-sitl-baseline)

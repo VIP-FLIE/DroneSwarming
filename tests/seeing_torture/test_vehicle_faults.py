@@ -5,17 +5,27 @@ from __future__ import annotations
 
 import copy
 import math
+import signal
 import time
 import unittest
 from itertools import pairwise
 
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import Point
-from harness import Harness, navigation_goal, resolve, resolve_batch, trajectory_goal, wait_for
-from px4_msgs.msg import VehicleCommand, VehicleStatus
+from px4_msgs.msg import VehicleCommand, VehicleLocalPosition, VehicleStatus
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rosgraph_msgs.msg import Clock
-
 from swarm_interfaces.action import FollowTrajectory, Land, NavigateTo, OrbitPoint, Takeoff
+
+from harness import (
+    PX4_PREFIX,
+    Harness,
+    navigation_goal,
+    resolve,
+    resolve_batch,
+    trajectory_goal,
+    wait_for,
+)
 
 
 class VehicleFaults(unittest.TestCase):
@@ -41,7 +51,7 @@ class VehicleFaults(unittest.TestCase):
             with self.subTest(stream=stream):
                 before = copy.deepcopy(self.harness.states[-1])
                 setattr(source, stream, False)
-                wait_for(lambda: not getattr(self.harness.states[-1], validity), 3.0)
+                wait_for(lambda field=validity: not getattr(self.harness.states[-1], field), 3.0)
                 expired = self.harness.states[-1]
                 self.assertNotEqual(expired.header.stamp, before.header.stamp)
                 self.assertEqual(expired.connection_epoch, before.connection_epoch)
@@ -53,7 +63,7 @@ class VehicleFaults(unittest.TestCase):
                     self.assertFalse(expired.armed)
                     self.assertFalse(expired.offboard)
                 setattr(source, stream, True)
-                wait_for(lambda: getattr(self.harness.states[-1], validity))
+                wait_for(lambda field=validity: getattr(self.harness.states[-1], field))
 
     def test_telemetry_rejects_duplicate_and_out_of_order_local_samples(self) -> None:
         """Keep position, sample chronology, and revisions on one ordered baseline."""
@@ -114,6 +124,55 @@ class VehicleFaults(unittest.TestCase):
         self.assertEqual(recovered.connection_epoch, before.connection_epoch + 1)
         self.assertGreater(recovered.local_frame_revision, before.local_frame_revision)
         self.assertGreater(recovered.heading_revision, before.heading_revision)
+
+    def test_telemetry_retained_position_cannot_establish_readiness(self) -> None:
+        """Reject aged DDS position samples after the receiver resumes."""
+        telemetry_timeout_sec = 0.3
+        retained_north_m = 50.0
+        source = self.harness.vehicle_control(enabled=False)
+        received: list[VehicleLocalPosition] = []
+        self.harness.node.create_subscription(
+            VehicleLocalPosition,
+            f'{PX4_PREFIX}/out/vehicle_local_position_v1',
+            received.append,
+            QoSProfile(
+                depth=10,
+                reliability=ReliabilityPolicy.BEST_EFFORT,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            ),
+        )
+        wait_for(lambda: bool(received))
+        controller = self.harness.processes[-1]
+        controller.send_signal(signal.SIGSTOP)
+        try:
+            with self.harness.lock:
+                source.local.x = retained_north_m
+                source.local.xy_reset_counter += 1
+            wait_for(lambda: received[-1].x == retained_north_m)
+            with self.harness.lock:
+                source.publish_position = False
+            time.sleep(2.0 * telemetry_timeout_sec)
+            resume_index = len(self.harness.states)
+        finally:
+            controller.send_signal(signal.SIGCONT)
+
+        wait_for(lambda: len(self.harness.states) > resume_index + 2)
+        wait_for(lambda: self.harness.states[-1].status_valid)
+        self.assertFalse(self.harness.states[-1].position_valid)
+        self.assertFalse(
+            any(
+                state.position_valid and state.position.y == retained_north_m
+                for state in self.harness.states[resume_index:]
+            )
+        )
+
+        fresh_north_m = 3.0
+        with self.harness.lock:
+            source.local.x = fresh_north_m
+            source.publish_position = True
+        wait_for(lambda: self.harness.states[-1].position_valid)
+        self.assertEqual(self.harness.states[-1].position.y, fresh_north_m)
+        self.assertFalse(self.harness.setpoints)
 
     def test_telemetry_fused_position_admission_uses_amsl_and_uncertainty(self) -> None:
         """Apply geographic validity and uncertainty independently of the local reference."""
