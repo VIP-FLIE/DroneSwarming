@@ -1,12 +1,16 @@
 // Copyright 2026 DroneSwarming maintainers.
 #include <cmath>
+#include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <gtest/gtest.h>
 #include <swarm_geometry/geography.hpp>
 #include "mission_execution/geometry.hpp"
 
 namespace
 {
+using Mission = swarm_interfaces::action::ExecuteWaypointMission;
+
 swarm_interfaces::msg::VehicleState starting_state()
 {
   swarm_interfaces::msg::VehicleState state;
@@ -19,6 +23,34 @@ swarm_interfaces::msg::VehicleState starting_state()
   state.reference_longitude_deg = 8.0;
   state.reference_altitude_amsl_m = 500.0;
   return state;
+}
+
+Mission::Goal mission_with_orbit()
+{
+  Mission::Goal goal;
+  goal.takeoff_altitude_m = 3.0F;
+  geometry_msgs::msg::Point point;
+  point.x = 3.0;
+  point.z = 3.0;
+  goal.waypoint_offsets.push_back(point);
+  goal.orbit_after_waypoints = true;
+  goal.orbit_center_offset = point;
+  goal.orbit_radius_m = 5.0F;
+  goal.orbit_tangential_speed_mps = 1.0F;
+  goal.orbit_revolutions = 1.0F;
+  goal.orbit_timeout_sec = 60.0F;
+  return goal;
+}
+
+template<typename Operation>
+void expect_invalid(const Operation & operation, const std::string_view diagnostic)
+{
+  try {
+    operation();
+    ADD_FAILURE() << "Expected rejection naming " << diagnostic;
+  } catch (const std::invalid_argument & error) {
+    EXPECT_NE(std::string_view(error.what()).find(diagnostic), std::string_view::npos) << error.what();
+  }
 }
 }
 
@@ -101,4 +133,106 @@ TEST(MissionGeometry, RejectsOversizedRelativeOffsetsBeforeGeographicWrapping)
   goal.frame_id = "relative_enu";
   goal.target_position.x = 40030176.0;
   EXPECT_THROW(mission_execution::resolve_navigation(goal, starting_state()), std::invalid_argument);
+}
+
+TEST(MissionPreflight, PreservesBodyRelativeAndExplicitGeographicRoutes)
+{
+  const swarm_interfaces::msg::VehicleState start = starting_state();
+  Mission::Goal goal = mission_with_orbit();
+  goal.frame_id = "relative_body";
+  Mission::Goal route = mission_execution::resolve_mission(goal, start);
+  const swarm_interfaces::msg::GeographicPosition takeoff =
+    mission_execution::validate_mission(route, start, {}, true);
+  EXPECT_EQ(takeoff.latitude_deg, start.geographic_position.latitude_deg);
+  EXPECT_EQ(takeoff.longitude_deg, start.geographic_position.longitude_deg);
+  EXPECT_DOUBLE_EQ(takeoff.altitude_amsl_m, 503.0);
+  const Mission::Goal geographic = mission_execution::resolve_mission(route, start);
+  EXPECT_EQ(geographic.waypoint_positions, route.waypoint_positions);
+  EXPECT_EQ(mission_execution::validate_mission(geographic, start, {}, true), takeoff);
+  route.waypoint_positions.clear();
+  EXPECT_EQ(mission_execution::validate_mission(route, start, {}, true), takeoff);
+}
+
+TEST(MissionPreflight, RejectsInvalidLaterStageWithValidNativePrefix)
+{
+  const swarm_interfaces::msg::VehicleState start = starting_state();
+  Mission::Goal route = mission_execution::resolve_mission(mission_with_orbit(), start);
+  expect_invalid([&route, &start]() {mission_execution::validate_mission(route, start, {}, false);},
+    "Orbit stage");
+  mission_execution::MissionLimits limits;
+  limits.maximum_orbit_radius_m = 4.0;
+  expect_invalid(
+    [&route, &start, &limits]() {mission_execution::validate_mission(route, start, limits, true);},
+    "Orbit radius");
+  limits.maximum_orbit_radius_m = 20.0;
+  limits.maximum_distance_m = 7.0;
+  expect_invalid(
+    [&route, &start, &limits]() {mission_execution::validate_mission(route, start, limits, true);},
+    "Orbit sweep");
+  route.orbit_timeout_sec = std::nextafter(3600.0F, std::numeric_limits<float>::infinity());
+  expect_invalid([&route, &start]() {mission_execution::validate_mission(route, start, {}, true);},
+    "Orbit timeout");
+  route.orbit_timeout_sec = 20.0F;
+  expect_invalid([&route, &start]() {mission_execution::validate_mission(route, start, {}, true);},
+    "nominal revolution duration");
+  Mission::Goal relative = mission_with_orbit();
+  relative.orbit_center_offset.x = 1001.0;
+  expect_invalid([&relative, &start]() {mission_execution::resolve_mission(relative, start);},
+    "Orbit center offset exceeds the 1000 m horizontal");
+}
+
+TEST(MissionPreflight, IdentifiesTheWaypointAndRejectsInvalidRoiOrLanding)
+{
+  const swarm_interfaces::msg::VehicleState start = starting_state();
+  Mission::Goal route = mission_execution::resolve_mission(mission_with_orbit(), start);
+  route.waypoint_positions.push_back(swarm_geometry::to_message({47.0, 8.0, 500.0}));
+  expect_invalid([&route, &start]() {mission_execution::validate_mission(route, start, {}, true);},
+    "Waypoint 2");
+  route.waypoint_positions.pop_back();
+  route.look_at_point_of_interest = true;
+  route.look_at_geographic_position.latitude_deg = std::numeric_limits<double>::quiet_NaN();
+  expect_invalid([&route, &start]() {mission_execution::validate_mission(route, start, {}, true);},
+    "Point of interest");
+  route.look_at_geographic_position = start.geographic_position;
+  route.land_after_waypoints = true;
+  EXPECT_NO_THROW(mission_execution::validate_mission(route, start, {}, true, start.geographic_position));
+  const swarm_interfaces::msg::GeographicPosition outside = swarm_geometry::to_message(
+    {47.0, 8.002, 500.0});
+  expect_invalid(
+    [&route, &start, &outside]() {mission_execution::validate_mission(route, start, {}, true, outside);},
+    "Landing");
+}
+
+TEST(MissionTiming, BoundsEffectiveTimeoutAndComposedDuration)
+{
+  const mission_execution::MissionBudget default_budget =
+    mission_execution::mission_budget(2U, 0.0, 30.0, 10.0, 100.0);
+  EXPECT_FLOAT_EQ(default_budget.waypoint_timeout_sec, 30.0F);
+  EXPECT_DOUBLE_EQ(default_budget.total_sec, 100.0);
+  EXPECT_THROW(mission_execution::mission_budget(2U, 0.0, 0.0, 10.0, 100.0), std::invalid_argument);
+  EXPECT_THROW(mission_execution::mission_budget(2U, 1e-50, 30.0, 10.0, 100.0), std::invalid_argument);
+  EXPECT_THROW(
+    mission_execution::mission_budget(2U, std::nextafter(30.0, 31.0), 30.0, 10.0, 100.0),
+    std::invalid_argument);
+  EXPECT_THROW(
+    mission_execution::mission_budget(2U, 601.0, 30.0, 10.0, 2000.0), std::invalid_argument);
+  EXPECT_THROW(
+    mission_execution::mission_budget(257U, 30.0, 30.0, 10.0, 10000.0), std::invalid_argument);
+}
+
+TEST(MissionTiming, RejectsUnsupportedSecondsBeforeClockScalingOrAddition)
+{
+  using Clock = std::chrono::steady_clock;
+  const Clock::time_point now = Clock::time_point();
+  EXPECT_EQ(mission_execution::checked_deadline(now, 0.0, 3600.0), now);
+  EXPECT_EQ(mission_execution::checked_deadline(now, 3600.0, 3600.0), now + std::chrono::hours(1));
+  for (const double seconds : {-1.0, 1e-30, std::nextafter(3600.0, 3601.0), 3e38,
+      std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()})
+  {
+    EXPECT_THROW(mission_execution::checked_deadline(now, seconds, 3600.0), std::invalid_argument);
+  }
+  EXPECT_THROW(mission_execution::checked_deadline(now, 3e38, 3e38), std::invalid_argument);
+  EXPECT_THROW(
+    mission_execution::checked_deadline(Clock::time_point::max(), 1.0, 3600.0),
+    std::invalid_argument);
 }

@@ -21,6 +21,14 @@ def generate_launch_description() -> LaunchDescription:
             LaunchConfiguration('flight_capability_profile'), value_type=str
         ),
     }
+    orbit_limits = {
+        parameter: ParameterValue(LaunchConfiguration(parameter), value_type=float)
+        for parameter in (
+            'max_orbit_radius_m',
+            'max_orbit_speed_mps',
+            'max_orbit_center_distance_m',
+        )
+    }
 
     launch_arguments = [
         DeclareLaunchArgument(
@@ -99,15 +107,7 @@ def generate_launch_description() -> LaunchDescription:
                 'default_position_tolerance_m': ParameterValue(
                     LaunchConfiguration('default_position_tolerance_m'), value_type=float
                 ),
-                'max_orbit_radius_m': ParameterValue(
-                    LaunchConfiguration('max_orbit_radius_m'), value_type=float
-                ),
-                'max_orbit_speed_mps': ParameterValue(
-                    LaunchConfiguration('max_orbit_speed_mps'), value_type=float
-                ),
-                'max_orbit_center_distance_m': ParameterValue(
-                    LaunchConfiguration('max_orbit_center_distance_m'), value_type=float
-                ),
+                **orbit_limits,
                 'command_ack_timeout_sec': ParameterValue(
                     LaunchConfiguration('command_ack_timeout_sec'), value_type=float
                 ),
@@ -136,15 +136,7 @@ def generate_launch_description() -> LaunchDescription:
                 'maximum_horizontal_distance_m': ParameterValue(
                     LaunchConfiguration('maximum_plan_distance_m'), value_type=float
                 ),
-                'max_orbit_radius_m': ParameterValue(
-                    LaunchConfiguration('max_orbit_radius_m'), value_type=float
-                ),
-                'max_orbit_speed_mps': ParameterValue(
-                    LaunchConfiguration('max_orbit_speed_mps'), value_type=float
-                ),
-                'max_orbit_center_distance_m': ParameterValue(
-                    LaunchConfiguration('max_orbit_center_distance_m'), value_type=float
-                ),
+                **orbit_limits,
             }
         ],
     )
@@ -159,6 +151,7 @@ def generate_launch_description() -> LaunchDescription:
         parameters=[
             {
                 **flight_settings,
+                **orbit_limits,
                 'telemetry_timeout_sec': ParameterValue(
                     LaunchConfiguration('telemetry_timeout_sec'), value_type=float
                 ),

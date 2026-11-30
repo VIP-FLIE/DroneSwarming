@@ -272,7 +272,9 @@ class Harness:
             'launch', command=arguments, pid=process.pid, executable_sha256=sha256_file(path)
         )
 
-    def mission_execution(self, *, airborne: bool = False) -> StateSource:
+    def mission_execution(
+        self, *, airborne: bool = False, parameters: dict[str, str] | None = None
+    ) -> StateSource:
         """Launch the executor with injectable application telemetry and short response limits."""
         source = StateSource(self, airborne=airborne)
         self.launch(
@@ -284,6 +286,7 @@ class Harness:
                 'telemetry_timeout_sec': '0.3',
                 'starting_position_timeout_sec': '0.5',
                 'action_server_timeout_sec': '0.5',
+                **(parameters or {}),
             },
         )
         wait_for(lambda: source.publisher.get_subscription_count() > 0, DISCOVERY_TIMEOUT_SEC)

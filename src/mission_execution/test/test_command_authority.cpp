@@ -587,6 +587,7 @@ TEST_F(CommandAuthority, MissionOrbitFailurePreservesWaypointCountAndSkipsLandin
   Mission::Goal goal = mission_goal();
   goal.waypoint_offsets.resize(1);
   goal.orbit_after_waypoints = true;
+  goal.orbit_center_offset.z = 3.0;
   goal.orbit_radius_m = 3.0F;
   goal.orbit_tangential_speed_mps = 1.0F;
   goal.orbit_revolutions = 1.0F;

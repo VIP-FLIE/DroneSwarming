@@ -56,7 +56,7 @@ def orbit_tail_goal() -> ExecuteWaypointMission.Goal:
     goal.orbit_radius_m = 2.0
     goal.orbit_tangential_speed_mps = 1.0
     goal.orbit_revolutions = 1.0
-    goal.orbit_timeout_sec = 2.0
+    goal.orbit_timeout_sec = 30.0
     goal.land_after_waypoints = True
     return goal
 
@@ -233,27 +233,69 @@ class ExecutorFaults(unittest.TestCase):
         self.assertEqual(backend.cancellations, 0)
 
     def test_invalid_orbit_is_rejected_before_takeoff_dispatch(self) -> None:
-        """A downstream-invalid orbit must fail preflight before uploading a takeoff route."""
+        """Use the default radius limit for typed and compiled routes."""
+        self.assert_orbit_preflight(21.0, {}, 'Orbit radius')
+
+    def test_orbit_preflight_uses_stricter_configured_limits(self) -> None:
+        """An orbit inside the default radius still obeys this executor's stricter limit."""
+        self.assert_orbit_preflight(5.0, {'max_orbit_radius_m': '4.0'}, 'Orbit radius')
+
+    def test_orbit_preflight_respects_native_capability(self) -> None:
+        """The native profile rejects orbit tails at both public mission entry points."""
+        self.assert_orbit_preflight(2.0, {'flight_capability_profile': 'native'}, 'Orbit stage')
+
+    def assert_orbit_preflight(
+        self, radius_m: float, parameters: dict[str, str], diagnostic: str
+    ) -> None:
+        """Require zero dispatch to permissive peers after a valid native prefix."""
         backend = ControlledAction(self.harness, FlyMission, 'fly_mission')
         orbit = ControlledAction(self.harness, OrbitPoint, 'orbit_point')
-        orbit.reject = True
-        self.harness.mission_execution()
-        client = self.harness.client(ExecuteWaypointMission, 'execute_waypoint_mission')
-        goal = waypoint_goal()
-        goal.orbit_after_waypoints = True
-        goal.orbit_center_geographic = goal.waypoint_positions[0]
-        goal.orbit_radius_m = 21.0
-        goal.orbit_tangential_speed_mps = 1.0
-        goal.orbit_revolutions = 1.0
-        goal.orbit_timeout_sec = 1.0
-        handle = self.harness.send(client, goal)
-        if handle.accepted:
-            self.harness.result(handle)
-        self.assertEqual(
-            len(backend.received),
-            0,
-            'Executor dispatched takeoff before validating the orbit radius limit',
+        land = ControlledAction(self.harness, Land, 'land')
+        goal = orbit_tail_goal()
+        goal.orbit_radius_m = radius_m
+        goal.orbit_timeout_sec = 180.0
+
+        def plan(
+            _request: PlanFlight.Request, response: PlanFlight.Response
+        ) -> PlanFlight.Response:
+            """Provide a planner response with the same native prefix and orbit tail."""
+            response.success = True
+            response.takeoff_altitude_m = goal.takeoff_altitude_m
+            response.position_tolerance_m = goal.position_tolerance_m
+            response.waypoint_positions = goal.waypoint_positions
+            response.orbit_after_waypoints = goal.orbit_after_waypoints
+            response.orbit_center_geographic = goal.orbit_center_geographic
+            response.orbit_radius_m = goal.orbit_radius_m
+            response.orbit_tangential_speed_mps = goal.orbit_tangential_speed_mps
+            response.orbit_revolutions = goal.orbit_revolutions
+            response.orbit_timeout_sec = goal.orbit_timeout_sec
+            return response
+
+        service = self.harness.node.create_service(
+            PlanFlight, 'mission_planner/plan_flight', plan, callback_group=self.harness.group
         )
+        self.addCleanup(self.harness.node.destroy_service, service)
+        self.harness.mission_execution(parameters=parameters)
+        typed = self.harness.client(ExecuteWaypointMission, 'execute_waypoint_mission')
+        handle = self.harness.send(typed, goal)
+        if parameters.get('flight_capability_profile') == 'native':
+            self.assertFalse(handle.accepted)
+        else:
+            self.assertTrue(handle.accepted)
+            result = self.harness.result(handle)
+            self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+            self.assertIn(diagnostic, result.result.message)
+        json_client = self.harness.client(
+            ExecuteFlightPlan, 'mission_execution/execute_flight_plan'
+        )
+        compiled = self.harness.send(json_client, ExecuteFlightPlan.Goal(plan_json='{}'))
+        self.assertTrue(compiled.accepted)
+        result = self.harness.result(compiled)
+        self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assertIn(diagnostic, result.result.message)
+        self.assertEqual(backend.received, [])
+        self.assertEqual(orbit.received, [])
+        self.assertEqual(land.received, [])
 
     def test_native_child_incomplete_route_blocks_orbit_and_landing(self) -> None:
         """A one-waypoint route requires one completed waypoint on success."""
