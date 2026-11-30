@@ -37,7 +37,14 @@ class VehicleBackend(Node):
     def __init__(self, namespace: str, reference: GeographicOrigin) -> None:
         super().__init__('vehicle_backend', namespace=namespace)
         self.state = VehicleState()
-        self.state.header.frame_id = 'local_enu'
+        vehicle_namespace: str = self.get_namespace().strip('/')
+        self.state.header.frame_id = (
+            f'{vehicle_namespace}/local_enu' if vehicle_namespace else 'local_enu'
+        )
+        self.state.connection_epoch = 1
+        self.state.status_valid = True
+        self.state.land_state_valid = True
+        self.state.heading_revision = 1
         self.state.position_valid = True
         self.state.yaw_valid = True
         self.state.landed = True
@@ -186,6 +193,8 @@ class PlannerExecutionFlow(unittest.TestCase):
                         f'vehicle_id:=uav_{index}',
                         '-p',
                         'action_server_timeout_sec:=0.5',
+                        '-p',
+                        'enable_flight_commands:=true',
                     ],
                     stdout=self.logs,
                     stderr=subprocess.STDOUT,

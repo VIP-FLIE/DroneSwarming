@@ -81,3 +81,95 @@ from trajectories that keep using old local targets.
 - Declare added runtime dependencies in the owning manifest and build file. Verify the Jazzy interface
   overlay in the existing Linux, Mac simulation, and Pi build paths. Record the pinned topic names and
   observed QoS. Preserve the XRCE Agent and firmware pins.
+
+## Acceptance evidence
+
+The Linux amd64 evaluation used application revision `0ac71d3513170a53dad0863296471cf20c2d84b0`
+and image `drone-swarming:px4-v1.17.0` with ID
+`sha256:cc5ca5037f4ad316e67d2c0c6ffac47b4959cdfdf48222d37a1e11a1bbf0003b`.
+The image has ROS 2 Jazzy, PX4 `d6f12ad1c4f70ad3230afd7d86e971421e02fef4`,
+`px4_msgs` `86d8239e962f6939e05c3737784f60c02fa884db`, Micro XRCE-DDS Agent v2.4.3,
+MAVSDK 4.2.0, Gazebo Harmonic 8.15.0, and Ruff 0.17.1.
+
+### Package checks
+
+The build used a read-only source mount, an isolated writable workspace, Fast DDS, ROS domain 83,
+and a container with `--network none`. It sourced `/opt/ros/jazzy/setup.bash` and
+`/opt/px4_ros2/install/setup.bash`.
+
+```bash
+colcon build --symlink-install --executor sequential
+source install/setup.bash
+colcon test --executor sequential
+colcon test-result --verbose
+```
+
+Eight packages built under the strict project compiler profile. The test summary reports 156 tests,
+zero errors, zero failures, and zero skips. The package tests include the one-second land publishing
+cadence, independent XY/Z and heading revisions, two distinct local origins, fixed uploaded geographic
+items across estimator resets, and antimeridian projection. Logs are under
+`/tmp/droneswarming-o1-validation/final/` in `build.log`, `test.log`, and `test-result.log`.
+
+The earlier `7b805e7` baseline built eight packages and passed 154 tests. Its log is
+`/tmp/droneswarming-before-plan-01.4jNQSJ.log`.
+
+### Synthetic telemetry checks
+
+The synthetic PX4 source and application shared a networkless container. Flight commands were disabled
+for the new telemetry cases. Run the focused cases with the sourced package overlay.
+
+```bash
+python3 tests/seeing_torture/run.py \
+    --case test_vehicle_faults.VehicleFaults.test_telemetry_ --output /artifacts/seeing-telemetry
+python3 tests/seeing_torture/run.py --case frame_reset --output /artifacts/seeing-frame-reset
+```
+
+The five cases passed independent stream expiry, duplicate and out-of-order rejection, paced
+re-admission after source clock rollback, fused geographic eligibility and AMSL reporting, and
+expiry with paused and reset ROS time. The reports are under
+`/tmp/droneswarming-o1-validation/final/seeing-direct/`.
+
+Four real-node frame-reset cases passed navigation, trajectory, orbit, and end-to-end public
+trajectory failure propagation. The reports are under
+`/tmp/droneswarming-o1-validation/final/seeing-frame-reset/`.
+
+The broader `--case test_telemetry_` run also matched
+`test_executor_faults.ExecutorFaults.test_telemetry_loss_during_child_prevents_success`. That case
+failed because a held synthetic child returned success after the application's entire state publisher
+stopped. The executor lacked continuous child-state supervision. [Plan 06](06-action-recovery-and-shutdown.md)
+owns that integration. The failure is recorded under
+`/tmp/droneswarming-o1-validation/final/seeing-telemetry/`.
+
+### Headless SITL telemetry
+
+The passive SITL probe ran Gazebo with `vip_windy` and `vip_x500` on an internal-only Docker bridge.
+The controller used ROS domain 41, PX4 system ID 1, topic prefix `/fmu`, default 1-second telemetry
+expiry, and `enable_flight_commands=false`. The probe started `MicroXRCEAgent udp4 -p 8888`,
+`gz sim -r -s /workspace/worlds/vip_windy.sdf`, the pinned PX4 binary with `-d`, and
+`ros2 run vehicle_control vehicle_control_node`. PX4 preflight checks and failsafes remained enabled.
+
+| Measurement | Result |
+| --- | --- |
+| Fused DDS endpoint | `/fmu/out/vehicle_global_position`, best-effort and transient-local |
+| Fused receive interval | 19.96 ms median |
+| Unchanged land-state receive interval | 0.995–1.019 s |
+| Known site anchor | World origin 47.3979710577°, 8.5461637398°, 0 m elevation. Observed estimate 47.3979709814°, 8.5461635470°, 0.196 m AMSL |
+| Reported horizontal and vertical uncertainty | 0.153 m and 0.174 m |
+| Simulation pause and resume | Readiness expired in 0.905 s. Resume established epoch 2 after epoch 1 |
+| Agent restart while PX4 remained running | Readiness expired in 0.992 s. Reconnect established epoch 3 |
+| PX4 restart while the Agent remained running | Readiness expired in 0.997 s. Reconnect established epoch 4 |
+| Offboard publication | Zero messages across all observed phases |
+
+The executable probe, raw snapshots, and process logs are under
+`/tmp/droneswarming-o1-validation/final/sitl/`. The DDS QoS export from the earlier observation run is
+`/tmp/droneswarming-o1-validation/sitl-measure/global-qos.log`.
+
+### Outstanding checks
+
+- Run delayed transient-local backlog injection against the targeted RMW and transport. The synthetic
+  chronology cases cover duplicate and out-of-order source times while the ROS header advances.
+- Qualify withdrawal of retained local position and yaw targets with Plan 02 and verify coordinated
+  active-child recovery with Plan 06.
+- Run the documented flight-enabled SITL mission and the native Mac simulation and Pi arm64 validation
+  paths. Run supervised props-off link and estimator checks before selecting deployed uncertainty
+  limits. The observation-only SITL probe provides no flight or physical qualification.

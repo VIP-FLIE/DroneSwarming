@@ -18,9 +18,12 @@ import rclpy
 from ament_index_python.packages import get_package_prefix
 from geometry_msgs.msg import Point
 from px4_msgs.msg import (
+    BatteryStatus,
+    OffboardControlMode,
     TrajectorySetpoint,
     VehicleCommand,
     VehicleCommandAck,
+    VehicleGlobalPosition,
     VehicleLandDetected,
     VehicleLocalPosition,
     VehicleStatus,
@@ -31,6 +34,7 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rosidl_runtime_py.convert import message_to_ordereddict
+from swarm_geometry.geography import GeographicOrigin, enu_to_geographic
 from swarm_interfaces.action import (
     ExecuteFlightPlan,
     ExecuteWaypointMission,
@@ -93,7 +97,14 @@ type FeedbackMessage = (
     | Takeoff.Impl.FeedbackMessage
 )
 type EventMessage = (
-    VehicleState | TrajectorySetpoint | VehicleCommand | Goal | Result | FeedbackMessage
+    VehicleState
+    | OffboardControlMode
+    | TrajectorySetpoint
+    | VehicleCommand
+    | Goal
+    | Result
+    | FeedbackMessage
+    | FlyMission.Feedback
 )
 type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
 POLL_INTERVAL_SEC = 0.01
@@ -148,7 +159,11 @@ def resolve_batch[FutureValue](
 def starting_state(*, airborne: bool = False) -> VehicleState:
     """Supply one internally consistent geographic and local snapshot."""
     state = VehicleState()
-    state.header.frame_id = 'local_enu'
+    state.header.frame_id = f'{NAMESPACE.strip("/")}/local_enu'
+    state.connection_epoch = 1
+    state.status_valid = True
+    state.land_state_valid = True
+    state.heading_revision = 1
     state.position_valid = True
     state.velocity_valid = True
     state.yaw_valid = True
@@ -172,7 +187,7 @@ def navigation_goal(east_m: float = 3.0, up_m: float = 3.0) -> NavigateTo.Goal:
     return NavigateTo.Goal(
         frame_id='local_enu',
         target_position=Point(x=east_m, y=0.0, z=up_m),
-        timeout_sec=1.5,
+        timeout_sec=4.0,
         position_tolerance_m=0.2,
     )
 
@@ -207,8 +222,10 @@ class Harness:
         self.clients: list[ActionClient] = []
         self.servers: list[ControlledAction] = []
         self.states: list[VehicleState] = []
+        self.heartbeats: list[OffboardControlMode] = []
         self.setpoints: list[TrajectorySetpoint] = []
         self.commands: list[VehicleCommand] = []
+        self.public_feedback: list[FeedbackMessage] = []
         self.stopping = threading.Event()
         self.spin_errors: list[BaseException] = []
         self.spin_thread = threading.Thread(target=self.spin, daemon=True)
@@ -262,6 +279,8 @@ class Harness:
             'mission_execution',
             {
                 'vehicle_id': 'uav_1',
+                'enable_flight_commands': 'true',
+                'flight_capability_profile': 'offboard_simulation',
                 'telemetry_timeout_sec': '0.3',
                 'starting_position_timeout_sec': '0.5',
                 'action_server_timeout_sec': '0.5',
@@ -272,13 +291,22 @@ class Harness:
         wait_for(lambda: source.publications >= STARTUP_STATE_PUBLICATIONS)
         return source
 
-    def vehicle_control(self, *, enabled: bool = True) -> Px4Source:
+    def vehicle_control(
+        self,
+        *,
+        enabled: bool = True,
+        use_sim_time: bool = False,
+        starts_in_offboard: bool = False,
+        capability_profile: str = 'offboard_simulation',
+    ) -> Px4Source:
         """Enable commands only against synthetic PX4 inside the networkless container."""
-        source = Px4Source(self)
+        source = Px4Source(self, starts_in_offboard=starts_in_offboard)
         self.launch(
             'vehicle_control',
             {
                 'enable_flight_commands': str(enabled).lower(),
+                'flight_capability_profile': capability_profile if enabled else 'native',
+                'use_sim_time': str(use_sim_time).lower(),
                 'px4_topic_prefix': PX4_PREFIX,
                 'mission_connection_url': 'udpin://127.0.0.1:14683',
                 'telemetry_timeout_sec': '0.3',
@@ -288,7 +316,15 @@ class Harness:
             },
         )
         wait_for(lambda: bool(self.states), DISCOVERY_TIMEOUT_SEC)
-        wait_for(lambda: self.states[-1].position_valid, DISCOVERY_TIMEOUT_SEC)
+        wait_for(
+            lambda: (
+                self.states[-1].position_valid
+                and self.states[-1].status_valid
+                and self.states[-1].land_state_valid
+                and self.states[-1].global_position_valid
+            ),
+            DISCOVERY_TIMEOUT_SEC,
+        )
         return source
 
     def client(self, action_type: ActionType, name: str) -> ActionClient:
@@ -306,6 +342,7 @@ class Harness:
         self.record('goal', goal)
 
         def record_feedback(message: FeedbackMessage) -> None:
+            self.public_feedback.append(message)
             self.record('feedback', message)
 
         return resolve(client.send_goal_async(goal, feedback_callback=record_feedback))
@@ -397,7 +434,7 @@ class StateSource:
 class Px4Source:
     """Inject PX4 topics and observe commands without PX4, Gazebo, or MAVLink peers."""
 
-    def __init__(self, harness: Harness) -> None:
+    def __init__(self, harness: Harness, *, starts_in_offboard: bool) -> None:
         """Create synthetic telemetry publishers and actual PX4-command observers."""
         self.harness = harness
         self.local = VehicleLocalPosition(
@@ -418,14 +455,26 @@ class Px4Source:
         )
         self.status = VehicleStatus(
             arming_state=VehicleStatus.ARMING_STATE_ARMED,
-            nav_state=VehicleStatus.NAVIGATION_STATE_OFFBOARD,
+            nav_state=(
+                VehicleStatus.NAVIGATION_STATE_OFFBOARD
+                if starts_in_offboard
+                else VehicleStatus.NAVIGATION_STATE_AUTO_LOITER
+            ),
             vehicle_type=VehicleStatus.VEHICLE_TYPE_ROTARY_WING,
         )
         self.land = VehicleLandDetected(landed=False)
+        self.battery = BatteryStatus(connected=True, remaining=0.9)
+        self.global_position = VehicleGlobalPosition(
+            lat_lon_valid=True, alt_valid=True, eph=0.2, epv=0.4
+        )
+        self.start_monotonic_ns: int = time.monotonic_ns()
         self.publish_position = True
         self.publish_status = True
         self.publish_land = True
+        self.publish_global = True
+        self.publish_battery = True
         self.acknowledge_commands = True
+        self.acknowledge_orbit = True
         self.acknowledgement_target = 255
         self.advance_timestamps = True
         qos = QoSProfile(
@@ -443,14 +492,32 @@ class Px4Source:
         self.land_publisher = harness.node.create_publisher(
             VehicleLandDetected, f'{PX4_PREFIX}/out/vehicle_land_detected', qos
         )
+        self.global_publisher = harness.node.create_publisher(
+            VehicleGlobalPosition, f'{PX4_PREFIX}/out/vehicle_global_position', qos
+        )
+        self.battery_publisher = harness.node.create_publisher(
+            BatteryStatus, f'{PX4_PREFIX}/out/battery_status_v1', qos
+        )
         self.acknowledgement_publisher = harness.node.create_publisher(
             VehicleCommandAck, f'{PX4_PREFIX}/out/vehicle_command_ack', qos
+        )
+        setpoint_qos = QoSProfile(
+            depth=10,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        self.heartbeat_subscription = harness.node.create_subscription(
+            OffboardControlMode,
+            f'{PX4_PREFIX}/in/offboard_control_mode',
+            self.heartbeat,
+            setpoint_qos,
+            callback_group=harness.group,
         )
         self.setpoint_subscription = harness.node.create_subscription(
             TrajectorySetpoint,
             f'{PX4_PREFIX}/in/trajectory_setpoint',
             self.setpoint,
-            qos,
+            setpoint_qos,
             callback_group=harness.group,
         )
         self.command_subscription = harness.node.create_subscription(
@@ -473,14 +540,36 @@ class Px4Source:
         """Allow independent stream loss, stale sample replay, and estimator resets."""
         with self.harness.lock:
             if self.advance_timestamps:
-                self.local.timestamp += 20_000
-                self.local.timestamp_sample = self.local.timestamp
+                timestamp_us: int = (time.monotonic_ns() - self.start_monotonic_ns) // 1000
+                self.local.timestamp = timestamp_us
+                self.local.timestamp_sample = timestamp_us
+                self.status.timestamp = timestamp_us
+                self.land.timestamp = timestamp_us
+                self.battery.timestamp = timestamp_us
+                self.global_position.timestamp = timestamp_us
+                self.global_position.timestamp_sample = timestamp_us
             if self.publish_position:
                 self.position_publisher.publish(self.local)
             if self.publish_status:
                 self.status_publisher.publish(self.status)
             if self.publish_land:
                 self.land_publisher.publish(self.land)
+            if self.publish_global:
+                position: GeographicOrigin = enu_to_geographic(
+                    self.local.y, self.local.x, -self.local.z, GeographicOrigin(47.0, 8.0, 500.0)
+                )
+                self.global_position.lat = position.latitude_deg
+                self.global_position.lon = position.longitude_deg
+                self.global_position.alt = position.altitude_amsl_m
+                self.global_publisher.publish(self.global_position)
+            if self.publish_battery:
+                self.battery_publisher.publish(self.battery)
+
+    def heartbeat(self, message: OffboardControlMode) -> None:
+        """Record actual heartbeat delivery independently of the position target."""
+        with self.harness.lock:
+            self.harness.heartbeats.append(copy.deepcopy(message))
+            self.harness.record('px4_heartbeat', message)
 
     def setpoint(self, message: TrajectorySetpoint) -> None:
         """Retain the actual float32 command emitted at the PX4 boundary."""
@@ -499,7 +588,9 @@ class Px4Source:
         with self.harness.lock:
             self.harness.commands.append(copy.deepcopy(message))
             self.harness.record('px4_command', message)
-            if not self.acknowledge_commands:
+            if not self.acknowledge_commands or (
+                message.command == VehicleCommand.VEHICLE_CMD_DO_ORBIT and not self.acknowledge_orbit
+            ):
                 return
             self.acknowledgement_publisher.publish(
                 VehicleCommandAck(
@@ -521,6 +612,9 @@ class Px4Source:
                     if message.param1 == 1.0
                     else VehicleStatus.ARMING_STATE_DISARMED
                 )
+            elif message.command == VehicleCommand.VEHICLE_CMD_NAV_LAND:
+                self.status.nav_state = VehicleStatus.NAVIGATION_STATE_AUTO_LAND
+                self.land.landed = True
             elif message.command == VehicleCommand.VEHICLE_CMD_DO_ORBIT:
                 self.status.nav_state = VehicleStatus.NAVIGATION_STATE_ORBIT
 
@@ -539,6 +633,9 @@ class ControlledAction:
         self.success = True
         self.status = 'succeed'
         self.completed_waypoints = 1
+        self.active_goal: ServerGoalHandle | None = None
+        self.completed_revolutions = 0.0
+        self.landed = False
         self.received: list[Goal] = []
         self.cancellations = 0
         self.started = threading.Event()
@@ -567,19 +664,38 @@ class ControlledAction:
         self.cancellations += 1
         return CancelResponse.REJECT if self.ignore_cancel else CancelResponse.ACCEPT
 
+    def publish_mission_feedback(self, current_waypoint: int, completed_waypoints: int) -> None:
+        """Send a chosen feedback count after the synthetic child has started."""
+        if self.active_goal is None:
+            message = 'Synthetic native child is unavailable for feedback'
+            raise RuntimeError(message)
+        feedback = FlyMission.Feedback(
+            current_waypoint=current_waypoint, completed_waypoints=completed_waypoints
+        )
+        self.active_goal.publish_feedback(feedback)
+        self.harness.record('child_feedback', feedback)
+
     def execute(self, handle: ServerGoalHandle) -> Result:
         """Return an independently chosen ROS status and application success field."""
+        self.active_goal = handle
         self.started.set()
         while self.hold and not self.release.is_set() and not self.harness.stopping.is_set():
             if handle.is_cancel_requested and not self.ignore_cancel:
                 handle.canceled()
-                return self.action_type.Result(success=False, message='Synthetic Hold confirmed')
+                result: Result = self.action_type.Result(
+                    success=False, message='Synthetic Hold confirmed'
+                )
+                if isinstance(result, FlyMission.Result):
+                    result.completed_waypoints = self.completed_waypoints
+                return result
             time.sleep(POLL_INTERVAL_SEC)
-        result: Result = self.action_type.Result(
-            success=self.success, message='Injected child result'
-        )
+        result = self.action_type.Result(success=self.success, message='Injected child result')
         if isinstance(result, FlyMission.Result):
             result.completed_waypoints = self.completed_waypoints
+        if isinstance(result, OrbitPoint.Result):
+            result.completed_revolutions = self.completed_revolutions
+        if isinstance(result, Land.Result):
+            result.landed = self.landed
         if self.status == 'abort' or self.harness.stopping.is_set():
             handle.abort()
         else:

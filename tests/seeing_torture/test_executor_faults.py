@@ -8,8 +8,6 @@ import unittest
 
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import Point
-from harness import ControlledAction, Harness, navigation_goal, resolve, resolve_batch, wait_for
-
 from swarm_interfaces.action import (
     ExecuteFlightPlan,
     ExecuteWaypointMission,
@@ -21,6 +19,16 @@ from swarm_interfaces.action import (
 )
 from swarm_interfaces.msg import GeographicPosition
 from swarm_interfaces.srv import PlanFlight
+
+from harness import (
+    ControlledAction,
+    Harness,
+    StateSource,
+    navigation_goal,
+    resolve,
+    resolve_batch,
+    wait_for,
+)
 
 
 def waypoint_goal() -> ExecuteWaypointMission.Goal:
@@ -38,6 +46,30 @@ def waypoint_goal() -> ExecuteWaypointMission.Goal:
             )
         ],
     )
+
+
+def orbit_tail_goal() -> ExecuteWaypointMission.Goal:
+    """Request a native route followed by one revolution and landing."""
+    goal = waypoint_goal()
+    goal.orbit_after_waypoints = True
+    goal.orbit_center_geographic = goal.waypoint_positions[0]
+    goal.orbit_radius_m = 2.0
+    goal.orbit_tangential_speed_mps = 1.0
+    goal.orbit_revolutions = 1.0
+    goal.orbit_timeout_sec = 2.0
+    goal.land_after_waypoints = True
+    return goal
+
+
+def publish_mission_phase(source: StateSource, *, holding: bool, offboard: bool) -> None:
+    """Publish native Hold, Offboard hold, or an unarmed landing terminal phase."""
+    with source.harness.lock:
+        source.state.armed = holding or offboard
+        source.state.landed = not source.state.armed
+        source.state.holding = holding
+        source.state.offboard = offboard
+        publications = source.publications
+    wait_for(lambda: source.publications > publications)
 
 
 class ExecutorFaults(unittest.TestCase):
@@ -153,20 +185,52 @@ class ExecutorFaults(unittest.TestCase):
         self.assertGreaterEqual(backend.cancellations, 1)
 
     def test_telemetry_loss_during_child_prevents_success(self) -> None:
-        """The execution boundary must not report success with expired vehicle state."""
+        """A child cannot report public success after losing telemetry and refusing cancellation."""
         backend = ControlledAction(self.harness, NavigateTo, 'navigate_to')
         backend.hold = True
+        backend.ignore_cancel = True
         source = self.harness.mission_execution(airborne=True)
         client = self.harness.client(NavigateTo, 'mission_execution/navigate_to')
         handle = self.harness.send(client, navigation_goal())
         wait_for(backend.started.is_set)
+        result_future = handle.get_result_async()
         source.enabled = False
-        time.sleep(0.5)
+        wait_for(lambda: backend.cancellations == 1)
+        self.assertFalse(result_future.done(), 'Parent must wait for a child terminal result')
+        source.enabled = True
+        publications = source.publications
+        wait_for(lambda: source.publications > publications)
         backend.release.set()
         result = self.harness.result(handle)
-        self.assertFalse(
-            result.result.success, 'run_child_action checked state only before dispatch'
-        )
+        self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assertFalse(result.result.success)
+        self.assertIn('telemetry became stale', result.result.message)
+        self.assertEqual(backend.cancellations, 1)
+        recovered = self.harness.send(client, navigation_goal())
+        self.assertTrue(recovered.accepted)
+        self.assertTrue(self.harness.result(recovered).result.success)
+
+    def test_native_child_keeps_global_route_across_local_reset(self) -> None:
+        """A local estimator reset leaves an active geographic route valid."""
+        backend = ControlledAction(self.harness, FlyMission, 'fly_mission')
+        backend.hold = True
+        source = self.harness.mission_execution()
+        client = self.harness.client(ExecuteWaypointMission, 'execute_waypoint_mission')
+        handle = self.harness.send(client, waypoint_goal())
+        wait_for(backend.started.is_set)
+        with self.harness.lock:
+            source.state.position_valid = False
+            source.state.local_frame_revision += 1
+            source.state.armed = True
+            source.state.landed = False
+            source.state.holding = True
+            publications = source.publications
+        wait_for(lambda: source.publications > publications)
+        backend.release.set()
+        result = self.harness.result(handle)
+        self.assertEqual(result.status, GoalStatus.STATUS_SUCCEEDED)
+        self.assertTrue(result.result.success, result.result.message)
+        self.assertEqual(backend.cancellations, 0)
 
     def test_invalid_orbit_is_rejected_before_takeoff_dispatch(self) -> None:
         """A downstream-invalid orbit must fail preflight before uploading a takeoff route."""
@@ -191,27 +255,178 @@ class ExecutorFaults(unittest.TestCase):
             'Executor dispatched takeoff before validating the orbit radius limit',
         )
 
-    def test_incomplete_child_route_cannot_report_mission_success(self) -> None:
-        """A one-waypoint mission requires one completed waypoint in the child result."""
+    def test_native_child_incomplete_route_blocks_orbit_and_landing(self) -> None:
+        """A one-waypoint route requires one completed waypoint on success."""
         backend = ControlledAction(self.harness, FlyMission, 'fly_mission')
+        backend.hold = True
         backend.completed_waypoints = 0
-        self.harness.mission_execution()
+        orbit = ControlledAction(self.harness, OrbitPoint, 'orbit_point')
+        land = ControlledAction(self.harness, Land, 'land')
+        source = self.harness.mission_execution()
         client = self.harness.client(ExecuteWaypointMission, 'execute_waypoint_mission')
-        handle = self.harness.send(client, waypoint_goal())
+        handle = self.harness.send(client, orbit_tail_goal())
+        wait_for(backend.started.is_set)
+        publish_mission_phase(source, holding=True, offboard=False)
+        backend.release.set()
         result = self.harness.result(handle)
-        self.assertFalse(
-            result.result.success, 'Succeeded after child reported zero of one waypoints'
-        )
+        self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assertFalse(result.result.success)
+        self.assertEqual(result.result.completed_waypoints, 0)
+        self.assertIn('completed 0/1', result.result.message)
+        self.assertEqual(orbit.received, [])
+        self.assertEqual(land.received, [])
 
-    def test_impossible_child_progress_cannot_report_mission_success(self) -> None:
-        """A child cannot complete more waypoints than the uploaded route contains."""
+    def test_native_child_impossible_result_preserves_verified_count(self) -> None:
+        """An excessive result cannot replace the last in-range feedback count."""
         backend = ControlledAction(self.harness, FlyMission, 'fly_mission')
+        backend.hold = True
         backend.completed_waypoints = 0xFFFFFFFF
+        source = self.harness.mission_execution()
+        client = self.harness.client(ExecuteWaypointMission, 'execute_waypoint_mission')
+        goal = waypoint_goal()
+        goal.waypoint_positions = goal.waypoint_positions * 2
+        handle = self.harness.send(client, goal)
+        wait_for(backend.started.is_set)
+        publish_mission_phase(source, holding=True, offboard=False)
+        backend.publish_mission_feedback(current_waypoint=2, completed_waypoints=1)
+        wait_for(lambda: bool(self.harness.public_feedback))
+        backend.release.set()
+        result = self.harness.result(handle)
+        self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assertFalse(result.result.success)
+        self.assertEqual(result.result.completed_waypoints, 1)
+        self.assertIn('4294967295/2', result.result.message)
+
+    def test_native_child_regressing_feedback_latches_failure(self) -> None:
+        """Even an exact result cannot clear invalid feedback or start the orbit."""
+        backend = ControlledAction(self.harness, FlyMission, 'fly_mission')
+        backend.hold = True
+        backend.ignore_cancel = True
+        backend.completed_waypoints = 2
+        orbit = ControlledAction(self.harness, OrbitPoint, 'orbit_point')
+        source = self.harness.mission_execution()
+        client = self.harness.client(ExecuteWaypointMission, 'execute_waypoint_mission')
+        goal = orbit_tail_goal()
+        goal.waypoint_positions = goal.waypoint_positions * 2
+        handle = self.harness.send(client, goal)
+        wait_for(backend.started.is_set)
+        publish_mission_phase(source, holding=True, offboard=False)
+        backend.publish_mission_feedback(current_waypoint=2, completed_waypoints=1)
+        wait_for(lambda: bool(self.harness.public_feedback))
+        backend.publish_mission_feedback(current_waypoint=1, completed_waypoints=0)
+        wait_for(lambda: backend.cancellations == 1)
+        backend.release.set()
+        result = self.harness.result(handle)
+        self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assertFalse(result.result.success)
+        self.assertEqual(result.result.completed_waypoints, 1)
+        self.assertIn('Invalid native mission feedback', result.result.message)
+        self.assertEqual(len(self.harness.public_feedback), 1)
+        self.assertEqual(orbit.received, [])
+
+    def test_native_child_conflicting_status_preserves_verified_count(self) -> None:
+        """A successful payload with an aborted status cannot advance the count."""
+        backend = ControlledAction(self.harness, FlyMission, 'fly_mission')
+        backend.status = 'abort'
         self.harness.mission_execution()
         client = self.harness.client(ExecuteWaypointMission, 'execute_waypoint_mission')
         handle = self.harness.send(client, waypoint_goal())
         result = self.harness.result(handle)
-        self.assertFalse(result.result.success, 'Unvalidated UINT32_MAX progress became success')
+        self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assertFalse(result.result.success)
+        self.assertEqual(result.result.completed_waypoints, 0)
+        self.assertIn('ROS status conflicts', result.result.message)
+
+    def test_native_child_exact_count_requires_native_hold_for_orbit(self) -> None:
+        """An airborne Offboard report cannot authorize the native Hold handoff."""
+        backend = ControlledAction(self.harness, FlyMission, 'fly_mission')
+        backend.hold = True
+        orbit = ControlledAction(self.harness, OrbitPoint, 'orbit_point')
+        source = self.harness.mission_execution()
+        client = self.harness.client(ExecuteWaypointMission, 'execute_waypoint_mission')
+        handle = self.harness.send(client, orbit_tail_goal())
+        wait_for(backend.started.is_set)
+        publish_mission_phase(source, holding=False, offboard=True)
+        backend.release.set()
+        result = self.harness.result(handle)
+        self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assertFalse(result.result.success)
+        self.assertEqual(result.result.completed_waypoints, 1)
+        self.assertIn('did not confirm native Hold', result.result.message)
+        self.assertEqual(orbit.received, [])
+
+    def test_native_child_landing_requires_landed_and_disarmed_state(self) -> None:
+        """An exact native landing result requires observed touchdown and disarming."""
+        backend = ControlledAction(self.harness, FlyMission, 'fly_mission')
+        backend.hold = True
+        source = self.harness.mission_execution()
+        client = self.harness.client(ExecuteWaypointMission, 'execute_waypoint_mission')
+        goal = waypoint_goal()
+        goal.land_after_waypoints = True
+        handle = self.harness.send(client, goal)
+        wait_for(backend.started.is_set)
+        publish_mission_phase(source, holding=True, offboard=False)
+        backend.release.set()
+        result = self.harness.result(handle)
+        self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assertFalse(result.result.success)
+        self.assertEqual(result.result.completed_waypoints, 1)
+        self.assertIn('did not confirm native landing and disarm', result.result.message)
+
+    def test_native_child_takeoff_only_handoff_accepts_zero_waypoints(self) -> None:
+        """Takeoff-only accepts zero with confirmed Hold, orbit, and landing evidence."""
+        backend = ControlledAction(self.harness, FlyMission, 'fly_mission')
+        backend.hold = True
+        backend.completed_waypoints = 0
+        orbit = ControlledAction(self.harness, OrbitPoint, 'orbit_point')
+        orbit.hold = True
+        orbit.completed_revolutions = 1.0
+        land = ControlledAction(self.harness, Land, 'land')
+        land.hold = True
+        land.landed = True
+        source = self.harness.mission_execution()
+        client = self.harness.client(ExecuteWaypointMission, 'execute_waypoint_mission')
+        goal = orbit_tail_goal()
+        goal.waypoint_positions = []
+        handle = self.harness.send(client, goal)
+        wait_for(backend.started.is_set)
+        publish_mission_phase(source, holding=True, offboard=False)
+        backend.release.set()
+        wait_for(orbit.started.is_set)
+        publish_mission_phase(source, holding=False, offboard=True)
+        orbit.release.set()
+        wait_for(land.started.is_set)
+        publish_mission_phase(source, holding=False, offboard=False)
+        land.release.set()
+        result = self.harness.result(handle)
+        self.assertEqual(result.status, GoalStatus.STATUS_SUCCEEDED)
+        self.assertTrue(result.result.success, result.result.message)
+        self.assertEqual(result.result.completed_waypoints, 0)
+        self.assertTrue(result.result.orbit_completed)
+
+    def test_native_child_orbit_result_must_show_completion_before_landing(self) -> None:
+        """An incomplete orbit cannot authorize the dependent landing stage."""
+        backend = ControlledAction(self.harness, FlyMission, 'fly_mission')
+        backend.hold = True
+        orbit = ControlledAction(self.harness, OrbitPoint, 'orbit_point')
+        orbit.hold = True
+        land = ControlledAction(self.harness, Land, 'land')
+        source = self.harness.mission_execution()
+        client = self.harness.client(ExecuteWaypointMission, 'execute_waypoint_mission')
+        handle = self.harness.send(client, orbit_tail_goal())
+        wait_for(backend.started.is_set)
+        publish_mission_phase(source, holding=True, offboard=False)
+        backend.release.set()
+        wait_for(orbit.started.is_set)
+        publish_mission_phase(source, holding=False, offboard=True)
+        orbit.release.set()
+        result = self.harness.result(handle)
+        self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assertFalse(result.result.success)
+        self.assertFalse(result.result.orbit_completed)
+        self.assertEqual(result.result.completed_waypoints, 1)
+        self.assertIn('did not confirm the requested revolutions', result.result.message)
+        self.assertEqual(land.received, [])
 
     def test_planner_out_of_bounds_response_never_dispatches(self) -> None:
         """A compromised planner cannot bypass the executor's geographic envelope."""

@@ -1,6 +1,8 @@
 # mission_planner
 
-`mission_planner` compiles high-level JSON flight intent into bounded geographic destinations for one vehicle. It creates no flight-action clients. `mission_execution` accepts JSON through `mission_execution/execute_flight_plan`, captures fresh vehicle state, calls `mission_planner/plan_flight`, validates the response, and dispatches an uploaded takeoff/waypoint/landing route through `vehicle_control`. Circle plans retain a finite-orbit child after uploaded takeoff.
+`mission_planner` compiles high-level JSON flight intent into bounded geographic destinations for one vehicle. It creates no flight-action clients. `mission_execution` accepts JSON through `mission_execution/execute_flight_plan`, captures fresh vehicle state, calls `mission_planner/plan_flight`, validates the response, and dispatches an uploaded takeoff/waypoint/landing route through `vehicle_control`. Circle plans retain a finite-orbit child after uploaded takeoff and require the experimental `offboard_simulation` flight capability profile in controlled simulation.
+
+The standalone planner handles SIGINT and SIGTERM on the main thread. It exits the executor loop before removing the node, shutting down the executor, and invalidating its ROS context. Startup and executor errors propagate as process failures.
 
 ## Submit a file
 
@@ -91,6 +93,6 @@ The parser, lawnmower geometry, CLI behavior, legacy example, and focused tests 
 
 Fleet assignments are explicit. Automatic area partitioning, fleet broadcast, synchronized starts, inter-vehicle collision avoidance, peer health, allocation, and interrupted-route replanning are unimplemented. Sending overlapping geographic routes to several IDs does not provide separation. The [JSON execution flow](../../docs/architecture/JSON-FLIGHT-PLANS.md) describes the planning/execution boundary and fleet limits.
 
-All submitted plans, including relative routes and lawnmower paths, now require a valid geographic reference and a MAVLink mission connection. PX4 executes uploaded waypoints in Mission mode. See the [onboard mission setup and behavior](../../docs/architecture/PX4-ONBOARD-MISSIONS.md).
+The planning service requires the captured local position and fused WGS84/AMSL estimate in the selected aircraft's frame. Body-relative input also requires the captured yaw. Version 1 local ENU plans require a valid estimator geographic reference. Version 2 shared ENU plans use their explicit site `origin`. Flight execution requires a MAVLink mission connection. PX4 executes uploaded waypoints in Mission mode. [Onboard mission setup and behavior](../../docs/architecture/PX4-ONBOARD-MISSIONS.md)
 
 The [coordinate guide](../../docs/architecture/COORDINATES.md) documents navigation commands, GPS/heading accuracy limits, shared frames, and research sources. The supported platform has no vision or obstacle sensing.

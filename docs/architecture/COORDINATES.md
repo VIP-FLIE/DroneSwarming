@@ -27,15 +27,17 @@ The planner returns geographic waypoint and orbit destinations. Mission executio
 
 Takeoff remains a vertical climb in meters from the captured start. Vehicle control checks the captured geographic start against current telemetry before upload and before arming. Movement beyond 1 meter invalidates the start conditions. A local-frame revision change alone does not invalidate a geographic mission. Uploaded destinations and geographic distance feedback remain anchored to their physical locations after a local-frame reset.
 
-An optional finite-orbit tail retains its geographic center until the handoff. The executor projects it into the current local frame immediately before dispatching `OrbitPoint`. The local orbit rejects a subsequent reference change. Standalone geographic navigation projects its target at the vehicle-control boundary and aborts into a current-position hold if the estimator frame resets during execution. Submit a new navigation request after telemetry is usable.
+An optional finite-orbit tail retains its geographic center until the handoff. The executor projects it into the current local frame immediately before dispatching `OrbitPoint`. The local orbit rejects a subsequent reference change. Standalone geographic navigation projects its target at the vehicle-control boundary. An estimator reset invalidates the target and ends Offboard publication. New navigation requires fresh telemetry and native Hold or an active application-owned hold.
 
-Position and status freshness use `telemetry_timeout_sec`, default 1 second. Land-state freshness allows at least 2 seconds because PX4 republishes unchanged land detection once per second. The additional land-state window does not extend position or status freshness.
+The fused PX4 estimate supplies the current WGS84 latitude and longitude, AMSL altitude, and horizontal and vertical position uncertainty. Read it only when `VehicleState.global_position_valid` is true. `global_reference_valid` separately gates the estimator-origin reference fields.
 
-`VehicleState.global_position_valid` gates the current `geographic_position`. `global_reference_valid` separately gates the estimator-origin reference fields. Local positions from two vehicles are not directly comparable. Use a shared geographic anchor before calculating inter-vehicle distances or shared geometry. A ROS namespace does not establish a coordinate transform.
+Telemetry frame `uav_1/local_enu` identifies the position, velocity, and yaw for ROS namespace `/uav_1`. The root frame ID is `local_enu`. The namespace-free `local_enu` in existing action goals selects the receiving aircraft's active estimator frame. Each local target is valid for its connection epoch and local-frame revision. A heading reset changes its own revision. It leaves previously resolved WGS84/AMSL destinations fixed.
+
+Project geographic positions through one explicit site anchor before calculating peer distances or shared geometry. The `origin` in a shared-ENU JSON assignment supplies that anchor. The ROS frame IDs identify distinct estimator origins. [Telemetry streams and epochs](../../src/vehicle_control/README.md#telemetry-streams-and-epochs)
 
 ## Navigation commands
 
-Build and source the entire workspace after changing ROS interfaces. Launch the controlled simulation with flight commands enabled using the root guide. Standalone navigation requires an armed, airborne vehicle in Offboard or native Hold. Takeoff and navigation are separate commands:
+Build and source the entire workspace after changing ROS interfaces. Launch a controlled simulation with `enable_flight_commands:=true` and `flight_capability_profile:=offboard_simulation`. Standalone navigation requires an armed, airborne vehicle in application-owned Offboard hold or native Hold. The application-owned hold expires after 2 seconds. Takeoff and navigation are separate commands:
 
 ```bash
 ros2 action send_goal /mission_execution/takeoff swarm_interfaces/action/Takeoff \
@@ -72,7 +74,7 @@ JSON examples include [relative ENU](../../src/mission_planner/examples/relative
 
 ## Navigation cancellation
 
-Navigation cancellation confirms position within the configured default tolerance and horizontal and vertical speeds at most 0.3 m/s for 0.5 seconds. Braking can move the vehicle beyond the position where cancellation was requested. The action reports canceled after hold confirmation, with a 12-second confirmation deadline. It reports aborted if hold is unconfirmed, telemetry is invalid, the local frame changes, or PX4 selects another mode. The current Offboard stream continues while the action confirms hold; the application does not override an operator-selected mode during cancellation.
+Navigation cancellation confirms position within the configured default tolerance and horizontal and vertical speeds at most 0.3 m/s for 0.5 seconds. Braking can move the vehicle beyond the position where cancellation was requested. The action reports canceled after hold confirmation, with a 12-second confirmation deadline. It reports aborted if hold is unconfirmed, telemetry is invalid, the local frame changes, or PX4 selects another mode. The Offboard stream continues while authority remains valid during hold confirmation. The confirmed hold expires after 2 seconds. A takeover revokes publication.
 
 ## Localization and sensing limits
 

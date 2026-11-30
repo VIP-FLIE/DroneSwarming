@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -17,6 +18,7 @@
 #include <swarm_interfaces/action/execute_waypoint_mission.hpp>
 #include <swarm_interfaces/action/execute_flight_plan.hpp>
 #include <swarm_interfaces/action/fly_mission.hpp>
+#include <swarm_interfaces/flight_capabilities.hpp>
 #include <swarm_interfaces/action/follow_trajectory.hpp>
 #include <swarm_interfaces/action/land.hpp>
 #include <swarm_interfaces/action/navigate_to.hpp>
@@ -44,19 +46,31 @@ private:
   using FlightPlanHandle = rclcpp_action::ServerGoalHandle<FlightPlan>;
   using PlanFlight = swarm_interfaces::srv::PlanFlight;
 
+  enum class ChildOperation {Takeoff, LocalFlight, Orbit, NativeMission, Landing};
+  enum class MissionHandoff {NativeHold, OffboardHold, Landed};
+
   /// Reserves one command or schedules landing ahead of the interrupted command.
-  bool reserve_command(bool is_goal_valid, bool is_landing = false);
+  bool reserve_command(
+    bool is_goal_valid, bool is_landing = false, bool requires_simulation_profile = false);
   /// Reports shutdown or a pending landing that interrupts ordinary flight work.
   bool command_is_interrupted();
+  /// Checks transport freshness and frame identity with the state mutex held.
+  bool has_fresh_state() const;
   /// Returns a diagnostic when state cannot support the selected operation.
   std::string state_error(bool is_takeoff, bool is_landing, bool requires_yaw);
-  /// Captures one finite position after waiting for fresh application telemetry.
+  /// Checks the state required during child execution in its original connection epoch.
+  std::string active_state_error(
+    ChildOperation operation, std::uint64_t connection_epoch, bool requires_yaw = false);
+  /// Captures fresh state in the original epoch when it confirms the requested phase.
+  std::optional<swarm_interfaces::msg::VehicleState> mission_handoff_state(
+    MissionHandoff phase, std::uint64_t connection_epoch, bool requires_local_position = false);
+  /// Captures fresh local and fused geographic positions for one mission start.
   swarm_interfaces::msg::VehicleState starting_state(
     const std::function<bool()> & is_interrupted);
   /// Rejects a changed local coordinate frame while executing translated instructions.
   std::string frame_error(const swarm_interfaces::msg::VehicleState & captured_state);
-  /// Reports loss of the geographic estimate without coupling targets to local resets.
-  std::string global_state_error();
+  /// Checks the fused estimate and captured connection epoch across local resets.
+  std::string global_state_error(std::uint64_t connection_epoch);
   /// Sends JSON to the planning service and executes its validated selected assignment.
   void execute_flight_plan(const std::shared_ptr<FlightPlanHandle> & goal_handle);
   /// Creates a public operation endpoint with shared command admission.
@@ -81,6 +95,7 @@ private:
     const std::shared_ptr<const Mission::Goal> & goal,
     const std::optional<swarm_interfaces::msg::VehicleState> & captured_state = std::nullopt);
 
+  swarm_interfaces::FlightCapabilities flight_capabilities_;
   double telemetry_timeout_sec_{1.0};
   double starting_position_timeout_sec_{10.0};
   double action_server_timeout_sec_{10.0};
@@ -89,6 +104,7 @@ private:
   double maximum_plan_altitude_m_{30.0};
   double maximum_plan_distance_m_{100.0};
   std::string vehicle_id_;
+  std::string local_frame_id_;
   bool command_active_{false};
   bool landing_pending_{false};
   std::atomic<bool> stopping_{false};

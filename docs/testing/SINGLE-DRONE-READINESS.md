@@ -64,7 +64,7 @@ P0 items block G1 wherever the affected behavior is reachable. P1 items block G2
 
 ### R1. Make setpoint publication depend on acquired control ownership. P0
 
-**Confirmed defect.** In [`publish_control_setpoint`](../../src/vehicle_control/src/vehicle_control_node.cpp), publication is enabled by `stream_requested_ || (telemetry.offboard && !landed_and_disarmed)`. The timer does not check `enable_flight_commands_`. An airborne Offboard sample can trigger publication after startup without an accepted operation. The initial target is the local origin. Blind and seeing tests observed this behavior.
+**Historical defect.** In [`publish_control_setpoint`](../../src/vehicle_control/src/vehicle_control_node.cpp), publication is enabled by `stream_requested_ || (telemetry.offboard && !landed_and_disarmed)`. The timer does not check `enable_flight_commands_`. An airborne Offboard sample can trigger publication after startup without an accepted operation. The initial target is the local origin. Blind and seeing tests observed this behavior.
 
 - Require flight enablement, explicit application ownership, and an initialized target before any flight-control publication.
 - Define ownership states for idle, Offboard prestream, active operation, retained hold, native mission, landing, and released control. An enum and checked transitions can implement this without adding a framework.
@@ -72,6 +72,8 @@ P0 items block G1 wherever the affected behavior is reachable. P1 items block G2
 - On startup or restart, require explicit reconciliation with the operator and current PX4 mode. Do not infer permission to command from observing Offboard mode.
 - Define what happens when ownership loses fresh telemetry. Continuing a heartbeat must represent a controller that can still satisfy its control contract.
 - Mark startup-only safety parameters read-only, or implement validated changes to effective control state. The controller copies `enable_flight_commands` into a member at startup and has no parameter-update callback. A successful ROS parameter update must not appear to disable an active controller while its effective enablement remains unchanged.
+
+**Checkpoint implementation.** The native profile excludes Offboard operations at both action servers. The simulation profile requires an admitted operation, applicable fresh telemetry, current frame and epoch, and a bounded target before publication. Confirmed local holds have a 2-second expiry pending supervisor renewal. Synthetic regression coverage exercises disabled and enabled idle, a valid native-Hold handoff, estimator reset, status and position loss, mode takeover, and expiry. SITL and supervisor-loss qualification remain pending.
 
 **Completion evidence:** zero commands, `OffboardControlMode`, and setpoints in disabled mode under every synthetic PX4 state; zero unsolicited output after restart in airborne Offboard; no origin target; positive takeoff and retained-hold controls still pass. Verify the corrected behavior in SITL with process and agent restarts.
 
@@ -209,7 +211,7 @@ Verify actual endpoint QoS, versioned topic names, source timestamps, and reconn
 - Keep ROS callbacks bounded and long-running work on workers. Measure overload before changing executors or introducing more threads.
 - For retained timed trajectories, assess whether smoother position targets and correctly modeled feedforward are required. Adding velocity to `TrajectorySetpoint` changes PX4 control behavior and requires a separate validated change.
 - Apply repository typing and documentation rules when touching code. `trajectory.cpp` contains deducible `auto` references despite the explicit-type rule, and several helper functions lack the required production-function comments. These are maintenance tasks after flight correctness fixes.
-- Move test-only package discovery into `if(BUILD_TESTING)` in the [vehicle-control build](../../src/vehicle_control/CMakeLists.txt) and [executor build](../../src/mission_execution/CMakeLists.txt). Both currently require `ament_cmake_gtest` even when testing is disabled, while their manifests declare it as a test dependency and the Pi setup excludes test dependencies. Verify a minimal native build and explicitly install test dependencies for qualification runs.
+- Build the [native deployment and qualification workspaces](../setup/HITL-PI-SETUP.md#build-the-deployment-workspace). The vehicle-control and executor packages discover GoogleTest directly only when testing is enabled. The Jazzy interface generator still requires GoogleTest support through its underlay. [Build verification](../implementation/09-pi-deployment-and-recovery.md#build-preparation-checkpoint)
 
 ## Required fault-test matrix
 
@@ -239,7 +241,7 @@ The repetition counts below are proposed project minima. They are not PX4 requir
 ### G0: supervised props-off integration
 
 - [ ] Assign hardware and software maintainers, pilot, and reviewer. Remove all propellers and record the bench power/arming procedure.
-- [ ] Build the reviewed commit on arm64 with pinned dependencies. Run applicable tests with testing enabled; the current Pi guide's `-DBUILD_TESTING=OFF` command alone does not provide test evidence.
+- [ ] Build the reviewed commit on arm64 with pinned dependencies. Run the [qualification build and tests](../setup/HITL-PI-SETUP.md#build-and-test-the-qualification-workspace) and keep their results with the deployment build record.
 - [ ] Verify supply voltage/current margin, wiring retention, serial permissions, cooling, storage, and logs. Pi power loss must not remove flight-controller power.
 - [ ] Document application namespace, `vehicle_id`, DDS prefix/key, PX4 system ID, MAVLink endpoint, and physical airframe identifier in one mapping.
 - [ ] Demonstrate that DDS telemetry and the MAVLink mission endpoint belong to that same physical controller. A command target ID does not authenticate the source of telemetry on a topic.

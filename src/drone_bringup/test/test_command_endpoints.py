@@ -9,11 +9,13 @@ import time
 import unittest
 
 import rclpy
+from rclpy.action import ActionClient
 from rclpy.action.graph import (
     get_action_client_names_and_types_by_node,
     get_action_server_names_and_types_by_node,
 )
 from rclpy.node import Node
+from swarm_interfaces.action import Takeoff
 
 
 class CommandEndpoints(unittest.TestCase):
@@ -112,6 +114,14 @@ class CommandEndpoints(unittest.TestCase):
                     get_action_client_names_and_types_by_node(node, 'mission_planner', namespace),
                     [],
                 )
+                for server in ('mission_execution', 'vehicle_control'):
+                    client = ActionClient(node, Takeoff, f'{namespace}/{server}/takeoff')
+                    self.assertTrue(client.wait_for_server(timeout_sec=2.0))
+                    pending = client.send_goal_async(Takeoff.Goal(altitude_m=3.0))
+                    rclpy.spin_until_future_complete(node, pending, timeout_sec=2.0)
+                    self.assertTrue(pending.done())
+                    self.assertFalse(pending.result().accepted)
+                    client.destroy()
             finally:
                 node.destroy_node()
                 rclpy.shutdown()

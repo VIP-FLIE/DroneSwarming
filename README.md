@@ -25,7 +25,7 @@ Callers use `/execute_waypoint_mission` or `/mission_execution/{takeoff,navigate
 
 Position actions leave yaw uncontrolled unless the caller requests `NavigateTo.look_at_target`, `FollowTrajectory.control_yaw`, or `OrbitPoint.face_center`. `vehicle_control` checks yaw telemetry and target error for requested yaw control. PX4 receives an unspecified yaw setpoint for ordinary Offboard position commands.
 
-Compiled missions use fixed WGS84 latitude/longitude and AMSL altitude. Planning and debugging use meters. Relative ENU and forward/left/up commands resolve once into geographic destinations. Estimator-local telemetry, trajectories, and orbit execution use `local_enu`: X east, Y north, Z up. The [coordinate guide](docs/architecture/COORDINATES.md) defines the frames, GPS navigation commands, sensing limits, and research basis. PX4 v1.17 local positions and trajectory setpoints use NED, so `vehicle_control` maps `(east, north, up)` to `(north, east, down)`. The PX4 topic prefix is the full path through `fmu`; `/fmu` addresses the default single-vehicle topics and `/uav_1/fmu` addresses a namespaced PX4 instance.
+Compiled missions use fixed WGS84 latitude/longitude and AMSL altitude. Planning and debugging use meters. Relative ENU and forward/left/up commands resolve once into geographic destinations. Estimator-local telemetry, trajectories, and orbit execution use ENU coordinates with X east, Y north, and Z up. Telemetry uses `<aircraft namespace>/local_enu` or `local_enu` in the root namespace. The [coordinate guide](docs/architecture/COORDINATES.md) defines the frames, GPS navigation commands, sensing limits, and research basis. PX4 v1.17 local positions and trajectory setpoints use NED, so `vehicle_control` maps `(east, north, up)` to `(north, east, down)`. The PX4 topic prefix is the full path through `fmu`; `/fmu` addresses the default single-vehicle topics and `/uav_1/fmu` addresses a namespaced PX4 instance.
 
 ## Container setup and build
 
@@ -56,7 +56,7 @@ colcon test
 colcon test-result --verbose
 ```
 
-The project Dockerfile builds PX4 and matching `px4_msgs` from v1.17.0. `drone_bringup` does not start PX4 or a simulator.
+The project Dockerfile builds PX4 and matching `px4_msgs` from v1.17.0. The [Pi build guide](docs/setup/HITL-PI-SETUP.md#build-the-deployment-workspace) gives separate deployment and qualification builds. `drone_bringup` does not start PX4 or a simulator.
 
 ## Optional: launch the application without flight commands
 
@@ -66,7 +66,7 @@ Use this when inspecting ROS topics without sending flight commands. Do not run 
 ./scripts/sim-shell ros2 launch drone_bringup single_vehicle.launch.py enable_flight_commands:=false
 ```
 
-The single-vehicle simulation uses the default PX4 topic prefix `/fmu`. Use a different `px4_topic_prefix` only when PX4 is configured to publish under that prefix. The application namespace, PX4 topic prefix, and MAVLink connection are independent settings. Uploaded missions require a valid global reference and a MAVLink link to the same `px4_system_id`. The default `mission_connection_url:=udpin://0.0.0.0:14540` listens to the first SITL vehicle. Give each vehicle a separate endpoint. See the [onboard mission migration](docs/architecture/PX4-ONBOARD-MISSIONS.md) for connection setup and changed cancellation behavior.
+The single-vehicle simulation uses the default PX4 topic prefix `/fmu`. Use a different `px4_topic_prefix` only when PX4 is configured to publish under that prefix. The application namespace, PX4 topic prefix, and MAVLink connection are independent settings. Uploaded missions require a valid fused WGS84/AMSL estimate and a MAVLink link to the same `px4_system_id`. The default `mission_connection_url:=udpin://0.0.0.0:14540` listens to the first SITL vehicle. Give each vehicle a separate endpoint. See the [onboard mission migration](docs/architecture/PX4-ONBOARD-MISSIONS.md) for connection setup and changed cancellation behavior.
 
 ## Simulation flight procedure
 
@@ -84,10 +84,10 @@ Run `./scripts/tmux-session` to build the workspace and open sourced container B
 four panes. Start the Agent and PX4 manually with `./scripts/xrce-agent` and `./scripts/px4-sitl` in
 their respective panes. Pane 3 accepts ROS 2 CLI commands and `./scripts/test-flights` commands.
 
-In pane 2, start the application with flight actions enabled for SITL:
+In pane 2, start the application with the native profile enabled for SITL:
 
 ```bash
-ros2 launch drone_bringup single_vehicle.launch.py enable_flight_commands:=true
+ros2 launch drone_bringup single_vehicle.launch.py enable_flight_commands:=true flight_capability_profile:=native
 ```
 
 In pane 3, check one vehicle-state message and confirm the mission action is available, then send the mission:
@@ -101,7 +101,7 @@ ros2 action send_goal /execute_waypoint_mission \
   --feedback
 ```
 
-The mission climbs 3 m, flies a 3 m square at 3 m relative to the position captured at mission start, then lands through an uploaded PX4 mission. Every waypoint offset uses the same captured geographic start. The mission executor sends fixed geographic destinations to `vehicle_control`, which encodes them directly into mission items. PX4 owns takeoff, waypoint progression, and landing; the Pi publishes no Offboard setpoint stream for this route.
+The native profile supports uploaded routes and native landing. Experimental standalone maneuvers require the `offboard_simulation` profile in controlled simulation. The mission climbs 3 m, flies a 3 m square at 3 m relative to the position captured at mission start, then lands through an uploaded PX4 mission. Every waypoint offset uses the same captured geographic start. The mission executor sends fixed geographic destinations to `vehicle_control`, which encodes them directly into mission items. PX4 owns takeoff, waypoint progression, and landing; the Pi publishes no Offboard setpoint stream for this route.
 
 Press `Ctrl-b`, then `d` to detach from tmux. Run `tmux attach-session -t drone-swarming` to return to the session.
 

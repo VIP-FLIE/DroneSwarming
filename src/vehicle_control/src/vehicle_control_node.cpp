@@ -20,12 +20,27 @@ namespace vehicle_control
 {
 namespace
 {
-/// Resolves a fixed geographic navigation target at the PX4 local-control boundary.
+constexpr double maximum_navigation_distance_m = 1000.0;
+constexpr double maximum_navigation_height_change_m = 120.0;
+
+/// Checks the position envelope relative to the current estimator-local position.
+bool is_navigation_target_in_bounds(const Position & target, const VehicleTelemetry & telemetry)
+{
+  return telemetry.position_valid &&
+    std::hypot(target[0] - telemetry.position_enu[0], target[1] - telemetry.position_enu[1]) <=
+    maximum_navigation_distance_m + swarm_geometry::projection_tolerance_m &&
+    std::abs(target[2] - telemetry.position_enu[2]) <=
+    maximum_navigation_height_change_m + swarm_geometry::projection_tolerance_m;
+}
+
+/// Resolves a bounded local or geographic navigation target at the PX4 boundary.
 std::optional<swarm_interfaces::action::NavigateTo::Goal> local_navigation_goal(
   const swarm_interfaces::action::NavigateTo::Goal & goal, const VehicleTelemetry & telemetry)
 {
   if (goal.frame_id == "local_enu") {
-    return goal;
+    const Position target{goal.target_position.x, goal.target_position.y, goal.target_position.z};
+    return is_navigation_target_in_bounds(target, telemetry) ?
+      std::optional<swarm_interfaces::action::NavigateTo::Goal>(goal) : std::nullopt;
   }
   if (goal.frame_id != "wgs84" || !telemetry.geographic_position ||
     !telemetry.position_valid || !telemetry.xy_global || !telemetry.z_global)
@@ -36,15 +51,7 @@ std::optional<swarm_interfaces::action::NavigateTo::Goal> local_navigation_goal(
     telemetry.reference_longitude_deg, telemetry.reference_altitude_amsl_m};
   const std::optional<Position> target = global_to_enu(
     swarm_geometry::from_message(goal.geographic_target), reference);
-  if (!target) {
-    return std::nullopt;
-  }
-  constexpr double maximum_navigation_distance_m = 1000.0;
-  constexpr double maximum_navigation_height_change_m = 120.0;
-  if (std::hypot((*target)[0] - telemetry.position_enu[0],
-    (*target)[1] - telemetry.position_enu[1]) > maximum_navigation_distance_m + swarm_geometry::projection_tolerance_m ||
-    std::abs((*target)[2] - telemetry.position_enu[2]) > maximum_navigation_height_change_m + swarm_geometry::projection_tolerance_m)
-  {
+  if (!target || !is_navigation_target_in_bounds(*target, telemetry)) {
     return std::nullopt;
   }
   swarm_interfaces::action::NavigateTo::Goal resolved = goal;
@@ -73,9 +80,12 @@ constexpr std::chrono::milliseconds feedback_interval(200);
 constexpr double minimum_setpoint_rate_hz = 2.0;
 constexpr double maximum_setpoint_rate_hz = 100.0;
 constexpr double maximum_timeout_sec = 3600.0;
+constexpr float maximum_takeoff_height_m = 120.0F;
 // PX4 LandDetector republishes unchanged state once per second.
 constexpr double minimum_land_state_timeout_sec = 2.0;
-constexpr double prestream_duration_sec = 1.0;
+constexpr std::chrono::seconds prestream_duration(1);
+constexpr std::chrono::seconds maximum_prestream_duration(8);
+constexpr std::chrono::seconds retained_hold_duration(2);
 constexpr double minimum_trajectory_settle_duration_sec = 0.5;
 constexpr double minimum_navigation_yaw_settle_duration_sec = 0.5;
 constexpr double navigation_cancel_hold_timeout_sec = 12.0;
@@ -177,7 +187,17 @@ std::string command_acknowledgement_result_name(const std::uint8_t result)
 VehicleControlNode::VehicleControlNode()
 : Node("vehicle_control")
 {
-  enable_flight_commands_ = declare_parameter<bool>("enable_flight_commands", false);
+  rcl_interfaces::msg::ParameterDescriptor startup_setting;
+  startup_setting.read_only = true;
+  startup_setting.description = "Master switch for vehicle flight commands";
+  const bool enable_flight_commands =
+    declare_parameter<bool>("enable_flight_commands", false, startup_setting);
+  startup_setting.description = "Flight operations available when the master switch is enabled";
+  startup_setting.additional_constraints = "native or offboard_simulation";
+  const std::string capability_profile = declare_parameter<std::string>(
+    "flight_capability_profile", swarm_interfaces::native_flight_profile, startup_setting);
+  flight_capabilities_ = swarm_interfaces::FlightCapabilities::from_profile(
+    enable_flight_commands, capability_profile);
   const std::string topic_prefix = declare_parameter<std::string>("px4_topic_prefix", "/fmu");
   const std::int64_t configured_system_id = declare_parameter<std::int64_t>("px4_system_id", 1);
   setpoint_rate_hz_ = declare_parameter<double>("setpoint_rate_hz", 20.0);
@@ -223,7 +243,7 @@ VehicleControlNode::VehicleControlNode()
 
   const std::string mission_connection_url = declare_parameter<std::string>(
     "mission_connection_url", "udpin://0.0.0.0:14540");
-  if (enable_flight_commands_) {
+  if (flight_capabilities_.enabled) {
     onboard_mission_ = std::make_unique<OnboardMission>(mission_connection_url, px4_system_id_);
   }
 
@@ -240,10 +260,13 @@ VehicleControlNode::VehicleControlNode()
   takeoff_server_ = rclcpp_action::create_server<Takeoff>(
     this, "vehicle_control/takeoff",
     [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const Takeoff::Goal> goal) {
-      if (!std::isfinite(goal->altitude_m) || goal->altitude_m <= 0.0F) {
+      if (!std::isfinite(goal->altitude_m) || goal->altitude_m <= 0.0F ||
+        goal->altitude_m > maximum_takeoff_height_m)
+      {
         RCLCPP_WARN(
-          get_logger(), "Rejecting takeoff: altitude must be finite and positive "
-          "(requested_altitude=%.2f m)", static_cast<double>(goal->altitude_m));
+          get_logger(), "Rejecting takeoff: altitude must be finite and between 0 and %.0f m "
+          "(requested_altitude=%.2f m)", static_cast<double>(maximum_takeoff_height_m),
+          static_cast<double>(goal->altitude_m));
         return rclcpp_action::GoalResponse::REJECT;
       }
       return reserve_goal(GoalKind::Takeoff) ?
@@ -251,11 +274,6 @@ VehicleControlNode::VehicleControlNode()
     },
     [](const std::shared_ptr<TakeoffHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
     [this](const std::shared_ptr<TakeoffHandle> handle) {
-      {
-        std::lock_guard<std::mutex> lock(control_mutex_);
-        target_position_ = reserved_start_position_;
-        stream_requested_ = true;
-      }
       enqueue([this, handle]() {execute_takeoff(handle);});
     });
 
@@ -298,10 +316,6 @@ VehicleControlNode::VehicleControlNode()
     },
     [](const std::shared_ptr<NavigateHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
     [this](const std::shared_ptr<NavigateHandle> handle) {
-      {
-        std::lock_guard<std::mutex> lock(control_mutex_);
-        target_position_ = reserved_start_position_;
-      }
       enqueue([this, handle]() {execute_navigation(handle);});
     });
 
@@ -364,13 +378,6 @@ VehicleControlNode::VehicleControlNode()
       return rclcpp_action::CancelResponse::ACCEPT;
     },
     [this](const std::shared_ptr<FollowTrajectoryHandle> handle) {
-      {
-        std::lock_guard<std::mutex> lock(control_mutex_);
-        target_position_ = reserved_start_position_;
-        if (handle->get_goal()->control_yaw) {
-          target_yaw_rad_ = reserved_start_yaw_rad_;
-        }
-      }
       enqueue([this, handle]() {execute_follow_trajectory(handle);});
     });
 
@@ -460,7 +467,8 @@ VehicleControlNode::VehicleControlNode()
   RCLCPP_INFO(
     get_logger(), "PX4 adapter uses %s; flight actions are %s.",
     normalize_px4_topic_prefix(topic_prefix).c_str(),
-    enable_flight_commands_ ? "enabled" : "disabled");
+    flight_capabilities_.enabled ? "enabled" : "disabled");
+  RCLCPP_INFO(get_logger(), "Flight capability profile: %s", capability_profile.c_str());
 }
 
 VehicleControlNode::~VehicleControlNode()
@@ -502,10 +510,16 @@ bool VehicleControlNode::reserve_goal(
       break;
   }
 
-  if (!enable_flight_commands_) {
-    RCLCPP_WARN(get_logger(), "Rejecting %s goal: flight commands are disabled", goal_name);
+  const bool requires_local_control =
+    kind != GoalKind::Land && kind != GoalKind::OnboardMission;
+  if (!flight_capabilities_.allows(requires_local_control)) {
+    RCLCPP_WARN(
+      get_logger(), "Rejecting %s goal: %s", goal_name,
+      flight_capabilities_.enabled ? "operation excluded by the flight capability profile" :
+      "flight commands are disabled");
     return false;
   }
+  std::lock_guard<std::mutex> lock(control_mutex_);
   const VehicleTelemetry telemetry = px4_adapter_->telemetry();
   if (telemetry.failsafe && kind != GoalKind::Land) {
     RCLCPP_WARN(get_logger(), "Rejecting %s: PX4 failsafe is active", goal_name);
@@ -553,18 +567,19 @@ bool VehicleControlNode::reserve_goal(
     return false;
   }
 
-  std::lock_guard<std::mutex> lock(control_mutex_);
-  if (goal_active_) {
+  if (active_goal_ != GoalKind::None) {
     RCLCPP_WARN(get_logger(), "Rejecting %s goal: another flight goal is active", goal_name);
     return false;
   }
-  const bool can_enter_offboard = telemetry.offboard || telemetry.navigation_state ==
+  const bool owns_offboard = local_control_ && local_control_->phase == LocalPhase::Hold &&
+    validate_local_control(telemetry, std::chrono::steady_clock::now());
+  const bool can_enter_offboard = owns_offboard || telemetry.navigation_state ==
     px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
   if (((kind == GoalKind::Takeoff || kind == GoalKind::OnboardMission) &&
     (telemetry.armed || !telemetry.landed)) ||
     (kind == GoalKind::OnboardMission && (telemetry.in_transition_mode ||
     telemetry.vehicle_type != px4_msgs::msg::VehicleStatus::VEHICLE_TYPE_ROTARY_WING)) ||
-    (kind == GoalKind::Navigate && (!telemetry.armed || !can_enter_offboard)) ||
+    (kind == GoalKind::Navigate && (!telemetry.armed || !can_enter_offboard || telemetry.landed)) ||
     (kind == GoalKind::FollowTrajectory &&
     (!telemetry.armed || !can_enter_offboard || telemetry.landed)) ||
     (kind == GoalKind::Orbit && (!telemetry.armed || !can_enter_offboard || telemetry.landed ||
@@ -581,15 +596,22 @@ bool VehicleControlNode::reserve_goal(
     return false;
   }
 
-  goal_active_ = true;
-  navigation_frame_revision_.reset();
-  reserved_start_position_ = telemetry.position_enu;
-  reserved_start_yaw_rad_ = telemetry.yaw_enu_rad;
-  look_at_position_enu_.reset();
-  look_at_setpoint_updated_at_ = std::chrono::steady_clock::time_point{};
-  target_yaw_rad_.reset();
-  if (telemetry.offboard) {
-    stream_mode_established_ = true;
+  active_goal_ = kind;
+  local_control_.reset();
+  if (requires_local_control) {
+    local_control_.emplace();
+    LocalControl & control = *local_control_;
+    control.entry_mode = telemetry.navigation_state;
+    control.connection_epoch = telemetry.connection_epoch;
+    control.frame_revision = telemetry.local_frame_revision;
+    control.operation_deadline = std::chrono::steady_clock::time_point::max();
+    control.requires_armed = kind != GoalKind::Takeoff;
+    control.requires_airborne = kind != GoalKind::Takeoff;
+    control.requires_velocity = kind == GoalKind::Orbit;
+    if (require_yaw) {
+      control.heading_revision = telemetry.heading_revision;
+    }
+    reserved_start_position_ = telemetry.position_enu;
   }
   RCLCPP_INFO(
     get_logger(), "Accepted ROS %s goal; PX4 state: armed=%s, offboard=%s, landed=%s, "
@@ -616,19 +638,9 @@ bool VehicleControlNode::has_fresh_position(const VehicleTelemetry & telemetry) 
 bool VehicleControlNode::has_same_local_reference(
   const VehicleTelemetry & current, const VehicleTelemetry & reference) const
 {
-  constexpr double latitude_tolerance_deg = 1.0e-8;
-  constexpr double longitude_tolerance_deg = 1.0e-8;
-  constexpr double altitude_tolerance_m = 0.01;
   return current.xy_global && current.z_global && reference.xy_global && reference.z_global &&
-         current.reference_timestamp == reference.reference_timestamp &&
-         current.xy_reset_counter == reference.xy_reset_counter &&
-         current.z_reset_counter == reference.z_reset_counter &&
-         std::abs(current.reference_latitude_deg - reference.reference_latitude_deg) <=
-         latitude_tolerance_deg &&
-         std::abs(current.reference_longitude_deg - reference.reference_longitude_deg) <=
-         longitude_tolerance_deg &&
-         std::abs(current.reference_altitude_amsl_m - reference.reference_altitude_amsl_m) <=
-         altitude_tolerance_m;
+         current.connection_epoch == reference.connection_epoch &&
+         current.local_frame_revision == reference.local_frame_revision;
 }
 
 bool VehicleControlNode::wait_until(
@@ -690,7 +702,8 @@ bool VehicleControlNode::request_transition(
   const std::string & transition_name, const std::uint32_t command,
   const float parameter_1, const float parameter_2, const float parameter_3,
   const std::function<bool(const VehicleTelemetry &)> & predicate,
-  const std::function<bool()> & is_cancelled, std::string & failure_message)
+  const std::function<bool()> & is_cancelled, std::string & failure_message,
+  const std::optional<LocalPhase> required_local_phase)
 {
   RCLCPP_INFO(
     get_logger(), "Requesting PX4 %s transition (command=%u, max_attempts=%d)",
@@ -704,8 +717,19 @@ bool VehicleControlNode::request_transition(
       get_logger(), "Publishing PX4 %s command attempt %d/%d", transition_name.c_str(),
       attempt + 1, maximum_command_attempts);
     const std::int64_t timestamp_us = get_clock()->now().nanoseconds() / 1000;
-    const std::uint64_t generation = px4_adapter_->publish_vehicle_command(
-      command, parameter_1, parameter_2, parameter_3, timestamp_us);
+    std::uint64_t generation = 0;
+    {
+      std::lock_guard<std::mutex> lock(control_mutex_);
+      if (required_local_phase &&
+        (!validate_local_control(px4_adapter_->telemetry(), std::chrono::steady_clock::now()) ||
+        local_control_->phase != *required_local_phase))
+      {
+        failure_message = "Local control authority was lost before " + transition_name;
+        return false;
+      }
+      generation = px4_adapter_->publish_vehicle_command(
+        command, parameter_1, parameter_2, parameter_3, timestamp_us);
+    }
     const std::chrono::steady_clock::time_point acknowledgement_deadline =
       deadline_after(command_ack_timeout_sec_);
     if (!wait_for_command_acknowledgement(
@@ -774,33 +798,150 @@ bool VehicleControlNode::request_transition(
 }
 
 bool VehicleControlNode::wait_for_prestream(
-  const std::chrono::steady_clock::time_point & deadline,
   const std::function<bool()> & is_cancelled, std::string & failure_message)
 {
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (is_cancelled()) {
-      failure_message = "goal canceled";
-      return false;
-    }
-    if (!has_fresh_control_telemetry(px4_adapter_->telemetry(), false)) {
-      failure_message = "PX4 telemetry became stale or invalid before Offboard entry";
-      return false;
+  while (!is_cancelled()) {
+    {
+      std::lock_guard<std::mutex> lock(control_mutex_);
+      const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+      if (!validate_local_control(px4_adapter_->telemetry(), now) ||
+        local_control_->phase != LocalPhase::Prestream)
+      {
+        failure_message = "Offboard prestream lost authority or reached its deadline";
+        return false;
+      }
+      if (local_control_->first_setpoint_at != std::chrono::steady_clock::time_point{} &&
+        now - local_control_->first_setpoint_at >= prestream_duration)
+      {
+        local_control_->phase = LocalPhase::Entering;
+        return true;
+      }
     }
     std::this_thread::sleep_for(worker_poll_interval);
+  }
+  failure_message = "goal canceled during Offboard prestream";
+  return false;
+}
+
+bool VehicleControlNode::validate_local_control(
+  const VehicleTelemetry & telemetry, const std::chrono::steady_clock::time_point now)
+{
+  if (!local_control_ || local_control_->phase == LocalPhase::Revoked) {
+    return false;
+  }
+  LocalControl & control = *local_control_;
+  bool has_expected_mode = false;
+  switch (control.phase) {
+    case LocalPhase::Pending:
+    case LocalPhase::Prestream:
+      has_expected_mode = telemetry.navigation_state == control.entry_mode;
+      break;
+    case LocalPhase::Entering:
+      has_expected_mode = telemetry.navigation_state == control.entry_mode || telemetry.offboard;
+      break;
+    case LocalPhase::Motion:
+    case LocalPhase::Hold:
+      has_expected_mode = telemetry.offboard;
+      break;
+    case LocalPhase::OrbitHandoff:
+      has_expected_mode = telemetry.offboard ||
+        telemetry.navigation_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_ORBIT;
+      break;
+    case LocalPhase::NativeOrbit:
+      has_expected_mode =
+        telemetry.navigation_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_ORBIT;
+      break;
+    case LocalPhase::Revoked:
+      break;
+  }
+  const bool is_prestream = control.phase == LocalPhase::Prestream ||
+    control.phase == LocalPhase::Entering;
+  if (!has_expected_mode || !has_fresh_control_telemetry(telemetry, true) ||
+    telemetry.failsafe || telemetry.in_transition_mode ||
+    (control.requires_armed && !telemetry.armed) ||
+    (active_goal_ == GoalKind::Takeoff && telemetry.armed &&
+    (control.phase == LocalPhase::Pending || is_prestream)) ||
+    (control.requires_airborne && telemetry.landed) ||
+    (control.requires_velocity && !telemetry.velocity_valid) ||
+    telemetry.connection_epoch != control.connection_epoch ||
+    telemetry.local_frame_revision != control.frame_revision ||
+    (control.heading_revision &&
+    (!telemetry.yaw_valid || telemetry.heading_revision != *control.heading_revision)) ||
+    now >= control.operation_deadline || (is_prestream && now >= control.prestream_deadline))
+  {
+    control.phase = LocalPhase::Revoked;
+    control.target_position.reset();
+    return false;
+  }
+  if (control.phase == LocalPhase::Entering && telemetry.offboard) {
+    control.phase = LocalPhase::Motion;
+  } else if (control.phase == LocalPhase::OrbitHandoff &&
+    telemetry.navigation_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_ORBIT)
+  {
+    control.phase = LocalPhase::NativeOrbit;
   }
   return true;
 }
 
-void VehicleControlNode::hold_current_position()
+bool VehicleControlNode::start_local_control(
+  const std::chrono::steady_clock::time_point & deadline, std::string & failure_message)
 {
-  const VehicleTelemetry telemetry = px4_adapter_->telemetry();
   std::lock_guard<std::mutex> lock(control_mutex_);
-  if (telemetry.position_valid) {
-    target_position_ = telemetry.position_enu;
+  const VehicleTelemetry telemetry = px4_adapter_->telemetry();
+  const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+  if (!validate_local_control(telemetry, now) ||
+    (local_control_->phase != LocalPhase::Pending && local_control_->phase != LocalPhase::NativeOrbit))
+  {
+    failure_message = "PX4 state changed before the local operation could begin";
+    return false;
   }
-  target_yaw_rad_.reset();
-  look_at_position_enu_.reset();
-  look_at_setpoint_updated_at_ = std::chrono::steady_clock::time_point{};
+  LocalControl & control = *local_control_;
+  control.target_position = telemetry.position_enu;
+  control.target_yaw_rad.reset();
+  control.look_at_position.reset();
+  control.entry_mode = telemetry.navigation_state;
+  control.operation_deadline = std::min(control.operation_deadline, deadline);
+  control.prestream_deadline = now + maximum_prestream_duration;
+  control.first_setpoint_at = {};
+  control.phase = telemetry.offboard && active_goal_ != GoalKind::Takeoff ?
+    LocalPhase::Motion : LocalPhase::Prestream;
+  return true;
+}
+
+bool VehicleControlNode::read_local_control(VehicleTelemetry & telemetry)
+{
+  std::lock_guard<std::mutex> lock(control_mutex_);
+  telemetry = px4_adapter_->telemetry();
+  return validate_local_control(telemetry, std::chrono::steady_clock::now());
+}
+
+void VehicleControlNode::release_local_control()
+{
+  std::lock_guard<std::mutex> lock(control_mutex_);
+  local_control_.reset();
+}
+
+bool VehicleControlNode::retain_local_hold()
+{
+  std::lock_guard<std::mutex> lock(control_mutex_);
+  const VehicleTelemetry telemetry = px4_adapter_->telemetry();
+  const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+  if (!validate_local_control(telemetry, now) || local_control_->phase != LocalPhase::Motion ||
+    !local_control_->target_position || !telemetry.armed || telemetry.landed ||
+    !telemetry.velocity_valid)
+  {
+    return false;
+  }
+  LocalControl & control = *local_control_;
+  control.phase = LocalPhase::Hold;
+  control.requires_armed = true;
+  control.requires_airborne = true;
+  control.requires_velocity = true;
+  control.operation_deadline = now + retained_hold_duration;
+  control.heading_revision.reset();
+  control.target_yaw_rad.reset();
+  control.look_at_position.reset();
+  return true;
 }
 
 void VehicleControlNode::publish_state()
@@ -858,81 +999,69 @@ void VehicleControlNode::publish_state()
 
 void VehicleControlNode::publish_control_setpoint()
 {
-  const VehicleTelemetry telemetry = px4_adapter_->telemetry();
-  const bool landed_and_disarmed = telemetry.land_state_valid && telemetry.landed &&
-    telemetry.status_valid && !telemetry.armed;
-  Position position{};
-  std::optional<double> yaw_enu_rad;
-  bool should_publish = false;
-  {
-    std::lock_guard<std::mutex> lock(control_mutex_);
-    if (navigation_frame_revision_ &&
-      telemetry.local_frame_revision != *navigation_frame_revision_)
-    {
-      if (!has_fresh_position(telemetry)) {
-        return;
-      }
-      target_position_ = telemetry.position_enu;
-      look_at_position_enu_.reset();
-      target_yaw_rad_.reset();
-      navigation_frame_revision_ = telemetry.local_frame_revision;
-    }
-    if (stream_requested_ && telemetry.offboard) {
-      stream_mode_established_ = true;
-    }
-    if (landing_command_started_ && landed_and_disarmed) {
-      stream_requested_ = false;
-      stream_mode_established_ = false;
-    }
-    if (stream_requested_ && stream_mode_established_ && telemetry.status_valid &&
-      telemetry.offboard == false && has_fresh_control_telemetry(telemetry, false))
-    {
-      stream_requested_ = false;
-      stream_mode_established_ = false;
-    }
-    should_publish = stream_requested_ || (telemetry.offboard && !landed_and_disarmed);
-    position = target_position_;
-    if (look_at_position_enu_.has_value() && has_fresh_position(telemetry) &&
-      is_finite_position(telemetry.position_enu))
-    {
-      const std::optional<double> look_at_yaw_rad = yaw_toward_position(
-        telemetry.position_enu, *look_at_position_enu_);
-      if (look_at_yaw_rad.has_value() && target_yaw_rad_.has_value()) {
-        const std::chrono::steady_clock::time_point current_time =
-          std::chrono::steady_clock::now();
-        const double elapsed_sec = std::max(0.0, std::chrono::duration<double>(
-            current_time - look_at_setpoint_updated_at_).count());
-        const double maximum_yaw_change_rad = maximum_look_at_yaw_rate_radps * elapsed_sec;
-        const double requested_yaw_change_rad = angular_error(
-          *look_at_yaw_rad, *target_yaw_rad_);
-        const double applied_yaw_change_rad = std::clamp(
-          requested_yaw_change_rad, -maximum_yaw_change_rad, maximum_yaw_change_rad);
-        const double next_yaw_rad = *target_yaw_rad_ + applied_yaw_change_rad;
-        target_yaw_rad_ = std::atan2(std::sin(next_yaw_rad), std::cos(next_yaw_rad));
-        look_at_setpoint_updated_at_ = current_time;
-      }
-    }
-    yaw_enu_rad = target_yaw_rad_;
+  if (!flight_capabilities_.allows(true)) {
+    return;
   }
-  if (should_publish) {
-    const std::int64_t timestamp_us = get_clock()->now().nanoseconds() / 1000;
-    px4_adapter_->publish_position_setpoint(position, timestamp_us, yaw_enu_rad);
+  // PX4 subscriptions and this timer share the default mutually exclusive callback group.
+  std::lock_guard<std::mutex> lock(control_mutex_);
+  const VehicleTelemetry telemetry = px4_adapter_->telemetry();
+  const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+  if (!validate_local_control(telemetry, now)) {
+    return;
+  }
+  LocalControl & control = *local_control_;
+  if (!control.target_position ||
+    (control.phase != LocalPhase::Prestream && control.phase != LocalPhase::Entering &&
+    control.phase != LocalPhase::Motion && control.phase != LocalPhase::Hold))
+  {
+    return;
+  }
+  constexpr double maximum_wire_coordinate_m = static_cast<double>(std::numeric_limits<float>::max());
+  if (std::any_of(
+      control.target_position->begin(), control.target_position->end(), [](const double coordinate) {
+        return !std::isfinite(coordinate) || std::abs(coordinate) > maximum_wire_coordinate_m;
+      }))
+  {
+    control.phase = LocalPhase::Revoked;
+    control.target_position.reset();
+    return;
+  }
+  if (control.look_at_position && control.target_yaw_rad) {
+    const std::optional<double> look_at_yaw_rad = yaw_toward_position(
+      telemetry.position_enu, *control.look_at_position);
+    if (look_at_yaw_rad) {
+      const double elapsed_sec =
+        std::chrono::duration<double>(now - control.look_at_updated_at).count();
+      const double maximum_yaw_change_rad = maximum_look_at_yaw_rate_radps * elapsed_sec;
+      const double requested_yaw_change_rad = angular_error(
+        *look_at_yaw_rad, *control.target_yaw_rad);
+      const double applied_yaw_change_rad = std::clamp(
+        requested_yaw_change_rad, -maximum_yaw_change_rad, maximum_yaw_change_rad);
+      const double next_yaw_rad = *control.target_yaw_rad + applied_yaw_change_rad;
+      control.target_yaw_rad = std::atan2(std::sin(next_yaw_rad), std::cos(next_yaw_rad));
+      control.look_at_updated_at = now;
+    }
+  }
+  const std::int64_t timestamp_us = get_clock()->now().nanoseconds() / 1000;
+  if (timestamp_us <= 0) {
+    control.phase = LocalPhase::Revoked;
+    control.target_position.reset();
+    return;
+  }
+  px4_adapter_->publish_position_setpoint(
+    *control.target_position, timestamp_us, control.target_yaw_rad);
+  if (control.first_setpoint_at == std::chrono::steady_clock::time_point{}) {
+    control.first_setpoint_at = now;
   }
 }
 
 void VehicleControlNode::finish_goal()
 {
-  const VehicleTelemetry telemetry = px4_adapter_->telemetry();
   std::lock_guard<std::mutex> lock(control_mutex_);
-  goal_active_ = false;
+  active_goal_ = GoalKind::None;
   landing_command_started_ = false;
-  target_yaw_rad_.reset();
-  look_at_position_enu_.reset();
-  if (telemetry.status_valid && telemetry.offboard == false &&
-    has_fresh_control_telemetry(telemetry, false))
-  {
-    stream_requested_ = false;
-    stream_mode_established_ = false;
+  if (local_control_ && local_control_->phase != LocalPhase::Hold) {
+    local_control_.reset();
   }
 }
 
@@ -984,9 +1113,9 @@ void VehicleControlNode::execute_takeoff(const std::shared_ptr<TakeoffHandle> & 
       std::lock_guard<std::mutex> lock(control_mutex_);
       start_position = reserved_start_position_;
     }
-    const std::chrono::steady_clock::time_point prestream_deadline =
-      deadline_after(prestream_duration_sec);
-    if (!wait_for_prestream(prestream_deadline, is_cancelled, failure_message)) {
+    if (!start_local_control(goal_deadline, failure_message) ||
+      !wait_for_prestream(is_cancelled, failure_message))
+    {
       throw std::runtime_error(failure_message);
     }
 
@@ -1007,13 +1136,9 @@ void VehicleControlNode::execute_takeoff(const std::shared_ptr<TakeoffHandle> & 
         px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE,
         custom_mode_enabled, offboard_custom_mode, 0.0F,
         [](const VehicleTelemetry & current) {return current.offboard;},
-        is_cancelled, failure_message))
+        is_cancelled, failure_message, LocalPhase::Entering))
     {
       throw std::runtime_error(failure_message);
-    }
-    {
-      std::lock_guard<std::mutex> lock(control_mutex_);
-      stream_mode_established_ = true;
     }
 
     if (!request_transition(
@@ -1021,7 +1146,7 @@ void VehicleControlNode::execute_takeoff(const std::shared_ptr<TakeoffHandle> & 
         px4_msgs::msg::VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM,
         arm_command_value, 0.0F, 0.0F,
         [](const VehicleTelemetry & telemetry) {return telemetry.armed;},
-        is_cancelled, failure_message))
+        is_cancelled, failure_message, LocalPhase::Motion))
     {
       throw std::runtime_error(failure_message);
     }
@@ -1030,7 +1155,8 @@ void VehicleControlNode::execute_takeoff(const std::shared_ptr<TakeoffHandle> & 
     target_position[2] += static_cast<double>(goal->altitude_m);
     {
       std::lock_guard<std::mutex> lock(control_mutex_);
-      target_position_ = target_position;
+      local_control_->requires_armed = true;
+      local_control_->target_position = target_position;
     }
 
     std::chrono::steady_clock::time_point last_feedback = std::chrono::steady_clock::now();
@@ -1039,12 +1165,17 @@ void VehicleControlNode::execute_takeoff(const std::shared_ptr<TakeoffHandle> & 
         failure_message = "goal canceled";
         throw std::runtime_error(failure_message);
       }
-      const VehicleTelemetry telemetry = px4_adapter_->telemetry();
-      if (!has_fresh_control_telemetry(telemetry, false)) {
-        failure_message = "PX4 telemetry became stale or invalid during takeoff";
+      VehicleTelemetry telemetry;
+      if (!read_local_control(telemetry)) {
+        failure_message = "PX4 stopped authorizing local control during takeoff";
         throw std::runtime_error(failure_message);
       }
-      if (distance(telemetry.position_enu, target_position) <= default_position_tolerance_m_) {
+      if (!telemetry.landed &&
+        distance(telemetry.position_enu, target_position) <= default_position_tolerance_m_)
+      {
+        if (!retain_local_hold()) {
+          throw std::runtime_error("Takeoff lost local authority before hold handoff");
+        }
         result->success = true;
         result->message = "Takeoff altitude reached";
         RCLCPP_INFO(
@@ -1067,7 +1198,7 @@ void VehicleControlNode::execute_takeoff(const std::shared_ptr<TakeoffHandle> & 
     failure_message = "takeoff timed out before reaching the requested altitude";
     throw std::runtime_error(failure_message);
   } catch (const std::exception & exception) {
-    hold_current_position();
+    release_local_control();
     result->success = false;
     const VehicleTelemetry telemetry = px4_adapter_->telemetry();
     const double climbed_m = telemetry.position_valid &&
@@ -1116,6 +1247,7 @@ void VehicleControlNode::execute_navigation(const std::shared_ptr<NavigateHandle
   const std::chrono::steady_clock::time_point deadline = deadline_after(timeout);
   const std::function<bool()> is_cancelled =
     [goal_handle]() {return goal_handle->is_canceling() || !rclcpp::ok();};
+  const std::function<bool()> is_shutdown = []() {return !rclcpp::ok();};
   std::chrono::steady_clock::time_point last_feedback = std::chrono::steady_clock::now();
   std::chrono::steady_clock::time_point yaw_settled_since{};
   std::string failure_message;
@@ -1128,29 +1260,27 @@ void VehicleControlNode::execute_navigation(const std::shared_ptr<NavigateHandle
     if (!resolved) {
       throw std::runtime_error("Navigation geographic position or reference is unavailable");
     }
+    if (is_cancelled() || !start_local_control(deadline, failure_message)) {
+      throw std::runtime_error(is_cancelled() ? "goal canceled before navigation" : failure_message);
+    }
+    if (!reference_telemetry.offboard && !establish_offboard_hold(failure_message, is_cancelled)) {
+      throw std::runtime_error(failure_message);
+    }
     {
       std::lock_guard<std::mutex> lock(control_mutex_);
-      navigation_frame_revision_ = reference_telemetry.local_frame_revision;
-      target_position_ = target_position;
+      const VehicleTelemetry current = px4_adapter_->telemetry();
+      if (!validate_local_control(current, std::chrono::steady_clock::now()) ||
+        local_control_->phase != LocalPhase::Motion ||
+        current.connection_epoch != reference_telemetry.connection_epoch ||
+        current.local_frame_revision != reference_telemetry.local_frame_revision)
+      {
+        throw std::runtime_error("Local frame or authority changed before navigation");
+      }
+      local_control_->target_position = target_position;
       if (goal->look_at_target) {
-        look_at_position_enu_ = look_at_position;
-        target_yaw_rad_ = reference_telemetry.yaw_enu_rad;
-        look_at_setpoint_updated_at_ = std::chrono::steady_clock::now();
-      }
-    }
-    if (!px4_adapter_->telemetry().offboard) {
-      if (!establish_offboard_hold(failure_message)) {
-        throw std::runtime_error(failure_message);
-      }
-      if (px4_adapter_->telemetry().local_frame_revision != reference_telemetry.local_frame_revision) {
-        throw std::runtime_error("Local frame changed while establishing navigation hold");
-      }
-      std::lock_guard<std::mutex> lock(control_mutex_);
-      target_position_ = target_position;
-      if (goal->look_at_target) {
-        look_at_position_enu_ = look_at_position;
-        target_yaw_rad_ = px4_adapter_->telemetry().yaw_enu_rad;
-        look_at_setpoint_updated_at_ = std::chrono::steady_clock::now();
+        local_control_->look_at_position = look_at_position;
+        local_control_->target_yaw_rad = current.yaw_enu_rad;
+        local_control_->look_at_updated_at = std::chrono::steady_clock::now();
       }
     }
     while (std::chrono::steady_clock::now() < deadline) {
@@ -1172,8 +1302,11 @@ void VehicleControlNode::execute_navigation(const std::shared_ptr<NavigateHandle
                 *expected_yaw_rad, telemetry.yaw_enu_rad)));
           }
         }
-        hold_current_position();
-        if (!establish_offboard_hold(failure_message, false, navigation_cancel_hold_timeout_sec)) {
+        if (!establish_offboard_hold(
+            failure_message, is_shutdown, false, navigation_cancel_hold_timeout_sec) ||
+          !retain_local_hold())
+        {
+          release_local_control();
           result->message = "Navigation cancellation hold unconfirmed: " + failure_message;
           goal_handle->abort(result);
           finish_goal();
@@ -1186,13 +1319,9 @@ void VehicleControlNode::execute_navigation(const std::shared_ptr<NavigateHandle
         finish_goal();
         return;
       }
-      const VehicleTelemetry telemetry = px4_adapter_->telemetry();
-      if (!has_fresh_control_telemetry(telemetry, false) ||
-        telemetry.local_frame_revision != reference_telemetry.local_frame_revision ||
-        (goal->look_at_target && (!telemetry.yaw_valid ||
-        !std::isfinite(telemetry.yaw_enu_rad))))
-      {
-        failure_message = "PX4 telemetry became stale, invalid, or its local frame reset during navigation";
+      VehicleTelemetry telemetry;
+      if (!read_local_control(telemetry)) {
+        failure_message = "PX4 stopped authorizing local control during navigation";
         throw std::runtime_error(failure_message);
       }
       const double target_distance = distance(telemetry.position_enu, target_position);
@@ -1206,8 +1335,8 @@ void VehicleControlNode::execute_navigation(const std::shared_ptr<NavigateHandle
           target_yaw_rad = *expected_yaw_rad;
         } else {
           std::lock_guard<std::mutex> lock(control_mutex_);
-          if (target_yaw_rad_.has_value()) {
-            target_yaw_rad = *target_yaw_rad_;
+          if (local_control_->target_yaw_rad) {
+            target_yaw_rad = *local_control_->target_yaw_rad;
           }
         }
         const double yaw_error_rad = std::abs(angular_error(
@@ -1221,6 +1350,9 @@ void VehicleControlNode::execute_navigation(const std::shared_ptr<NavigateHandle
           } else if (std::chrono::steady_clock::now() - yaw_settled_since >=
             std::chrono::duration<double>(minimum_navigation_yaw_settle_duration_sec))
           {
+            if (!retain_local_hold()) {
+              throw std::runtime_error("Navigation lost local authority before hold handoff");
+            }
             result->success = true;
             result->message = "Navigation target reached and look-at yaw settled";
             RCLCPP_INFO(
@@ -1235,6 +1367,9 @@ void VehicleControlNode::execute_navigation(const std::shared_ptr<NavigateHandle
         }
       }
       if (!goal->look_at_target && target_distance <= tolerance) {
+        if (!retain_local_hold()) {
+          throw std::runtime_error("Navigation lost local authority before hold handoff");
+        }
         result->success = true;
         result->message = "Navigation target reached";
         RCLCPP_INFO(
@@ -1255,6 +1390,7 @@ void VehicleControlNode::execute_navigation(const std::shared_ptr<NavigateHandle
     failure_message = "navigation timed out before reaching the target";
     throw std::runtime_error(failure_message);
   } catch (const std::exception & exception) {
+    release_local_control();
     result->success = false;
     const VehicleTelemetry telemetry = px4_adapter_->telemetry();
     double expected_yaw_rad = std::numeric_limits<double>::quiet_NaN();
@@ -1286,7 +1422,6 @@ void VehicleControlNode::execute_navigation(const std::shared_ptr<NavigateHandle
     }
     diagnostic << ')';
     result->message = diagnostic.str();
-    hold_current_position();
     const bool was_cancelled = is_cancelled();
     if (was_cancelled) {
       RCLCPP_WARN(get_logger(), "Navigation canceled: %s", result->message.c_str());
@@ -1319,6 +1454,7 @@ void VehicleControlNode::execute_follow_trajectory(
   const std::chrono::steady_clock::time_point deadline = deadline_after(timeout_sec);
   const std::function<bool()> is_cancelled =
     [goal_handle]() {return goal_handle->is_canceling() || !rclcpp::ok();};
+  const std::function<bool()> is_shutdown = []() {return !rclcpp::ok();};
   std::chrono::steady_clock::time_point last_feedback = started_at;
   std::chrono::steady_clock::time_point stable_since{};
   std::string failure_message;
@@ -1330,14 +1466,20 @@ void VehicleControlNode::execute_follow_trajectory(
     goal->control_yaw ? "true" : "false", yaw_tolerance_rad, timeout_sec);
 
   try {
-    if (!px4_adapter_->telemetry().offboard && !establish_offboard_hold(failure_message)) {
+    const VehicleTelemetry reference = px4_adapter_->telemetry();
+    if (is_cancelled() || !start_local_control(deadline, failure_message)) {
+      throw std::runtime_error(is_cancelled() ? "goal canceled before trajectory" : failure_message);
+    }
+    if (!reference.offboard && !establish_offboard_hold(failure_message, is_cancelled)) {
       throw std::runtime_error(failure_message);
     }
     VehicleTelemetry telemetry = px4_adapter_->telemetry();
-    if (!has_fresh_control_telemetry(telemetry, false) || !telemetry.armed ||
-      !telemetry.offboard || telemetry.landed ||
+    if (!has_fresh_control_telemetry(telemetry, true) || !telemetry.armed ||
+      !telemetry.offboard || telemetry.landed || telemetry.failsafe ||
+      telemetry.connection_epoch != reference.connection_epoch ||
+      telemetry.local_frame_revision != reference.local_frame_revision ||
       (goal->control_yaw && (!telemetry.yaw_valid ||
-      !std::isfinite(telemetry.yaw_enu_rad))))
+      telemetry.heading_revision != reference.heading_revision)))
     {
       throw std::runtime_error(
               "PX4 state changed before FollowTrajectory execution");
@@ -1353,9 +1495,18 @@ void VehicleControlNode::execute_follow_trajectory(
 
     while (std::chrono::steady_clock::now() < deadline) {
       if (is_cancelled()) {
-        hold_current_position();
         result->success = false;
-        result->message = "Trajectory canceled; holding current position";
+        if (!establish_offboard_hold(
+            failure_message, is_shutdown, false, navigation_cancel_hold_timeout_sec) ||
+          !retain_local_hold())
+        {
+          release_local_control();
+          result->message = "Trajectory cancellation hold unconfirmed: " + failure_message;
+          goal_handle->abort(result);
+          finish_goal();
+          return;
+        }
+        result->message = "Trajectory canceled; position and velocity settled in Offboard hold";
         telemetry = px4_adapter_->telemetry();
         if (telemetry.position_valid && is_finite_position(telemetry.position_enu)) {
           const Position final_position{
@@ -1376,14 +1527,8 @@ void VehicleControlNode::execute_follow_trajectory(
         return;
       }
 
-      telemetry = px4_adapter_->telemetry();
-      if (!has_fresh_control_telemetry(telemetry, false) || !telemetry.armed ||
-        !telemetry.offboard || telemetry.landed ||
-        (goal->control_yaw && (!telemetry.yaw_valid ||
-        !std::isfinite(telemetry.yaw_enu_rad))))
-      {
-        throw std::runtime_error(
-                "PX4 left armed Offboard flight or telemetry became invalid during FollowTrajectory");
+      if (!read_local_control(telemetry)) {
+        throw std::runtime_error("PX4 stopped authorizing local control during FollowTrajectory");
       }
 
       const std::chrono::steady_clock::time_point current_time =
@@ -1392,9 +1537,9 @@ void VehicleControlNode::execute_follow_trajectory(
       const TrajectorySample target = interpolate_trajectory(goal->points, elapsed_sec);
       {
         std::lock_guard<std::mutex> lock(control_mutex_);
-        target_position_ = target.position_enu;
+        local_control_->target_position = target.position_enu;
         if (goal->control_yaw) {
-          target_yaw_rad_ = target.yaw_enu_rad;
+          local_control_->target_yaw_rad = target.yaw_enu_rad;
         }
       }
 
@@ -1411,6 +1556,9 @@ void VehicleControlNode::execute_follow_trajectory(
         } else if (current_time - stable_since >= std::chrono::duration<double>(
           minimum_trajectory_settle_duration_sec))
         {
+          if (!retain_local_hold()) {
+            throw std::runtime_error("Trajectory lost local authority before hold handoff");
+          }
           result->success = true;
           result->final_distance_m = static_cast<float>(position_error_m);
           if (goal->control_yaw) {
@@ -1447,7 +1595,7 @@ void VehicleControlNode::execute_follow_trajectory(
       "trajectory timed out before final position settled";
     throw std::runtime_error(failure_message);
   } catch (const std::exception & exception) {
-    hold_current_position();
+    release_local_control();
     result->success = false;
     const VehicleTelemetry telemetry = px4_adapter_->telemetry();
     if (telemetry.position_valid && is_finite_position(telemetry.position_enu)) {
@@ -1625,71 +1773,52 @@ void VehicleControlNode::execute_land(const std::shared_ptr<LandHandle> & goal_h
 }
 
 bool VehicleControlNode::establish_offboard_hold(
-  std::string & failure_message, const bool allow_mode_transition,
-  const double settle_timeout_sec)
+  std::string & failure_message, const std::function<bool()> & is_interrupted,
+  const bool allow_mode_transition, const double settle_timeout_sec)
 {
-  const std::function<bool()> is_shutdown = []() {return !rclcpp::ok();};
-  VehicleTelemetry telemetry = px4_adapter_->telemetry();
-  if (!has_fresh_control_telemetry(telemetry, false) || !telemetry.armed || telemetry.landed ||
-    telemetry.failsafe) {
-    failure_message = "cannot restore Offboard hold because PX4 telemetry is stale or vehicle is not airborne";
-    return false;
-  }
-  if (!allow_mode_transition && !telemetry.offboard) {
-    failure_message = "PX4 left Offboard; leaving the selected mode in control";
-    return false;
-  }
-  const std::uint64_t reference_revision = telemetry.local_frame_revision;
-
-  if (!telemetry.offboard && telemetry.navigation_state !=
-    px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_ORBIT &&
-    telemetry.navigation_state != px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER)
-  {
-    failure_message = "PX4 exited Orbit into navigation state " +
-      std::to_string(telemetry.navigation_state) + "; leaving that mode in control";
-    return false;
-  }
-
-  Position hold_position = telemetry.position_enu;
+  Position hold_position{};
+  bool needs_mode_transition = false;
   {
     std::lock_guard<std::mutex> lock(control_mutex_);
-    target_position_ = hold_position;
-    stream_requested_ = true;
-    stream_mode_established_ = telemetry.offboard;
-  }
-
-  if (!telemetry.offboard) {
-    RCLCPP_INFO(get_logger(), "Establishing Offboard hold at current position");
-    if (!wait_for_prestream(
-        deadline_after(prestream_duration_sec), is_shutdown, failure_message))
+    const VehicleTelemetry telemetry = px4_adapter_->telemetry();
+    if (!validate_local_control(telemetry, std::chrono::steady_clock::now()) ||
+      (local_control_->phase != LocalPhase::Motion &&
+      (!allow_mode_transition || local_control_->phase != LocalPhase::Prestream)) ||
+      !telemetry.armed || telemetry.landed || !telemetry.velocity_valid)
     {
-      failure_message = "Offboard recovery prestream failed: " + failure_message;
+      failure_message = "Current authority and telemetry do not support Offboard hold";
       return false;
     }
-    if (!request_transition(
-        "Offboard recovery", px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE,
+    LocalControl & control = *local_control_;
+    hold_position = telemetry.position_enu;
+    control.target_position = hold_position;
+    control.target_yaw_rad.reset();
+    control.look_at_position.reset();
+    control.requires_velocity = true;
+    needs_mode_transition = control.phase == LocalPhase::Prestream;
+  }
+  if (needs_mode_transition) {
+    RCLCPP_INFO(get_logger(), "Establishing Offboard hold at current position");
+    if (!wait_for_prestream(is_interrupted, failure_message) ||
+      !request_transition(
+        "Offboard hold", px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE,
         custom_mode_enabled, offboard_custom_mode, 0.0F,
         [](const VehicleTelemetry & current) {return current.offboard;},
-        is_shutdown, failure_message))
+        is_interrupted, failure_message, LocalPhase::Entering))
     {
-      failure_message = "Offboard recovery failed: " + failure_message;
       return false;
     }
-    std::lock_guard<std::mutex> lock(control_mutex_);
-    stream_mode_established_ = true;
   }
 
   const std::chrono::steady_clock::time_point settle_deadline = deadline_after(settle_timeout_sec);
   std::chrono::steady_clock::time_point stable_since{};
   while (std::chrono::steady_clock::now() < settle_deadline) {
-    if (is_shutdown()) {
-      failure_message = "ROS shutdown interrupted Offboard hold confirmation";
+    if (is_interrupted()) {
+      failure_message = "Offboard hold confirmation interrupted";
       return false;
     }
-    telemetry = px4_adapter_->telemetry();
-    if (!has_fresh_control_telemetry(telemetry, false) || !telemetry.armed ||
-      !telemetry.offboard || telemetry.failsafe || telemetry.local_frame_revision != reference_revision)
-    {
+    VehicleTelemetry telemetry;
+    if (!read_local_control(telemetry) || !telemetry.offboard) {
       failure_message = "PX4 left Offboard or telemetry became invalid before hold was confirmed";
       return false;
     }
@@ -1737,6 +1866,7 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
   const std::function<bool()> is_cancelled =
     [goal_handle]() {return goal_handle->is_canceling() || !rclcpp::ok();};
   std::string failure_message;
+  const std::function<bool()> is_shutdown = []() {return !rclcpp::ok();};
   bool recovery_attempted = false;
   bool recovery_confirmed = false;
   double completed_revolutions = 0.0;
@@ -1761,7 +1891,12 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
   goal_handle->publish_feedback(initial_feedback);
 
   try {
-    if (!px4_adapter_->telemetry().offboard && !establish_offboard_hold(failure_message)) {
+    if (is_cancelled() || !start_local_control(goal_deadline, failure_message)) {
+      throw std::runtime_error(is_cancelled() ? "goal canceled before OrbitPoint" : failure_message);
+    }
+    if (!px4_adapter_->telemetry().offboard &&
+      !establish_offboard_hold(failure_message, is_cancelled))
+    {
       throw std::runtime_error(failure_message);
     }
     VehicleTelemetry reference_telemetry = px4_adapter_->telemetry();
@@ -1785,22 +1920,24 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
       throw std::runtime_error("Orbit center cannot be represented as a PX4 global position");
     }
 
-    {
-      std::lock_guard<std::mutex> lock(control_mutex_);
-      target_position_ = reference_telemetry.position_enu;
-      stream_requested_ = false;
-      stream_mode_established_ = false;
-    }
-
-    if (is_cancelled()) {
-      throw std::runtime_error("goal canceled before publishing the Orbit command");
-    }
     const double signed_radius_m = goal->clockwise ? radius_m : -radius_m;
     const std::uint8_t yaw_behavior = goal->face_center ?
       orbit_yaw_face_center : orbit_yaw_uncontrolled;
-    const std::uint64_t command_generation = px4_adapter_->publish_orbit_command(
-      signed_radius_m, goal->tangential_speed_mps, yaw_behavior, *global_center,
-      get_clock()->now().nanoseconds() / 1000);
+    std::uint64_t command_generation = 0;
+    {
+      std::lock_guard<std::mutex> lock(control_mutex_);
+      if (is_cancelled() ||
+        !validate_local_control(px4_adapter_->telemetry(), std::chrono::steady_clock::now()) ||
+        local_control_->phase != LocalPhase::Motion)
+      {
+        throw std::runtime_error("Orbit handoff lost local authority or was canceled");
+      }
+      local_control_->target_position.reset();
+      local_control_->phase = LocalPhase::OrbitHandoff;
+      command_generation = px4_adapter_->publish_orbit_command(
+        signed_radius_m, goal->tangential_speed_mps, yaw_behavior, *global_center,
+        get_clock()->now().nanoseconds() / 1000);
+    }
     RCLCPP_INFO(
       get_logger(), "Published PX4 DO_ORBIT command (radius=%.2f m, center=[%.7f, %.7f, "
       "%.2f] WGS84)", signed_radius_m, global_center->latitude_deg,
@@ -1869,8 +2006,9 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
     approach_feedback->status = feedback_status;
     goal_handle->publish_feedback(approach_feedback);
     std::chrono::steady_clock::time_point last_feedback = std::chrono::steady_clock::now();
-    std::chrono::steady_clock::time_point last_position_received =
-      reference_telemetry.local_observation.received;
+    std::uint64_t last_position_timestamp_us =
+      reference_telemetry.local_observation.sample_timestamp_us.value_or(
+      reference_telemetry.local_observation.source_timestamp_us);
     RCLCPP_INFO(
       get_logger(), "Orbit mode stable; waiting for commanded radius %.2f m and altitude %.2f m",
       radius_m, center_position[2]);
@@ -1879,19 +2017,23 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
         throw std::runtime_error("goal canceled during OrbitPoint");
       }
       const VehicleTelemetry current = px4_adapter_->telemetry();
-      if (!has_fresh_control_telemetry(current, false) || !current.armed || current.landed ||
+      if (!has_fresh_control_telemetry(current, true) || !current.armed || current.landed ||
         current.navigation_state != px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_ORBIT ||
-        current.in_transition_mode || !current.velocity_valid ||
-        (goal->face_center && (!current.yaw_valid || !std::isfinite(current.yaw_enu_rad))))
+        current.in_transition_mode || !current.velocity_valid || current.failsafe ||
+        (goal->face_center && (!current.yaw_valid ||
+        current.heading_revision != reference_telemetry.heading_revision)))
       {
         throw std::runtime_error("PX4 Orbit mode was interrupted or telemetry became invalid");
       }
       if (!has_same_local_reference(current, reference_telemetry)) {
         throw std::runtime_error("PX4 local position reference or reset counter changed during Orbit");
       }
-      if (current.local_observation.received != last_position_received) {
+      const std::uint64_t position_timestamp_us =
+        current.local_observation.sample_timestamp_us.value_or(
+        current.local_observation.source_timestamp_us);
+      if (position_timestamp_us > last_position_timestamp_us) {
         const OrbitProgressSample sample = orbit_progress.update(current.position_enu);
-        last_position_received = current.local_observation.received;
+        last_position_timestamp_us = position_timestamp_us;
         radial_error_m = sample.radial_error_m;
         completed_revolutions = sample.completed_revolutions;
         feedback_status = sample.in_orbit_band ? "orbiting" : "approaching_circle";
@@ -1954,7 +2096,9 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
         feedback->yaw_error_rad = static_cast<float>(yaw_error_rad);
         feedback->status = feedback_status;
         goal_handle->publish_feedback(feedback);
-        if (!establish_offboard_hold(failure_message)) {
+        if (!start_local_control(goal_deadline, failure_message) ||
+          !establish_offboard_hold(failure_message, is_shutdown) || !retain_local_hold())
+        {
           throw std::runtime_error(
                   "Orbit completed but Offboard hold was not confirmed: " + failure_message);
         }
@@ -1986,15 +2130,18 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
   } catch (const std::exception & exception) {
     failure_message = exception.what();
     bool cancellation_requested = is_cancelled();
-    if (!recovery_attempted) {
-      recovery_attempted = true;
+    if (cancellation_requested && !recovery_attempted) {
       std::string recovery_failure;
-      recovery_confirmed = establish_offboard_hold(recovery_failure);
+      recovery_confirmed = start_local_control(goal_deadline, recovery_failure) &&
+        establish_offboard_hold(recovery_failure, is_shutdown) && retain_local_hold();
       if (!recovery_confirmed) {
         failure_message += "; " + recovery_failure;
       }
     }
     cancellation_requested = cancellation_requested || is_cancelled();
+    if (!recovery_confirmed) {
+      release_local_control();
+    }
     result->success = false;
     result->completed_revolutions = static_cast<float>(completed_revolutions);
     const VehicleTelemetry telemetry = px4_adapter_->telemetry();

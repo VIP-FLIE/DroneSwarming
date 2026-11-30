@@ -39,6 +39,8 @@ Long-running operations execute on worker threads. ROS callbacks continue to pro
 
 ## Flight modes and execution
 
+The public and internal flight action servers default to disabled. Their startup-only `native` capability profile allows uploaded PX4 missions and native Land when enabled. The `offboard_simulation` profile adds experimental standalone takeoff, navigation, trajectory, and orbit for controlled simulation.
+
 | Operation | Flight-controller behavior | Application work during execution |
 | --- | --- | --- |
 | Waypoint or JSON route | Stored PX4 mission with Takeoff, waypoints, and ordinary Land | Monitor progress and state; handle cancellation |
@@ -47,7 +49,7 @@ Long-running operations execute on worker threads. ROS callbacks continue to pro
 | OrbitPoint | Native PX4 `DO_ORBIT` | Count measured revolutions, check requested heading, and restore Offboard hold |
 | Standalone Land | Native PX4 Auto Land | Confirm touchdown, disarming, and Auto Loiter |
 
-An uploaded route needs no application Offboard stream. Standalone Offboard operations require the continuing stream; the default rate is 20 Hz. Native mission cancellation confirms Hold. Standalone navigation and orbit cancellation retain Offboard hold. [Onboard missions](PX4-ONBOARD-MISSIONS.md) documents the changed acceptance and interruption contracts.
+Native missions and landing use no application Offboard stream. Local operations require admitted authority, fresh phase-specific telemetry, an intact connection epoch and frame, and a valid target. The stream defaults to 20 Hz. Native mission cancellation confirms Hold. Confirmed local cancellation can retain up to 2 seconds of Offboard hold pending local supervisor renewal. [Onboard missions](PX4-ONBOARD-MISSIONS.md) documents the changed acceptance and interruption contracts.
 
 ## Coordinates and vehicle identity
 
@@ -55,7 +57,9 @@ Compiled mission destinations use WGS84 latitude/longitude and AMSL altitude. Me
 
 All relative mission waypoints use one captured starting position. Earlier waypoints do not change that origin. Standalone NavigateTo accepts WGS84/AMSL targets, relative ENU offsets, forward/left/up offsets at captured yaw, and legacy absolute local ENU targets. The [coordinate guide](COORDINATES.md) provides commands and the research basis.
 
-`VehicleState` supplies validity flags, freshness information, and a local-frame revision. Position/status freshness defaults to 1 second; land state allows at least 2 seconds to cover PX4's 1-second unchanged-state publication period. Its geographic reference places the local origin in latitude, longitude, and AMSL altitude. The planner and executor preserve geographic mission destinations through upload. A local-frame reset alone does not invalidate geographic destinations. An orbit center is projected at handoff and then depends on that local reference. `VehicleState.global_position_valid` gates the current geographic estimate.
+`VehicleState.header.stamp` records ROS publication time. The frame ID is `<aircraft namespace>/local_enu`, with `local_enu` for a root node. The PX4 adapter evaluates per-stream expiry on the local steady clock. `status_valid` gates mode, arm and failsafe flags, and `land_state_valid` gates touchdown. Fused geographic position has its own validity and AMSL uncertainty fields. Position, status and the fused estimate expire after 1 second by default. Land and battery allow at least 2 seconds.
+
+`connection_epoch` identifies a process-local PX4 connection. Local position and heading revisions identify their respective estimator resets. The geographic reference places the local origin in latitude, longitude, and AMSL altitude. The planner and executor preserve geographic mission destinations through local resets. An orbit center is projected at handoff and then depends on that local reference. [Telemetry streams and epochs](../../src/vehicle_control/README.md#telemetry-streams-and-epochs)
 
 | Setting | Purpose | Root-launch default |
 | --- | --- | --- |
@@ -63,15 +67,19 @@ All relative mission waypoints use one captured starting position. Earlier waypo
 | `vehicle_id` | Select a JSON fleet assignment | `uav_1`, or the namespace with slashes replaced by underscores |
 | `px4_topic_prefix` | Select PX4 DDS topics | `/fmu` |
 | `px4_system_id` | Address the flight controller and match MAVLink discovery | `1` |
+| `enable_flight_commands` | Enable public and internal flight admission | `false` |
+| `flight_capability_profile` | Select available flight operations | `native` |
 | `mission_connection_url` | Connect the mission protocol client | `udpin://0.0.0.0:14540` |
 
 These settings are independent. A ROS namespace configures neither the PX4 DDS namespace nor a MAVLink destination. Multiple vehicles require matching identities and separate mission endpoints. The [JSON flow](JSON-FLIGHT-PLANS.md) explains relative, shared-origin, and geographic assignments.
+
+The [fleet observation launch](../../src/drone_bringup/README.md#fleet-observation-launch) reads these settings from a validated manifest. Each manifest row also records the airframe ID, XRCE client key, and capability profile. The launcher runs with localhost discovery and the flight command gate disabled.
 
 ## Supported scope
 
 Single-vehicle waypoint execution and individual flight operations are implemented. JSON version 2 supports explicit per-vehicle assignments. Two-namespace ROS tests cover assignment selection with simulated action backends.
 
-`swarm_coordination` is an empty scaffold. Peer discovery, automatic allocation, peer failure handling, collision avoidance, perception-driven flight, urgent-intent arbitration, ROS mission resume, and airborne route replacement are unimplemented. Multi-vehicle PX4 flight and physical hardware remain outside the completed validation.
+[`swarm_coordination`](../../src/swarm_coordination/README.md) provides a receiver-local peer observation window tested with synthetic samples. Peer discovery and flight coordination require transport and runtime integration. Automatic allocation, collision avoidance, perception-driven flight, urgent-intent arbitration, ROS mission resume, and airborne route replacement are unimplemented. Multi-vehicle PX4 flight and physical hardware remain outside the completed validation.
 
 ## Architecture diagram
 

@@ -5,7 +5,6 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/ProjectWarnings.cmake")
 include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/ProjectLogging.cmake")
 
 find_package(ament_cmake REQUIRED)
-find_package(ament_cmake_gtest REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(px4_msgs REQUIRED)
 find_package(rclcpp REQUIRED)
@@ -45,6 +44,8 @@ install(TARGETS vehicle_control_core vehicle_control_node
 install(DIRECTORY include/ DESTINATION include)
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+
   ament_add_gtest(test_onboard_mission test/test_onboard_mission.cpp)
   target_compile_features(test_onboard_mission PRIVATE cxx_std_17)
   enable_project_cpp_diagnostics(test_onboard_mission)

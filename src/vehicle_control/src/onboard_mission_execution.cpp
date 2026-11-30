@@ -26,7 +26,7 @@ bool VehicleControlNode::stop_onboard_mission(std::string & failure_message)
 {
   const std::function<bool()> is_shutdown = []() {return !rclcpp::ok();};
   const VehicleTelemetry telemetry = px4_adapter_->telemetry();
-  if (!has_fresh_control_telemetry(telemetry, telemetry.landed)) {
+  if (!telemetry.status_valid || !telemetry.land_state_valid) {
     failure_message = "Cannot confirm mission stop with stale PX4 telemetry";
     return false;
   }
@@ -81,16 +81,11 @@ void VehicleControlNode::execute_onboard_mission(
     const std::optional<GlobalPosition> after_upload_global = after_upload.geographic_position;
     const std::optional<Position> movement = after_upload_global ? global_to_enu(
       *after_upload_global, swarm_geometry::from_message(goal->starting_position)) : std::nullopt;
-    if (is_cancelled() || !has_fresh_control_telemetry(after_upload, true) ||
-      !movement || after_upload.armed || !after_upload.landed ||
+    if (is_cancelled() || !after_upload.status_valid || !after_upload.land_state_valid ||
+      after_upload.connection_epoch != reference.connection_epoch || !movement || after_upload.armed || !after_upload.landed ||
       distance(*movement, {0.0, 0.0, 0.0}) > start_position_tolerance_m)
     {
       throw std::runtime_error("Vehicle state or coordinate reference changed before mission start");
-    }
-    {
-      std::lock_guard<std::mutex> lock(control_mutex_);
-      stream_requested_ = false;
-      stream_mode_established_ = false;
     }
     RCLCPP_INFO(get_logger(), "Uploaded %zu PX4 mission items for %zu waypoints", plan.items.size(),
       goal->waypoint_positions.size());
@@ -121,8 +116,10 @@ void VehicleControlNode::execute_onboard_mission(
       std::chrono::duration<double>(static_cast<double>(goal->waypoint_timeout_sec)));
     while (!is_cancelled()) {
       const VehicleTelemetry telemetry = px4_adapter_->telemetry();
-      if (!has_fresh_control_telemetry(telemetry, false) || !onboard_mission_->is_connected() ||
-        telemetry.failsafe || !telemetry.geographic_position) {
+      if (!telemetry.status_valid || !onboard_mission_->is_connected() ||
+        telemetry.connection_epoch != reference.connection_epoch || telemetry.failsafe ||
+        !telemetry.geographic_position)
+      {
         throw std::runtime_error("PX4 mission monitoring lost fresh DDS or MAVLink telemetry");
       }
       const std::int32_t current = onboard_mission_->current_item();
@@ -133,7 +130,7 @@ void VehicleControlNode::execute_onboard_mission(
       const bool in_landing = goal->land_after_waypoints &&
         current == static_cast<std::int32_t>(plan.items.size()) - 1;
       if (finished && (!goal->land_after_waypoints ||
-        (telemetry.landed && has_fresh_control_telemetry(telemetry, true)))) {
+        (telemetry.land_state_valid && telemetry.landed))) {
         if (!stop_onboard_mission(failure_message)) {
           throw std::runtime_error(failure_message);
         }

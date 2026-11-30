@@ -157,7 +157,7 @@ TEST(Px4Adapter, ConvertsOptionalEnuYawToNedSetpointYaw)
     Px4Adapter adapter(*node, "/fmu", 1);
     std::vector<px4_msgs::msg::TrajectorySetpoint> published_setpoints;
     const rclcpp::QoS setpoint_qos =
-      rclcpp::QoS(rclcpp::KeepLast(1)).best_effort().transient_local();
+      rclcpp::QoS(rclcpp::KeepLast(1)).best_effort().durability_volatile();
     const rclcpp::Subscription<px4_msgs::msg::TrajectorySetpoint>::SharedPtr setpoint_subscription =
       node->create_subscription<px4_msgs::msg::TrajectorySetpoint>(
       "/fmu/in/trajectory_setpoint", setpoint_qos,
@@ -176,6 +176,10 @@ TEST(Px4Adapter, ConvertsOptionalEnuYawToNedSetpointYaw)
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     ASSERT_EQ(1U, setpoint_subscription->get_publisher_count());
+    const std::vector<rclcpp::TopicEndpointInfo> publishers =
+      node->get_publishers_info_by_topic("/fmu/in/trajectory_setpoint");
+    ASSERT_EQ(1U, publishers.size());
+    EXPECT_EQ(rclcpp::DurabilityPolicy::Volatile, publishers.front().qos_profile().durability());
 
     adapter.publish_position_setpoint({2.0, 3.0, 4.0}, 1000, 0.0);
     const std::chrono::steady_clock::time_point message_deadline =
@@ -237,7 +241,16 @@ TEST(Px4Adapter, RevisesTheLocalFrameOnlyWhenItsReferenceOrResetChanges)
     position.ref_lon = 8.0;
     position.ref_alt = 500.0F;
     position.ref_timestamp = 1;
+    position.timestamp = 1000U;
+    position.timestamp_sample = position.timestamp;
+    publisher->publish(position);
+    for (int spin = 0; spin < 2; ++spin) {
+      executor.spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
     const std::function<void(float)> publish_and_wait = [&](const float north_m) {
+        position.timestamp += 10000U;
+        position.timestamp_sample = position.timestamp;
         position.x = north_m;
         publisher->publish(position);
         const std::chrono::steady_clock::time_point deadline =
@@ -252,7 +265,9 @@ TEST(Px4Adapter, RevisesTheLocalFrameOnlyWhenItsReferenceOrResetChanges)
       };
     publish_and_wait(1.0F);
     const std::uint64_t initial_revision = adapter.telemetry().local_frame_revision;
+    const std::uint64_t initial_heading_revision = adapter.telemetry().heading_revision;
     EXPECT_GT(initial_revision, 0U);
+    EXPECT_GT(initial_heading_revision, 0U);
     publish_and_wait(2.0F);
     EXPECT_EQ(adapter.telemetry().local_frame_revision, initial_revision);
     position.ref_lon += 0.001;
@@ -262,8 +277,31 @@ TEST(Px4Adapter, RevisesTheLocalFrameOnlyWhenItsReferenceOrResetChanges)
     ++position.xy_reset_counter;
     publish_and_wait(4.0F);
     EXPECT_EQ(adapter.telemetry().local_frame_revision, initial_revision + 2U);
+    ++position.z_reset_counter;
+    publish_and_wait(5.0F);
+    EXPECT_EQ(adapter.telemetry().local_frame_revision, initial_revision + 3U);
+    EXPECT_EQ(adapter.telemetry().heading_revision, initial_heading_revision);
+    ++position.heading_reset_counter;
+    publish_and_wait(6.0F);
+    EXPECT_EQ(adapter.telemetry().local_frame_revision, initial_revision + 3U);
+    EXPECT_EQ(adapter.telemetry().heading_revision, initial_heading_revision + 1U);
     EXPECT_DOUBLE_EQ(adapter.telemetry().reference_longitude_deg, position.ref_lon);
     executor.remove_node(node);
+  }
+  rclcpp::shutdown();
+}
+
+TEST(FlightCapabilities, StartupSettingsAreReadOnly)
+{
+  rclcpp::init(0, nullptr);
+  {
+    const std::shared_ptr<VehicleControlNode> control = std::make_shared<VehicleControlNode>();
+    EXPECT_FALSE(control->get_parameter("enable_flight_commands").as_bool());
+    EXPECT_EQ("native", control->get_parameter("flight_capability_profile").as_string());
+    EXPECT_FALSE(control->set_parameter(
+      rclcpp::Parameter("enable_flight_commands", true)).successful);
+    EXPECT_FALSE(control->set_parameter(
+      rclcpp::Parameter("flight_capability_profile", "offboard_simulation")).successful);
   }
   rclcpp::shutdown();
 }
@@ -287,11 +325,19 @@ TEST(VehicleState, LandStateFreshnessCoversTheOneSecondPublisherPeriod)
       [&latest](const swarm_interfaces::msg::VehicleState & message) {latest = message;});
     const rclcpp::TimerBase::SharedPtr timer = peer->create_wall_timer(std::chrono::milliseconds(20),
       [position_publisher, status_publisher]() {
+        const rclcpp::Clock clock(RCL_SYSTEM_TIME);
+        const std::uint64_t timestamp_us = static_cast<std::uint64_t>(
+          clock.now().nanoseconds() / 1000);
         px4_msgs::msg::VehicleLocalPosition position;
+        position.timestamp = timestamp_us;
+        position.timestamp_sample = timestamp_us;
         position.xy_valid = true;
         position.z_valid = true;
         position_publisher->publish(position);
-        status_publisher->publish(px4_msgs::msg::VehicleStatus());
+        px4_msgs::msg::VehicleStatus status;
+        status.timestamp = timestamp_us;
+        status.arming_state = px4_msgs::msg::VehicleStatus::ARMING_STATE_DISARMED;
+        status_publisher->publish(status);
       });
     rclcpp::executors::SingleThreadedExecutor executor;
     executor.add_node(control);
@@ -306,23 +352,36 @@ TEST(VehicleState, LandStateFreshnessCoversTheOneSecondPublisherPeriod)
     }
     px4_msgs::msg::VehicleLandDetected landed;
     landed.landed = true;
+    const rclcpp::Clock clock(RCL_SYSTEM_TIME);
+    landed.timestamp = static_cast<std::uint64_t>(clock.now().nanoseconds() / 1000);
     land_publisher->publish(landed);
     const std::chrono::steady_clock::time_point sent = std::chrono::steady_clock::now();
-    while (std::chrono::steady_clock::now() - sent < std::chrono::milliseconds(1300)) {
+    while (std::chrono::steady_clock::now() - sent < std::chrono::seconds(1)) {
+      executor.spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    landed.timestamp = static_cast<std::uint64_t>(clock.now().nanoseconds() / 1000);
+    land_publisher->publish(landed);
+    const std::chrono::steady_clock::time_point last_sent = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - last_sent < std::chrono::milliseconds(1300)) {
       executor.spin_some();
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     EXPECT_TRUE(latest.has_value());
     if (latest) {
       EXPECT_TRUE(latest->position_valid);
+      EXPECT_TRUE(latest->status_valid);
+      EXPECT_TRUE(latest->land_state_valid);
       EXPECT_TRUE(latest->landed);
     }
-    while (std::chrono::steady_clock::now() - sent < std::chrono::milliseconds(2300)) {
+    while (std::chrono::steady_clock::now() - last_sent < std::chrono::milliseconds(2300)) {
       executor.spin_some();
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     if (latest) {
       EXPECT_TRUE(latest->position_valid);
+      EXPECT_TRUE(latest->status_valid);
+      EXPECT_FALSE(latest->land_state_valid);
       EXPECT_FALSE(latest->landed);
     }
     executor.remove_node(control);

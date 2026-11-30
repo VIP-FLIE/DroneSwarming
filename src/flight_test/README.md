@@ -47,8 +47,7 @@ assertions. Position, yaw, validity flags, timestamps, and setpoint counts remai
 Measured state may inform the next test intent; that intent still enters mission execution.
 The runner creates no clients for `vehicle_control/*`.
 
-The runner waits for fresh landed `local_enu` telemetry and the required action servers before
-sending the first goal. Each case checks its own measured outcomes and ends landed, disarmed, and
+The runner waits for fresh root-frame `local_enu` telemetry, a known connection epoch, valid landed and disarmed observations, and the required action servers before sending the first goal. Each case checks its own measured outcomes and ends landed, disarmed, and
 outside Offboard. Explicit landing and FT-01 wait up to 15 seconds after the action result for
 the independent state topic to confirm all three conditions. A failed case attempts a landing action if the vehicle is airborne or remains in
 Offboard. The next case can use the same running simulation; its takeoff action starts a new
@@ -72,6 +71,6 @@ durations without requiring a fixed settling time.
 FT-03 uses a virtual `local_enu` orbit center. The default `vip_windy` world has no building fixture or
 contact monitor. The case makes no building-clearance or collision-safety claim.
 
-Telemetry CSV output includes geographic validity, latitude, longitude, AMSL altitude, and local-frame revision alongside local ENU measurements. Relative mission input is compiled into geographic targets. Standalone trajectory cases retain local ENU coordinates.
+Telemetry CSV output records geographic validity, latitude, longitude, AMSL altitude, uncertainty, connection epoch, local and heading revisions, PX4 sample timestamp, battery validity, and explicit mode and touchdown validity alongside local ENU measurements. A connection or frame change ends a case that uses local measurements. Relative mission input compiles into geographic targets. Standalone trajectory cases retain local ENU coordinates.
 
 FT-07 takes off, flies 3 meters forward at the captured heading, returns to an exact GPS/AMSL target captured after takeoff, moves 2 meters north, and lands. Each observed endpoint must be within 0.75 meters. Run it with `./scripts/test-flights --case FT-07`. Geographic coordinates, frame revision, and local meter measurements are recorded in the telemetry CSV.

@@ -23,6 +23,7 @@
 #include <swarm_interfaces/action/navigate_to.hpp>
 #include <swarm_interfaces/action/orbit_point.hpp>
 #include <swarm_interfaces/action/takeoff.hpp>
+#include <swarm_interfaces/flight_capabilities.hpp>
 #include <swarm_interfaces/msg/vehicle_state.hpp>
 
 namespace vehicle_control
@@ -62,6 +63,37 @@ private:
     OnboardMission
   };
 
+  enum class LocalPhase : std::uint8_t
+  {
+    Pending,
+    Prestream,
+    Entering,
+    Motion,
+    OrbitHandoff,
+    NativeOrbit,
+    Hold,
+    Revoked
+  };
+
+  struct LocalControl
+  {
+    LocalPhase phase{LocalPhase::Pending};
+    std::uint8_t entry_mode{0};
+    std::uint64_t connection_epoch{0};
+    std::uint64_t frame_revision{0};
+    std::optional<std::uint64_t> heading_revision;
+    std::chrono::steady_clock::time_point operation_deadline{};
+    std::chrono::steady_clock::time_point prestream_deadline{};
+    std::chrono::steady_clock::time_point first_setpoint_at{};
+    std::optional<Position> target_position;
+    std::optional<double> target_yaw_rad;
+    std::optional<Position> look_at_position;
+    std::chrono::steady_clock::time_point look_at_updated_at{};
+    bool requires_armed{true};
+    bool requires_airborne{true};
+    bool requires_velocity{false};
+  };
+
   /// Reserves a validated flight goal and optionally requires valid yaw telemetry.
   bool reserve_goal(GoalKind kind, bool require_yaw = false);
   /// Checks whether position telemetry is valid, finite, and recent.
@@ -82,7 +114,8 @@ private:
     float parameter_1, float parameter_2, float parameter_3,
     const std::function<bool(const VehicleTelemetry &)> & predicate,
     const std::function<bool()> & is_cancelled,
-    std::string & failure_message);
+    std::string & failure_message,
+    std::optional<LocalPhase> required_local_phase = std::nullopt);
   /// Waits for an accepted acknowledgment matching command and generation.
   bool wait_for_command_acknowledgement(
     std::uint32_t command, std::uint64_t generation,
@@ -91,16 +124,24 @@ private:
     std::string & failure_message);
   /// Waits through prestream while checking telemetry freshness and cancellation.
   bool wait_for_prestream(
-    const std::chrono::steady_clock::time_point & deadline,
-    const std::function<bool()> & is_cancelled,
-    std::string & failure_message);
-  /// Sets the active target to the latest finite vehicle position.
-  void hold_current_position();
+    const std::function<bool()> & is_cancelled, std::string & failure_message);
+  /// Checks the current phase and revokes control on invalid evidence. Requires the control mutex.
+  bool validate_local_control(
+    const VehicleTelemetry & telemetry, std::chrono::steady_clock::time_point now);
+  /// Starts the bounded prestream or continues an already-owned Offboard stream.
+  bool start_local_control(
+    const std::chrono::steady_clock::time_point & deadline, std::string & failure_message);
+  /// Captures the telemetry snapshot that confirms continuing local authority.
+  bool read_local_control(VehicleTelemetry & telemetry);
+  /// Closes the local publication gate before reporting failure.
+  void release_local_control();
+  /// Authorizes a bounded hold using the current target and confirmed airborne Offboard state.
+  bool retain_local_hold();
   /// Publishes vehicle state with local ENU coordinates and freshness flags.
   void publish_state();
-  /// Publishes requested Offboard prestream and active airborne Offboard setpoints.
+  /// Publishes the current valid local target while its operation owns the stream.
   void publish_control_setpoint();
-  /// Releases the active goal and clears stream state after PX4 exits Offboard.
+  /// Releases the active goal and clears publication unless it authorized a bounded hold.
   void finish_goal();
   /// Queues flight-action work for execution outside ROS callbacks.
   void enqueue(std::function<void()> job);
@@ -122,8 +163,8 @@ private:
     const VehicleTelemetry & current, const VehicleTelemetry & reference) const;
   /// Confirms settled Offboard hold, optionally transitioning from native Hold or Orbit.
   bool establish_offboard_hold(
-    std::string & failure_message, bool allow_mode_transition = true,
-    double settle_timeout_sec = 15.0);
+    std::string & failure_message, const std::function<bool()> & is_interrupted,
+    bool allow_mode_transition = true, double settle_timeout_sec = 15.0);
   /// Uploads a global route and monitors PX4-owned takeoff, waypoints, and landing.
   void execute_onboard_mission(const std::shared_ptr<FlyMissionHandle> & goal_handle);
   /// Confirms native Hold or landed disarm without overriding an operator-selected mode.
@@ -131,7 +172,7 @@ private:
 
   std::shared_ptr<Px4Adapter> px4_adapter_;
   std::unique_ptr<OnboardMission> onboard_mission_;
-  bool enable_flight_commands_{false};
+  swarm_interfaces::FlightCapabilities flight_capabilities_;
   double setpoint_rate_hz_{20.0};
   double telemetry_timeout_sec_{1.0};
   double default_navigation_timeout_sec_{30.0};
@@ -145,16 +186,9 @@ private:
   double takeoff_timeout_sec_{30.0};
   std::uint8_t px4_system_id_{1};
   Position reserved_start_position_{};
-  double reserved_start_yaw_rad_{0.0};
-  Position target_position_{};
-  std::optional<Position> look_at_position_enu_;
-  std::optional<double> target_yaw_rad_;
-  std::optional<std::uint64_t> navigation_frame_revision_;
-  std::chrono::steady_clock::time_point look_at_setpoint_updated_at_{};
-  bool goal_active_{false};
+  GoalKind active_goal_{GoalKind::None};
+  std::optional<LocalControl> local_control_;
   bool landing_command_started_{false};
-  bool stream_requested_{false};
-  bool stream_mode_established_{false};
   std::mutex control_mutex_;
   std::mutex worker_mutex_;
   std::condition_variable worker_condition_;

@@ -52,7 +52,7 @@ Create one run ID and print the export command:
 ```bash
 export DRONE_RUN_ID="$(./scripts/new-run)"
 printf 'export DRONE_RUN_ID=%q\n' "$DRONE_RUN_ID"
-./scripts/mac-sim shell colcon build --symlink-install
+./scripts/mac-sim shell colcon build --symlink-install --cmake-args -DBUILD_TESTING=ON
 ```
 
 Copy the printed export command into each additional Mac terminal. Run the commands below in separate terminals with that same ID.

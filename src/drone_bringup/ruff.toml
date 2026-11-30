@@ -28,8 +28,12 @@ ignore = [
   "CPY001",  # The repository uses a top-level license instead of file headers.
   "INP001",  # ROS launch directories are resource directories, not Python packages.
 ]
+"**/drone_bringup/*.py" = [
+  "CPY001",  # The repository uses a top-level license instead of file headers.
+]
 
 [lint.isort]
+known-first-party = ["drone_bringup"]
 known-third-party = ["launch", "launch_ros"]
 
 [format]

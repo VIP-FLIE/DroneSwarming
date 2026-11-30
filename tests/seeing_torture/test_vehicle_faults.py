@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import time
 import unittest
@@ -11,8 +12,9 @@ from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import Point
 from harness import Harness, navigation_goal, resolve, resolve_batch, trajectory_goal, wait_for
 from px4_msgs.msg import VehicleCommand, VehicleStatus
+from rosgraph_msgs.msg import Clock
 
-from swarm_interfaces.action import FollowTrajectory, NavigateTo, OrbitPoint, Takeoff
+from swarm_interfaces.action import FollowTrajectory, Land, NavigateTo, OrbitPoint, Takeoff
 
 
 class VehicleFaults(unittest.TestCase):
@@ -22,6 +24,141 @@ class VehicleFaults(unittest.TestCase):
         """Create a fresh ROS injector and register bounded process cleanup."""
         self.harness = Harness()
         self.addCleanup(self.harness.close)
+
+    def test_telemetry_expiry_is_independent_of_publication_header(self) -> None:
+        """Expire each PX4 stream while the application state keeps publishing."""
+        source = self.harness.vehicle_control(enabled=False)
+        streams: tuple[tuple[str, str], ...] = (
+            ('publish_position', 'position_valid'),
+            ('publish_status', 'status_valid'),
+            ('publish_land', 'land_state_valid'),
+            ('publish_global', 'global_position_valid'),
+            ('publish_battery', 'battery_available'),
+        )
+        wait_for(lambda: self.harness.states[-1].battery_available)
+        for stream, validity in streams:
+            with self.subTest(stream=stream):
+                before = copy.deepcopy(self.harness.states[-1])
+                setattr(source, stream, False)
+                wait_for(lambda: not getattr(self.harness.states[-1], validity), 3.0)
+                expired = self.harness.states[-1]
+                self.assertNotEqual(expired.header.stamp, before.header.stamp)
+                self.assertEqual(expired.connection_epoch, before.connection_epoch)
+                for _, other_validity in streams:
+                    self.assertEqual(getattr(expired, other_validity), validity != other_validity)
+                if stream == 'publish_battery':
+                    self.assertTrue(math.isnan(expired.battery_percentage))
+                if stream == 'publish_status':
+                    self.assertFalse(expired.armed)
+                    self.assertFalse(expired.offboard)
+                setattr(source, stream, True)
+                wait_for(lambda: getattr(self.harness.states[-1], validity))
+
+    def test_telemetry_rejects_duplicate_and_out_of_order_local_samples(self) -> None:
+        """Keep position, sample chronology, and revisions on one ordered baseline."""
+        source = self.harness.vehicle_control(enabled=False)
+        with self.harness.lock:
+            source.publish_position = False
+        time.sleep(0.12)
+        before = copy.deepcopy(self.harness.states[-1])
+        with self.harness.lock:
+            duplicate = copy.deepcopy(source.local)
+            duplicate.timestamp = before.local_sample_timestamp_us
+            duplicate.timestamp_sample = duplicate.timestamp
+            duplicate.x = 50.0
+            duplicate.xy_reset_counter += 1
+            duplicate.heading_reset_counter += 1
+        source.position_publisher.publish(duplicate)
+        time.sleep(0.02)
+        duplicate.timestamp += 1
+        duplicate.timestamp_sample -= 1
+        source.position_publisher.publish(duplicate)
+        time.sleep(0.12)
+        after = self.harness.states[-1]
+        self.assertEqual(after.local_sample_timestamp_us, before.local_sample_timestamp_us)
+        self.assertEqual(after.local_frame_revision, before.local_frame_revision)
+        self.assertEqual(after.heading_revision, before.heading_revision)
+        self.assertEqual(after.position, before.position)
+        with self.harness.lock:
+            source.local.x = 3.0
+            source.local.heading_reset_counter += 1
+            source.publish_position = True
+        wait_for(lambda: self.harness.states[-1].position.y == 3.0)
+        recovered = self.harness.states[-1]
+        self.assertEqual(recovered.local_frame_revision, before.local_frame_revision)
+        self.assertEqual(recovered.heading_revision, before.heading_revision + 1)
+        self.assertEqual(recovered.connection_epoch, before.connection_epoch)
+
+    def test_telemetry_clock_rollback_requires_advancing_status(self) -> None:
+        """Fence dependent state after a stopped source restarts its boot clock."""
+        source = self.harness.vehicle_control(enabled=False)
+        before = copy.deepcopy(self.harness.states[-1])
+        source.publish_status = False
+        wait_for(lambda: not self.harness.states[-1].status_valid)
+        with self.harness.lock:
+            source.start_monotonic_ns = time.monotonic_ns()
+            restart_status = copy.deepcopy(source.status)
+            restart_status.timestamp = 1
+        source.status_publisher.publish(restart_status)
+        wait_for(lambda: not self.harness.states[-1].position_valid)
+        ambiguous = self.harness.states[-1]
+        self.assertFalse(ambiguous.global_position_valid)
+        self.assertFalse(ambiguous.land_state_valid)
+        self.assertFalse(ambiguous.battery_available)
+        self.assertEqual(ambiguous.connection_epoch, before.connection_epoch)
+        source.publish_status = True
+        wait_for(lambda: self.harness.states[-1].position_valid)
+        recovered = self.harness.states[-1]
+        self.assertTrue(recovered.status_valid)
+        self.assertEqual(recovered.connection_epoch, before.connection_epoch + 1)
+        self.assertGreater(recovered.local_frame_revision, before.local_frame_revision)
+        self.assertGreater(recovered.heading_revision, before.heading_revision)
+
+    def test_telemetry_fused_position_admission_uses_amsl_and_uncertainty(self) -> None:
+        """Apply geographic validity and uncertainty independently of the local reference."""
+        source = self.harness.vehicle_control(enabled=False)
+        with self.harness.lock:
+            source.global_position.alt_ellipsoid = 550.0
+        state = self.harness.states[-1]
+        self.assertAlmostEqual(state.geographic_position.altitude_amsl_m, 503.0)
+        self.assertAlmostEqual(state.horizontal_position_uncertainty_m, 0.2)
+        self.assertAlmostEqual(state.vertical_position_uncertainty_m, 0.4)
+        for field, invalid, valid in (
+            ('lat_lon_valid', False, True),
+            ('alt_valid', False, True),
+            ('dead_reckoning', True, False),
+            ('eph', math.nan, 0.2),
+            ('epv', -1.0, 0.4),
+        ):
+            with self.subTest(field=field):
+                setattr(source.global_position, field, invalid)
+                wait_for(lambda: not self.harness.states[-1].global_position_valid)
+                self.assertTrue(self.harness.states[-1].global_reference_valid)
+                self.assertTrue(self.harness.states[-1].position_valid)
+                setattr(source.global_position, field, valid)
+                wait_for(lambda: self.harness.states[-1].global_position_valid)
+
+    def test_telemetry_ros_clock_reset_cannot_refresh_paused_source(self) -> None:
+        """Keep PX4 readiness on steady time during a stopped and reset ROS clock."""
+        source = self.harness.vehicle_control(enabled=False, use_sim_time=True)
+        clock = self.harness.node.create_publisher(Clock, '/clock', 1)
+        wait_for(lambda: clock.get_subscription_count() == 1)
+        stamp = Clock()
+        stamp.clock.sec = 10
+        clock.publish(stamp)
+        wait_for(lambda: self.harness.states[-1].header.stamp.sec == 10)
+        with self.harness.lock:
+            source.advance_timestamps = False
+        wait_for(lambda: not self.harness.states[-1].status_valid)
+        self.assertEqual(self.harness.states[-1].header.stamp.sec, 10)
+        stamp.clock.sec = 1
+        clock.publish(stamp)
+        wait_for(lambda: self.harness.states[-1].header.stamp.sec == 1)
+        reset = self.harness.states[-1]
+        self.assertFalse(reset.position_valid)
+        self.assertFalse(reset.status_valid)
+        self.assertFalse(reset.global_position_valid)
+        self.assertFalse(self.harness.setpoints)
 
     def test_navigation_positive_control(self) -> None:
         """A finite nearby target must reach the correct NED wire coordinates."""
@@ -41,26 +178,66 @@ class VehicleFaults(unittest.TestCase):
 
     def test_disabled_commands_emit_no_setpoints(self) -> None:
         """The default command gate must also suppress unsolicited Offboard output."""
-        self.harness.vehicle_control(enabled=False)
+        self.harness.vehicle_control(enabled=False, starts_in_offboard=True)
         client = self.harness.client(NavigateTo, 'vehicle_control/navigate_to')
         handle = self.harness.send(client, navigation_goal())
         self.assertFalse(handle.accepted)
         time.sleep(0.2)
-        self.assertEqual(
-            len(self.harness.setpoints),
-            0,
-            'publish_control_setpoint bypassed enable_flight_commands',
-        )
+        self.assertFalse(self.harness.setpoints)
+        self.assertFalse(self.harness.heartbeats)
+        self.assertFalse(self.harness.commands)
 
-    def test_restart_in_offboard_does_not_command_origin(self) -> None:
-        """An Offboard process restart must not send a zero-initialized target."""
+    def test_restart_in_offboard_has_no_authority(self) -> None:
+        """An enabled restart observes external Offboard without publishing or adopting it."""
+        self.harness.vehicle_control(starts_in_offboard=True)
+        self.assertTrue(self.harness.states[-1].offboard)
+        client = self.harness.client(NavigateTo, 'vehicle_control/navigate_to')
+        self.assertFalse(self.harness.send(client, navigation_goal()).accepted)
+        time.sleep(0.3)
+        self.assertFalse(self.harness.setpoints)
+        self.assertFalse(self.harness.heartbeats)
+        self.assertFalse(self.harness.commands)
+
+    def test_native_profile_admits_landing_and_excludes_local_navigation(self) -> None:
+        """The native profile can land through PX4 with no Offboard output."""
+        self.harness.vehicle_control(capability_profile='native')
+        navigation = self.harness.client(NavigateTo, 'vehicle_control/navigate_to')
+        self.assertFalse(self.harness.send(navigation, navigation_goal()).accepted)
+        self.assertFalse(self.harness.commands)
+        landing = self.harness.client(Land, 'vehicle_control/land')
+        handle = self.harness.send(landing, Land.Goal(timeout_sec=3.0))
+        self.assertTrue(handle.accepted)
+        result = self.harness.result(handle)
+        self.assertEqual(result.status, GoalStatus.STATUS_SUCCEEDED)
+        self.assertTrue(result.result.landed)
+        self.assertFalse(self.harness.heartbeats)
+        self.assertFalse(self.harness.setpoints)
+        self.assertEqual(self.harness.commands[0].command, VehicleCommand.VEHICLE_CMD_NAV_LAND)
+
+    def test_retained_hold_expires_with_fresh_offboard_telemetry(self) -> None:
+        """An authorized local result provides only a bounded position hold."""
         self.harness.vehicle_control()
-        wait_for(lambda: bool(self.harness.setpoints))
-        positions: list[list[float]] = [list(point.position) for point in self.harness.setpoints]
-        self.assertTrue(
-            all(math.dist(point, [0.0, 0.0, -3.0]) <= 0.01 for point in positions),
-            f'Uncommanded startup targets instead of a current-position hold: {positions}',
-        )
+        client = self.harness.client(NavigateTo, 'vehicle_control/navigate_to')
+        handle = self.harness.send(client, navigation_goal(east_m=0.0))
+        self.assertTrue(handle.accepted)
+        self.assertTrue(self.harness.result(handle).result.success)
+        retained_count = len(self.harness.heartbeats)
+        wait_for(lambda: len(self.harness.heartbeats) > retained_count)
+        time.sleep(2.1)
+        self.assertTrue(self.harness.states[-1].offboard)
+        self.assertTrue(self.harness.states[-1].status_valid)
+        self.assert_stream_stopped()
+
+    def assert_stream_stopped(self) -> None:
+        """Check subscriber counts after allowing already-delivered samples to drain."""
+        time.sleep(0.12)
+        heartbeat_count = len(self.harness.heartbeats)
+        setpoint_count = len(self.harness.setpoints)
+        command_count = len(self.harness.commands)
+        time.sleep(0.3)
+        self.assertEqual(len(self.harness.heartbeats), heartbeat_count)
+        self.assertEqual(len(self.harness.setpoints), setpoint_count)
+        self.assertEqual(len(self.harness.commands), command_count)
 
     def test_finite_double_target_cannot_become_infinite_px4_float(self) -> None:
         """Finite Point doubles must be rejected before float32 setpoint overflow."""
@@ -108,6 +285,8 @@ class VehicleFaults(unittest.TestCase):
         result = self.harness.result(handle)
         self.assertFalse(result.result.success, 'Navigation succeeded after PX4 left Offboard')
         self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assert_stream_stopped()
+        self.assertEqual(len(self.harness.commands), 1)
 
     def test_navigation_aborts_on_inflight_failsafe(self) -> None:
         """Failsafe activation after acceptance must prevent navigation success."""
@@ -142,8 +321,8 @@ class VehicleFaults(unittest.TestCase):
         self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
         self.assertFalse(result.result.success)
 
-    def test_frame_reset_aborts_navigation_and_recaptures_hold(self) -> None:
-        """Navigation must invalidate its target and hold the post-reset coordinates."""
+    def test_frame_reset_aborts_navigation_and_revokes_stream(self) -> None:
+        """A reset revokes the old target and forbids recapturing Offboard authority."""
         source = self.harness.vehicle_control()
         client = self.harness.client(NavigateTo, 'vehicle_control/navigate_to')
         handle = self.harness.send(client, navigation_goal())
@@ -154,14 +333,16 @@ class VehicleFaults(unittest.TestCase):
             source.local.y = 10.0
         result = self.harness.result(handle)
         self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
-        wait_for(lambda: self.harness.setpoints[-1].position[1] == 10.0)
+        self.assert_stream_stopped()
+        self.assertEqual(self.harness.setpoints[-1].position[1], 3.0)
 
     def test_position_dropout_aborts_and_releases_authority(self) -> None:
-        """Position stream loss must terminate navigation and permit a recovered command."""
+        """Position loss removes authority until a new goal begins from native Hold."""
         source = self.harness.vehicle_control()
         client = self.harness.client(NavigateTo, 'vehicle_control/navigate_to')
         handle = self.harness.send(client, navigation_goal())
         self.assertTrue(handle.accepted)
+        wait_for(lambda: self.harness.setpoints and self.harness.setpoints[-1].position[1] == 3.0)
         with self.harness.lock:
             source.publish_position = False
         result = self.harness.result(handle)
@@ -169,6 +350,10 @@ class VehicleFaults(unittest.TestCase):
         wait_for(lambda: not self.harness.states[-1].position_valid)
         source.publish_position = True
         wait_for(lambda: self.harness.states[-1].position_valid)
+        self.assert_stream_stopped()
+        self.assertFalse(self.harness.send(client, navigation_goal(east_m=0.0)).accepted)
+        source.status.nav_state = VehicleStatus.NAVIGATION_STATE_AUTO_LOITER
+        wait_for(lambda: self.harness.states[-1].holding)
         recovered = self.harness.send(client, navigation_goal(east_m=0.0))
         self.assertTrue(recovered.accepted)
         self.assertTrue(self.harness.result(recovered).result.success)
@@ -265,7 +450,9 @@ class VehicleFaults(unittest.TestCase):
         client = self.harness.client(NavigateTo, 'vehicle_control/navigate_to')
         handle = self.harness.send(client, navigation_goal())
         self.assertTrue(handle.accepted)
+        wait_for(lambda: self.harness.setpoints and self.harness.setpoints[-1].position[1] == 3.0)
         with self.harness.lock:
+            source.publish_global = False
             source.local.x = math.nan
         result = self.harness.result(handle)
         self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
@@ -294,7 +481,7 @@ class VehicleFaults(unittest.TestCase):
     def test_orbit_ack_blackhole_does_not_repeat_command(self) -> None:
         """A missing Orbit ACK must not cause repeated native orbit commands."""
         source = self.harness.vehicle_control()
-        source.acknowledge_commands = False
+        source.acknowledge_orbit = False
         client = self.harness.client(OrbitPoint, 'vehicle_control/orbit_point')
         goal = OrbitPoint.Goal(
             frame_id='local_enu',
@@ -316,7 +503,7 @@ class VehicleFaults(unittest.TestCase):
             1,
         )
 
-    def test_orbit_frame_reset_aborts_and_recovers_hold(self) -> None:
+    def test_orbit_frame_reset_aborts_without_reacquiring_hold(self) -> None:
         """Native Orbit must invalidate a changed estimator reference before progress succeeds."""
         source = self.harness.vehicle_control()
         client = self.harness.client(OrbitPoint, 'vehicle_control/orbit_point')
@@ -336,7 +523,7 @@ class VehicleFaults(unittest.TestCase):
         result = self.harness.result(handle, 4.0)
         self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
         self.assertFalse(result.result.success)
-        self.assertEqual(source.status.nav_state, VehicleStatus.NAVIGATION_STATE_OFFBOARD)
+        self.assertEqual(source.status.nav_state, VehicleStatus.NAVIGATION_STATE_ORBIT)
 
     def test_orbit_subthreshold_teleports_cannot_forge_revolution(self) -> None:
         """Sub-90-degree estimator jumps cannot prove a physical orbit at zero reported velocity."""
