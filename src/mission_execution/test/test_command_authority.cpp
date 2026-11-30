@@ -6,6 +6,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -164,6 +165,7 @@ protected:
     spin_thread_.join();
     executor_.remove_node(mission_);
     executor_.remove_node(peer_);
+    action_clients_.clear();
     mission_.reset();
   }
 
@@ -184,6 +186,8 @@ protected:
     typename rclcpp_action::Client<ActionT>::SharedPtr action_client =
       rclcpp_action::create_client<ActionT>(peer_, operation == "execute_waypoint_mission" ?
       operation : "mission_execution/" + operation);
+    // The client's deleter removes its waitable. Keep it alive during callback-group collection.
+    action_clients_.push_back(action_client);
     EXPECT_TRUE(action_client->wait_for_action_server(test_timeout));
     return action_client;
   }
@@ -195,7 +199,9 @@ protected:
   {
     std::shared_future<typename rclcpp_action::ClientGoalHandle<ActionT>::SharedPtr> response =
       action_client->async_send_goal(goal);
-    EXPECT_EQ(response.wait_for(test_timeout), std::future_status::ready);
+    if (response.wait_for(test_timeout) != std::future_status::ready) {
+      throw std::runtime_error("Timed out waiting for the public action goal response");
+    }
     return response.get();
   }
 
@@ -242,6 +248,7 @@ protected:
   std::unique_ptr<ControlledAction<FollowTrajectory>> trajectory_;
   std::unique_ptr<ControlledAction<OrbitPoint>> orbit_;
   std::unique_ptr<ControlledAction<Land>> land_;
+  std::vector<rclcpp_action::ClientBase::SharedPtr> action_clients_;
   rclcpp::Publisher<swarm_interfaces::msg::VehicleState>::SharedPtr publisher_;
   rclcpp::TimerBase::SharedPtr timer_;
   std::mutex state_mutex_;
@@ -426,6 +433,8 @@ TEST_F(CommandAuthority, InvalidActiveStatusCancelsAndDrainsBeforeLanding)
   const rclcpp_action::ClientGoalHandle<Land>::SharedPtr landing =
     send<Land>(land_client, Land::Goal());
   ASSERT_NE(landing, nullptr);
+  const std::shared_future<rclcpp_action::ClientGoalHandle<Land>::WrappedResult> landing_outcome =
+    land_client->async_get_result(landing);
   EXPECT_EQ(outcome.wait_for(std::chrono::milliseconds(150)), std::future_status::timeout);
   EXPECT_EQ(land_->count(), 0U);
   {
@@ -434,12 +443,22 @@ TEST_F(CommandAuthority, InvalidActiveStatusCancelsAndDrainsBeforeLanding)
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(60));
   navigation_->finish_canceled();
-  ASSERT_EQ(outcome.wait_for(test_timeout), std::future_status::ready);
-  EXPECT_EQ(outcome.get().code, rclcpp_action::ResultCode::ABORTED);
-  EXPECT_NE(outcome.get().result->message.find("state became unknown"), std::string::npos);
+  ASSERT_EQ(outcome.wait_for(test_timeout), std::future_status::ready) <<
+    "Navigation did not return a result after the child canceled";
+  const rclcpp_action::ClientGoalHandle<NavigateTo>::WrappedResult & navigation_result =
+    outcome.get();
+  EXPECT_EQ(navigation_result.code, rclcpp_action::ResultCode::ABORTED);
+  ASSERT_NE(navigation_result.result, nullptr);
+  EXPECT_NE(navigation_result.result->message.find("state became unknown"), std::string::npos);
   ASSERT_TRUE(wait_until([this]() {return land_->count() == 1U;}));
   land_->succeed();
-  EXPECT_TRUE(land_client->async_get_result(landing).get().result->success);
+  ASSERT_EQ(landing_outcome.wait_for(test_timeout), std::future_status::ready) <<
+    "Landing did not return a result after the child succeeded";
+  const rclcpp_action::ClientGoalHandle<Land>::WrappedResult & landing_result =
+    landing_outcome.get();
+  EXPECT_EQ(landing_result.code, rclcpp_action::ResultCode::SUCCEEDED);
+  ASSERT_NE(landing_result.result, nullptr);
+  EXPECT_TRUE(landing_result.result->success);
 }
 
 TEST_F(CommandAuthority, UnavailableAndRejectedChildServersReturnFailure)
@@ -520,21 +539,34 @@ TEST_F(CommandAuthority, ExplicitLandingPreemptsWaypointMission)
 {
   const rclcpp_action::Client<Mission>::SharedPtr action_client = client<Mission>("execute_waypoint_mission");
   const rclcpp_action::ClientGoalHandle<Mission>::SharedPtr handle = send<Mission>(action_client, mission_goal());
+  ASSERT_NE(handle, nullptr);
+  const std::shared_future<rclcpp_action::ClientGoalHandle<Mission>::WrappedResult> mission_outcome =
+    action_client->async_get_result(handle);
   ASSERT_TRUE(wait_until([this]() {return onboard_->count() == 1U;}));
   set_airborne();
   const rclcpp_action::Client<Land>::SharedPtr land_client = client<Land>("land");
   const rclcpp_action::ClientGoalHandle<Land>::SharedPtr landing = send<Land>(land_client, Land::Goal());
   ASSERT_NE(landing, nullptr);
+  const std::shared_future<rclcpp_action::ClientGoalHandle<Land>::WrappedResult> landing_outcome =
+    land_client->async_get_result(landing);
   ASSERT_TRUE(wait_until([this]() {return onboard_->cancellations.load() == 1U;}));
   onboard_->finish_canceled();
   ASSERT_TRUE(wait_until([this]() {return land_->count() == 1U;}));
   land_->succeed();
-  const rclcpp_action::ClientGoalHandle<Mission>::WrappedResult outcome =
-    action_client->async_get_result(handle).get();
+  ASSERT_EQ(mission_outcome.wait_for(test_timeout), std::future_status::ready) <<
+    "Waypoint mission did not return a result after the child canceled";
+  const rclcpp_action::ClientGoalHandle<Mission>::WrappedResult & outcome = mission_outcome.get();
   EXPECT_EQ(outcome.code, rclcpp_action::ResultCode::ABORTED);
+  ASSERT_NE(outcome.result, nullptr);
   EXPECT_EQ(outcome.result->completed_waypoints, 0U);
   EXPECT_EQ(onboard_->count(), 1U);
-  EXPECT_TRUE(land_client->async_get_result(landing).get().result->success);
+  ASSERT_EQ(landing_outcome.wait_for(test_timeout), std::future_status::ready) <<
+    "Landing did not return a result after the child succeeded";
+  const rclcpp_action::ClientGoalHandle<Land>::WrappedResult & landing_result =
+    landing_outcome.get();
+  EXPECT_EQ(landing_result.code, rclcpp_action::ResultCode::SUCCEEDED);
+  ASSERT_NE(landing_result.result, nullptr);
+  EXPECT_TRUE(landing_result.result->success);
 }
 
 TEST_F(CommandAuthority, LateAcceptanceIsCanceledAndBlocksOverlappingLanding)
