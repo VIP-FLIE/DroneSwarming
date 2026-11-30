@@ -48,8 +48,54 @@ task progress. A peer can rejoin during the same commissioned boot with a newer 
 The pinned amd64 workspace image built `swarm_interfaces`, `swarm_geometry`, and
 `swarm_coordination` with the host network disabled. Five coordinator package suites passed 24 cases,
 including local command repeat, Land priority, incompatible peer evidence, rejoin, and independent
-touchdown on a synthetic ROS graph. Dual PX4 flight, measured recovery containment, verified boot
-rebind during flight, and Pi workload and hardware qualification remain open.
+touchdown on a synthetic ROS graph.
+
+## Dual-PX4 fixed-sector qualification
+
+The networkless amd64 run at `2f43b318471065b99849deae3208f3d923abdfa6` started on 2026-11-30 at
+23:40:51 UTC. Both aircraft consumed one local takeoff marker and completed their four-waypoint
+native routes by 23:44:43 UTC. The test sent no further ground requests. Each command trace addressed
+its own system ID, 2 or 3, and independent PX4 status confirmed that each aircraft armed and disarmed.
+The loopback PX4 heartbeat stayed active.
+
+Gazebo recorded 3,102 paired pose samples. Both aircraft flew simultaneously and stayed in their
+owned reserves. The sampled minimum separation was 45.29 meters. The final positions were within
+two meters of their assigned landings. The fixed-sector application exited zero. The separate
+peer-loss subcase in the same run stopped before the fault injection because the harness expected a
+different ROS launch PID log format. Both earlier preflight runs at `77795d8` stopped before arming
+because the coordinator expected a leading slash in the telemetry frame. The runtime and synthetic
+fixture now use the frame emitted by the vehicle controller.
+
+Artifacts are in `run-logs/fleet-sitl-test-20261130T234051Z-X0ZXTv/runs/20261130T234337Z/`.
+The baseline results are `console/fixed-sectors.log`, `fixed-sectors-dds.json`, and
+`fixed-sectors-gazebo-enu.json`.
+
+The corrected peer-loss scenario passed at `dfd63c5a4a0a783c0177cec88aeb8b34e1613b80`. Both
+aircraft were airborne when the test paused only the Alpha coordinator. Bravo expired Alpha's
+report at 23:52:11.561 UTC and received a newer report from the same boot at 23:52:13.161 UTC.
+Both PX4 controllers stayed armed during the pause and continued publishing separate DDS state.
+The aircraft completed four waypoints each and disarmed in their own reserves by 23:52:47 UTC.
+All 3,078 paired Gazebo samples stayed within those reserves. The sampled minimum separation was
+46.33 meters. The runner exited zero and preserved two PX4 ULogs.
+
+The peer-loss run is in `run-logs/fleet-sitl-test-20261130T234618Z-Mag8o0/runs/20261130T235142Z/`.
+Its application log records expiry and rejoin. The harness records controller and trajectory
+evidence in `fixed-sectors-peer-loss-dds.json` and `fixed-sectors-peer-loss-gazebo-enu.json`.
+
+## Admission response loss
+
+The public executor gives Land priority over an already admitted route. The coordinator queues
+Land behind an unresolved native mission admission because the ordinary goal and Land use different
+action endpoints. A 10-second receiver-local deadline changes the task observation to unknown and
+logs the independent recovery requirement. The durable takeoff claim prevents replay. A separate
+marker records the correlated admission response. An unresolved claim preserves the Land ordering
+barrier after coordinator restart. On `dfd63c5`, the isolated coordinator package checks passed
+all 26 deterministic and synthetic ROS cases in five suites. The tests cover the admission deadline,
+late response, and retained ordering barrier. Live admission-response loss and recovery after
+coordinator restart still require PX4 qualification.
+
+Measured contingency recovery under Return or low battery, verified new-boot rebind in flight,
+and Pi workload and hardware qualification remain open.
 
 ## Implementation
 
