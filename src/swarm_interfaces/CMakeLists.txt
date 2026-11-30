@@ -11,6 +11,7 @@ find_package(std_msgs REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/VehicleState.msg"
   "msg/GeographicPosition.msg"
+  "msg/PeerStatus.msg"
   "msg/TrajectoryPoint.msg"
   "msg/SearchRegion.msg"
   "msg/TaskAssignment.msg"

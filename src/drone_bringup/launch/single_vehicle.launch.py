@@ -20,6 +20,9 @@ def generate_launch_description() -> LaunchDescription:
         'flight_capability_profile': ParameterValue(
             LaunchConfiguration('flight_capability_profile'), value_type=str
         ),
+        'require_explicit_landing': ParameterValue(
+            LaunchConfiguration('require_explicit_landing'), value_type=bool
+        ),
         'local_supervisor_socket': ParameterValue(
             LaunchConfiguration('local_supervisor_socket'), value_type=str
         ),
@@ -65,6 +68,11 @@ def generate_launch_description() -> LaunchDescription:
             default_value='native',
             choices=['native', 'offboard_simulation'],
             description='Native mission and landing, or experimental simulation operations',
+        ),
+        DeclareLaunchArgument(
+            'require_explicit_landing',
+            default_value='false',
+            description='Require a fixed recovery position for stored waypoint missions',
         ),
         DeclareLaunchArgument(
             'local_supervisor_socket',

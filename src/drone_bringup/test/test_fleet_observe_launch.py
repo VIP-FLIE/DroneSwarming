@@ -56,7 +56,7 @@ class FleetObserveLaunchTest(unittest.TestCase):
         graph = node.get_node_names_and_namespaces()
         if any(
             graph.count((name, namespace)) != 1
-            for name in ('vehicle_control', 'mission_execution', 'mission_planner')
+            for name in ('vehicle_control', 'mission_execution', 'mission_planner', 'peer_status')
         ):
             return False
         subscriptions = node.get_subscriber_names_and_types_by_node('vehicle_control', namespace)
@@ -68,10 +68,14 @@ class FleetObserveLaunchTest(unittest.TestCase):
         public_actions = dict(
             get_action_server_names_and_types_by_node(node, 'mission_execution', namespace)
         )
+        peer_subscriptions = dict(node.get_subscriber_names_and_types_by_node('peer_status', namespace))
+        peer_aircraft = 'alpha' if aircraft == 'bravo' else 'bravo'
         return (
             any(topic.startswith(f'{expected_prefix}vehicle_status') for topic in px4_topics)
             and all(topic.startswith(expected_prefix) for topic in px4_topics)
             and f'{namespace}/mission_execution/takeoff' in public_actions
+            and f'/fleet_sim/{peer_aircraft}/peer_status' in peer_subscriptions
+            and f'{namespace}/vehicle_state' in peer_subscriptions
         )
 
 
