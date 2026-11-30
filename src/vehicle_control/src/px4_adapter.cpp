@@ -2,6 +2,7 @@
 #include "vehicle_control/px4_adapter.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -143,7 +144,8 @@ struct Px4Adapter::Implementation
           (message.xy_global &&
           (message.ref_lat != telemetry.reference_latitude_deg ||
           message.ref_lon != telemetry.reference_longitude_deg)) ||
-          (message.z_global && message.ref_alt != telemetry.reference_altitude_amsl_m);
+          (message.z_global &&
+          static_cast<double>(message.ref_alt) != telemetry.reference_altitude_amsl_m);
         if (has_frame_changed) {
           ++telemetry.local_frame_revision;
         }
@@ -369,7 +371,7 @@ struct Px4Adapter::Implementation
       result.offboard = false;
       result.failsafe = false;
       result.in_transition_mode = false;
-      result.vehicle_type = px4_msgs::msg::VehicleStatus::VEHICLE_TYPE_UNKNOWN;
+      result.vehicle_type = px4_msgs::msg::VehicleStatus::VEHICLE_TYPE_UNSPECIFIED;
       result.navigation_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_MAX;
     }
     if (!result.land_state_valid) {
