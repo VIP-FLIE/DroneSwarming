@@ -64,6 +64,17 @@ action and PX4 observations. `px4/instance-N/log` contains each controller's ULo
 The fleet runner verifies crossed-link rejection, separately commanded aircraft, and concurrent
 requests after a fresh controller start.
 
+Run the DDS security assessment separately.
+
+```bash
+scripts/test-workspace fleet-sitl --security
+```
+
+The assessment compares access to actual XRCE status with SROS2 enforcement on and off. It also
+uses temporary test enclaves in ROS domain 43 to check authorized peer status delivery, mock
+operator Land, and denial of a peer's raw PX4 command publisher. The agent and mock policy
+verdicts are in the run's `console` directory.
+
 The application provides no obstacle detection, collision avoidance, peer discovery, automatic search allocation, or peer-failure reassignment. The default world provides no building-contact or obstacle-clearance validation.
 
 Passing SITL does not establish hardware readiness. The [testing guide](../testing/README.md#coordinate-migration-validation) records completed checks and remaining limits. Land and confirm disarming before stopping the application; a stored PX4 mission can continue after ROS exits.
