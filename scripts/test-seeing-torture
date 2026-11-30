@@ -2,11 +2,13 @@
 set -Eeuo pipefail
 
 repository_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-artifact_directory="$(mktemp -d "$repository_root/run-logs/seeing-torture-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")"
+log_root="$repository_root/run-logs"
+mkdir -p -- "$log_root"
+artifact_directory="$(mktemp -d "$log_root/seeing-torture-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")"
 image="${SEEING_TORTURE_IMAGE:-drone-swarming:px4-v1.17.0}"
 
 printf 'Seeing torture artifacts: %s\n' "$artifact_directory"
-docker run --rm --init --network none --cpus 2 --memory 3g --pids-limit 256 \
+docker run --rm --init --network none --ipc private --cpus 2 --memory 3g --pids-limit 256 \
     --mount "type=bind,src=$repository_root,dst=/source,readonly" \
     --mount "type=bind,src=$artifact_directory,dst=/artifacts" \
     --env ROS_DOMAIN_ID=83 --env ROS_LOCALHOST_ONLY=1 \
