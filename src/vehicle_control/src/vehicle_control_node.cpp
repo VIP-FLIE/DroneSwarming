@@ -1602,7 +1602,8 @@ void VehicleControlNode::execute_follow_trajectory(
     [goal_handle]() {return goal_handle->is_canceling() || !rclcpp::ok();};
   const std::function<bool()> is_shutdown = []() {return !rclcpp::ok();};
   std::chrono::steady_clock::time_point last_feedback = started_at;
-  std::chrono::steady_clock::time_point stable_since{};
+  TrajectoryProgress progress;
+  bool request_recovery_hold = false;
   std::string failure_message;
 
   RCLCPP_INFO(
@@ -1639,6 +1640,7 @@ void VehicleControlNode::execute_follow_trajectory(
               "vehicle moved more than 1 m from the first trajectory point before execution");
     }
 
+    const auto schedule_started_at = std::chrono::steady_clock::now();
     while (std::chrono::steady_clock::now() < deadline) {
       if (is_cancelled()) {
         result->success = false;
@@ -1679,7 +1681,8 @@ void VehicleControlNode::execute_follow_trajectory(
 
       const std::chrono::steady_clock::time_point current_time =
         std::chrono::steady_clock::now();
-      const double elapsed_sec = std::chrono::duration<double>(current_time - started_at).count();
+      const double elapsed_sec =
+        std::chrono::duration<double>(current_time - schedule_started_at).count();
       const TrajectorySample target = interpolate_trajectory(goal->points, elapsed_sec);
       {
         std::lock_guard<std::mutex> lock(control_mutex_);
@@ -1693,35 +1696,45 @@ void VehicleControlNode::execute_follow_trajectory(
       const double yaw_error_rad = goal->control_yaw ?
         std::abs(angular_error(target.yaw_enu_rad, telemetry.yaw_enu_rad)) :
         std::numeric_limits<double>::quiet_NaN();
+      const double measured_elapsed_sec = std::max(
+        0.0, std::chrono::duration<double>(
+          telemetry.local_observation.received - schedule_started_at).count());
+      const bool yaw_and_velocity_settled =
+        (!goal->control_yaw || yaw_error_rad <= yaw_tolerance_rad) && telemetry.velocity_valid &&
+        horizontal_speed(telemetry.velocity_enu) <= orbit_hold_velocity_tolerance_mps &&
+        std::abs(telemetry.velocity_enu[2]) <= orbit_hold_velocity_tolerance_mps;
+      progress = advance_trajectory(
+        goal->points, position_tolerance_m,
+        {telemetry.position_enu, measured_elapsed_sec,
+          telemetry.local_observation.sample_timestamp_us.value_or(0U),
+          yaw_and_velocity_settled}, progress);
       const bool at_final_point = elapsed_sec >= trajectory_duration_sec;
-      if (at_final_point && position_error_m <= position_tolerance_m &&
-        (!goal->control_yaw || yaw_error_rad <= yaw_tolerance_rad))
-      {
-        if (stable_since == std::chrono::steady_clock::time_point{}) {
-          stable_since = current_time;
-        } else if (current_time - stable_since >= std::chrono::duration<double>(
-          minimum_trajectory_settle_duration_sec))
-        {
-          if (!retain_local_hold()) {
-            throw std::runtime_error("Trajectory lost local authority before hold handoff");
-          }
-          result->success = true;
-          result->final_distance_m = static_cast<float>(position_error_m);
-          if (goal->control_yaw) {
-            result->final_yaw_error_rad = static_cast<float>(yaw_error_rad);
-          }
-          result->message = goal->control_yaw ?
-            "Timed trajectory completed and final position and yaw settled" :
-            "Timed trajectory completed and final position settled";
-          RCLCPP_INFO(
-            get_logger(), "FollowTrajectory succeeded (distance=%.2f m, yaw_controlled=%s)",
-            position_error_m, goal->control_yaw ? "true" : "false");
-          goal_handle->succeed(result);
-          finish_goal();
-          return;
+      if (progress.state == TrajectoryState::Complete) {
+        if (!retain_local_hold()) {
+          throw std::runtime_error("Trajectory lost local authority before hold handoff");
         }
-      } else {
-        stable_since = std::chrono::steady_clock::time_point{};
+        result->success = true;
+        result->final_distance_m = static_cast<float>(position_error_m);
+        if (goal->control_yaw) {
+          result->final_yaw_error_rad = static_cast<float>(yaw_error_rad);
+        }
+        result->message = "Timed trajectory visited every checkpoint and settled in Offboard hold";
+        RCLCPP_INFO(get_logger(), "%s", result->message.c_str());
+        goal_handle->succeed(result);
+        finish_goal();
+        return;
+      }
+      if (progress.state == TrajectoryState::MissedCheckpoint) {
+        request_recovery_hold = true;
+        throw std::runtime_error(
+                "Missed trajectory checkpoint " + std::to_string(progress.checkpoints_visited + 1U));
+      }
+      if (progress.state == TrajectoryState::ExcessiveError) {
+        request_recovery_hold = true;
+        throw std::runtime_error("Trajectory tracking error exceeded 2 m for 0.5 s");
+      }
+      if (progress.state == TrajectoryState::ObservationGap) {
+        throw std::runtime_error("Trajectory estimator sample gap exceeded 250 ms");
       }
 
       if (current_time - last_feedback >= feedback_interval) {
@@ -1730,7 +1743,9 @@ void VehicleControlNode::execute_follow_trajectory(
         feedback->elapsed_sec = static_cast<float>(elapsed_sec);
         feedback->distance_to_target_m = static_cast<float>(position_error_m);
         feedback->yaw_error_rad = static_cast<float>(yaw_error_rad);
-        feedback->status = at_final_point ? "settling" : "tracking";
+        feedback->status = (at_final_point ? "settling" : "tracking") +
+          std::string("; measured checkpoints ") + std::to_string(progress.checkpoints_visited) +
+          "/" + std::to_string(goal->points.size());
         goal_handle->publish_feedback(feedback);
         last_feedback = current_time;
       }
@@ -1741,7 +1756,20 @@ void VehicleControlNode::execute_follow_trajectory(
       "trajectory timed out before final position settled";
     throw std::runtime_error(failure_message);
   } catch (const std::exception & exception) {
-    release_local_control();
+    std::string recovery_detail;
+    if (request_recovery_hold) {
+      if (establish_offboard_hold(
+          recovery_detail, is_shutdown, false, navigation_cancel_hold_timeout_sec) &&
+        retain_local_hold())
+      {
+        recovery_detail = "Offboard recovery hold confirmed";
+      } else {
+        release_local_control();
+        recovery_detail = "Offboard recovery hold unconfirmed: " + recovery_detail;
+      }
+    } else {
+      release_local_control();
+    }
     result->success = false;
     const VehicleTelemetry telemetry = px4_adapter_->telemetry();
     if (telemetry.position_valid && is_finite_position(telemetry.position_enu)) {
@@ -1769,14 +1797,12 @@ void VehicleControlNode::execute_follow_trajectory(
                  << " rad, yaw_tolerance=" << yaw_tolerance_rad << " rad";
     }
     diagnostic << ')';
-    result->message = diagnostic.str();
-    if (is_cancelled()) {
-      RCLCPP_WARN(get_logger(), "FollowTrajectory canceled: %s", result->message.c_str());
-      goal_handle->canceled(result);
-    } else {
-      RCLCPP_ERROR(get_logger(), "FollowTrajectory failed: %s", result->message.c_str());
-      goal_handle->abort(result);
+    if (!recovery_detail.empty()) {
+      diagnostic << ". " << recovery_detail;
     }
+    result->message = diagnostic.str();
+    RCLCPP_ERROR(get_logger(), "FollowTrajectory failed: %s", result->message.c_str());
+    goal_handle->abort(result);
     finish_goal();
   }
 }
@@ -1958,7 +1984,11 @@ bool VehicleControlNode::establish_offboard_hold(
   }
 
   const std::chrono::steady_clock::time_point settle_deadline = deadline_after(settle_timeout_sec);
-  std::chrono::steady_clock::time_point stable_since{};
+  std::uint64_t last_sample_us = 0U;
+  std::optional<std::uint64_t> stable_since_us;
+  constexpr std::uint64_t maximum_sample_gap_us = 250000U;
+  constexpr auto settle_us =
+    std::chrono::duration_cast<std::chrono::microseconds>(orbit_hold_settle_duration).count();
   while (std::chrono::steady_clock::now() < settle_deadline) {
     if (is_interrupted()) {
       failure_message = "Offboard hold confirmation interrupted";
@@ -1974,17 +2004,21 @@ bool VehicleControlNode::establish_offboard_hold(
       telemetry.velocity_valid && horizontal_speed(telemetry.velocity_enu) <=
       orbit_hold_velocity_tolerance_mps &&
       std::abs(telemetry.velocity_enu[2]) <= orbit_hold_velocity_tolerance_mps;
-    if (is_stable) {
-      if (stable_since == std::chrono::steady_clock::time_point{}) {
-        stable_since = std::chrono::steady_clock::now();
-      } else if (std::chrono::steady_clock::now() - stable_since >= orbit_hold_settle_duration) {
-        RCLCPP_INFO(
-          get_logger(), "Offboard position hold confirmed (position_error=%.2f m)",
-          position_error);
-        return true;
+    const std::uint64_t sample_us = telemetry.local_observation.sample_timestamp_us.value_or(0U);
+    if (sample_us > last_sample_us) {
+      if (!is_stable || sample_us - last_sample_us > maximum_sample_gap_us) {
+        stable_since_us.reset();
       }
-    } else {
-      stable_since = std::chrono::steady_clock::time_point{};
+      last_sample_us = sample_us;
+      if (is_stable) {
+        stable_since_us = stable_since_us.value_or(sample_us);
+        if (sample_us - *stable_since_us >= static_cast<std::uint64_t>(settle_us)) {
+          RCLCPP_INFO(
+            get_logger(), "Offboard position hold confirmed (position_error=%.2f m)",
+            position_error);
+          return true;
+        }
+      }
     }
     std::this_thread::sleep_for(worker_poll_interval);
   }

@@ -19,6 +19,12 @@ constexpr double maximum_vertical_extent_m = 8.0;
 constexpr double maximum_segment_speed_mps = 4.0;
 constexpr double maximum_acceleration_mps2 = 3.0;
 constexpr double maximum_yaw_rate_radps = 2.0;
+constexpr double checkpoint_early_allowance_sec = 0.5;
+constexpr double checkpoint_late_allowance_sec = 1.5;
+constexpr double maximum_tracking_error_m = 2.0;
+constexpr std::uint64_t maximum_observation_gap_us = 250000U;
+constexpr std::uint64_t tracking_error_timeout_us = 500000U;
+constexpr std::uint64_t trajectory_settle_duration_us = 500000U;
 
 double wrap_angle(const double angle_rad)
 {
@@ -28,6 +34,11 @@ double wrap_angle(const double angle_rad)
 Position point_position(const swarm_interfaces::msg::TrajectoryPoint & point)
 {
   return {point.position.x, point.position.y, point.position.z};
+}
+
+double separation(const Position & left, const Position & right)
+{
+  return std::hypot(left[0] - right[0], left[1] - right[1], left[2] - right[2]);
 }
 
 Position segment_velocity(
@@ -186,6 +197,66 @@ TrajectorySample interpolate_trajectory(
     return {position, yaw};
   }
   return {point_position(points.back()), static_cast<double>(points.back().yaw_rad)};
+}
+
+TrajectoryProgress advance_trajectory(
+  const std::vector<swarm_interfaces::msg::TrajectoryPoint> & points,
+  const double position_tolerance_m, const TrajectoryObservation & observation,
+  TrajectoryProgress progress)
+{
+  const std::uint64_t timestamp_us = observation.sample_timestamp_us;
+  if (progress.state != TrajectoryState::Tracking ||
+    timestamp_us <= progress.last_sample_timestamp_us)
+  {
+    return progress;
+  }
+  if (progress.last_sample_timestamp_us != 0U &&
+    timestamp_us - progress.last_sample_timestamp_us > maximum_observation_gap_us)
+  {
+    progress.state = TrajectoryState::ObservationGap;
+    return progress;
+  }
+  progress.last_sample_timestamp_us = timestamp_us;
+
+  if (progress.checkpoints_visited < points.size()) {
+    const auto & checkpoint = points[progress.checkpoints_visited];
+    const double offset_sec = observation.elapsed_sec -
+      static_cast<double>(checkpoint.time_from_start_sec);
+    if (offset_sec > checkpoint_late_allowance_sec) {
+      progress.state = TrajectoryState::MissedCheckpoint;
+      return progress;
+    }
+    if (offset_sec >= -checkpoint_early_allowance_sec &&
+      separation(observation.position_enu, point_position(checkpoint)) <= position_tolerance_m)
+    {
+      ++progress.checkpoints_visited;
+    }
+  }
+
+  const TrajectorySample target = interpolate_trajectory(points, observation.elapsed_sec);
+  const double error_m = separation(observation.position_enu, target.position_enu);
+  if (error_m > maximum_tracking_error_m) {
+    progress.excessive_error_since_us = progress.excessive_error_since_us.value_or(timestamp_us);
+    if (timestamp_us - *progress.excessive_error_since_us >= tracking_error_timeout_us) {
+      progress.state = TrajectoryState::ExcessiveError;
+      return progress;
+    }
+  } else {
+    progress.excessive_error_since_us.reset();
+  }
+
+  const bool settled = progress.checkpoints_visited == points.size() &&
+    observation.elapsed_sec >= static_cast<double>(points.back().time_from_start_sec) &&
+    error_m <= position_tolerance_m && observation.yaw_and_velocity_settled;
+  if (settled) {
+    progress.stable_since_us = progress.stable_since_us.value_or(timestamp_us);
+    if (timestamp_us - *progress.stable_since_us >= trajectory_settle_duration_us) {
+      progress.state = TrajectoryState::Complete;
+    }
+  } else {
+    progress.stable_since_us.reset();
+  }
+  return progress;
 }
 
 }  // namespace vehicle_control
