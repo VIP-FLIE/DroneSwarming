@@ -56,7 +56,7 @@ bool matches_stored_mission(
 /// Reduces an ordered, sender-verified observation for one selected plan.
 MissionProgress advance_mission_progress(
   MissionProgress previous, const MissionCurrent & current,
-  std::uint32_t plan_id, std::uint16_t item_count);
+  std::uint32_t plan_id, std::uint16_t item_count, std::uint16_t final_position_index);
 
 /// Owns the MAVLink mission protocol; flight-mode commands remain in the PX4 adapter.
 class OnboardMission
