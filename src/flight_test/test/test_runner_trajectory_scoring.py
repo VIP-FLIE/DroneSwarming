@@ -72,7 +72,7 @@ def test_ft02_accepts_path_without_a_fixed_stop_duration() -> None:
     ]
 
     runner: FlightTestRunner = score_trajectory_case(
-        flight_samples, FlightTestRunner._run_fast_stop_and_return
+        flight_samples, FlightTestRunner._run_stop_and_return
     )
 
     assert all(assertion['passed'] for assertion in runner.assertions)
@@ -90,7 +90,7 @@ def test_ft02_rejects_deviation_from_the_commanded_path() -> None:
 
     with pytest.raises(AssertionError, match='out-and-back path error'):
         score_trajectory_case(
-            flight_samples, FlightTestRunner._run_fast_stop_and_return
+            flight_samples, FlightTestRunner._run_stop_and_return
         )
 
 
@@ -104,7 +104,7 @@ def test_ft02_requires_return_after_outbound_visit() -> None:
 
     with pytest.raises(AssertionError, match='return position error'):
         score_trajectory_case(
-            flight_samples, FlightTestRunner._run_fast_stop_and_return
+            flight_samples, FlightTestRunner._run_stop_and_return
         )
 
 
@@ -119,7 +119,7 @@ def test_ft02_rejects_gross_observed_overspeed() -> None:
 
     with pytest.raises(AssertionError, match='out-and-back horizontal speed'):
         score_trajectory_case(
-            flight_samples, FlightTestRunner._run_fast_stop_and_return
+            flight_samples, FlightTestRunner._run_stop_and_return
         )
 
 
