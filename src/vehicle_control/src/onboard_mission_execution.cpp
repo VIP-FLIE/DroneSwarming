@@ -78,7 +78,7 @@ void VehicleControlNode::execute_onboard_mission(
     const OnboardPlan plan = build_onboard_plan(*goal, reference, default_position_tolerance_m_);
     onboard_mission_->upload(plan, is_cancelled);
     const VehicleTelemetry after_upload = px4_adapter_->telemetry();
-    const std::optional<GlobalPosition> after_upload_global = global_position(after_upload);
+    const std::optional<GlobalPosition> after_upload_global = after_upload.geographic_position;
     const std::optional<Position> movement = after_upload_global ? global_to_enu(
       *after_upload_global, swarm_geometry::from_message(goal->starting_position)) : std::nullopt;
     if (is_cancelled() || !has_fresh_control_telemetry(after_upload, true) ||
@@ -122,7 +122,7 @@ void VehicleControlNode::execute_onboard_mission(
     while (!is_cancelled()) {
       const VehicleTelemetry telemetry = px4_adapter_->telemetry();
       if (!has_fresh_control_telemetry(telemetry, false) || !onboard_mission_->is_connected() ||
-        telemetry.failsafe || !global_position(telemetry)) {
+        telemetry.failsafe || !telemetry.geographic_position) {
         throw std::runtime_error("PX4 mission monitoring lost fresh DDS or MAVLink telemetry");
       }
       const std::int32_t current = onboard_mission_->current_item();
@@ -164,7 +164,7 @@ void VehicleControlNode::execute_onboard_mission(
       feedback->distance_to_target_m = std::numeric_limits<float>::quiet_NaN();
       if (result->completed_waypoints < goal->waypoint_positions.size() && current > 0) {
         feedback->current_waypoint = result->completed_waypoints + 1;
-        const std::optional<GlobalPosition> current_global = global_position(telemetry);
+        const std::optional<GlobalPosition> current_global = telemetry.geographic_position;
         const std::optional<Position> offset = current_global ? global_to_enu(
           swarm_geometry::from_message(goal->waypoint_positions[result->completed_waypoints]),
           *current_global) : std::nullopt;

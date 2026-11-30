@@ -23,13 +23,16 @@ VehicleTelemetry reference()
   telemetry.reference_altitude_amsl_m = 500.0;
   telemetry.position_enu = {10.0, 20.0, 1.0};
   telemetry.local_frame_revision = 7;
+  telemetry.geographic_position = enu_to_global(
+    telemetry.position_enu, telemetry.reference_latitude_deg, telemetry.reference_longitude_deg,
+    telemetry.reference_altitude_amsl_m);
   return telemetry;
 }
 
 swarm_interfaces::action::FlyMission::Goal route()
 {
   swarm_interfaces::action::FlyMission::Goal goal;
-  goal.starting_position = swarm_geometry::to_message(*global_position(reference()));
+  goal.starting_position = swarm_geometry::to_message(*reference().geographic_position);
   goal.takeoff_position = goal.starting_position;
   goal.takeoff_position.altitude_amsl_m += 3.0;
   goal.waypoint_timeout_sec = 30.0F;
@@ -92,17 +95,16 @@ TEST(OnboardPlan, TakeoffOnlyRouteSupportsFiniteOrbitHandoffWithoutLanding)
   EXPECT_EQ(plan.items[0].command, MAV_CMD_NAV_TAKEOFF);
 }
 
-TEST(OnboardPlan, RejectsMissingGlobalReferenceAndAcceptsLocalRevisionChanges)
+TEST(OnboardPlan, RequiresFusedPositionIndependentOfLocalReference)
 {
   VehicleTelemetry telemetry = reference();
-  telemetry.xy_global = false;
+  telemetry.geographic_position.reset();
   EXPECT_THROW(build_onboard_plan(route(), telemetry, 0.5), std::invalid_argument);
   telemetry = reference();
   ++telemetry.local_frame_revision;
-  EXPECT_NO_THROW(build_onboard_plan(route(), telemetry, 0.5));
-  telemetry = reference();
+  telemetry.xy_global = false;
   telemetry.reference_latitude_deg = std::numeric_limits<double>::quiet_NaN();
-  EXPECT_THROW(build_onboard_plan(route(), telemetry, 0.5), std::invalid_argument);
+  EXPECT_NO_THROW(build_onboard_plan(route(), telemetry, 0.5));
 }
 
 TEST(OnboardPlan, RejectsNonfiniteAndOutOfBoundsInputs)
@@ -148,7 +150,9 @@ TEST(OnboardPlan, EncodedTargetsRemainIdenticalAfterEstimatorOriginChanges)
 TEST(OnboardPlan, MovementInvalidatesTheCapturedGeographicStart)
 {
   VehicleTelemetry moved = reference();
-  moved.position_enu[0] += 2.0;
+  const GlobalPosition start = *moved.geographic_position;
+  moved.geographic_position = enu_to_global(
+    {2.0, 0.0, 0.0}, start.latitude_deg, start.longitude_deg, start.altitude_amsl_m);
   EXPECT_THROW(build_onboard_plan(route(), moved, 0.5), std::invalid_argument);
 }
 

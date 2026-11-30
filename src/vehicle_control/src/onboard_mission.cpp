@@ -53,7 +53,7 @@ OnboardPlan build_onboard_plan(
   const swarm_interfaces::action::FlyMission::Goal & goal,
   const VehicleTelemetry & reference, const double default_tolerance_m)
 {
-  const std::optional<GlobalPosition> current = global_position(reference);
+  const std::optional<GlobalPosition> current = reference.geographic_position;
   const GlobalPosition start = swarm_geometry::from_message(goal.starting_position);
   const std::optional<Position> start_offset = current ? global_to_enu(*current, start) : std::nullopt;
   const std::optional<Position> takeoff_offset = global_to_enu(

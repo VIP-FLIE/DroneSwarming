@@ -27,7 +27,9 @@ std::optional<swarm_interfaces::action::NavigateTo::Goal> local_navigation_goal(
   if (goal.frame_id == "local_enu") {
     return goal;
   }
-  if (goal.frame_id != "wgs84" || !global_position(telemetry)) {
+  if (goal.frame_id != "wgs84" || !telemetry.geographic_position ||
+    !telemetry.position_valid || !telemetry.xy_global || !telemetry.z_global)
+  {
     return std::nullopt;
   }
   const GlobalPosition reference{telemetry.reference_latitude_deg,
@@ -225,7 +227,8 @@ VehicleControlNode::VehicleControlNode()
     onboard_mission_ = std::make_unique<OnboardMission>(mission_connection_url, px4_system_id_);
   }
 
-  px4_adapter_ = std::make_shared<Px4Adapter>(*this, topic_prefix, px4_system_id_);
+  px4_adapter_ = std::make_shared<Px4Adapter>(
+    *this, topic_prefix, px4_system_id_, std::chrono::duration<double>(telemetry_timeout_sec_));
   state_publisher_ = create_publisher<swarm_interfaces::msg::VehicleState>("vehicle_state", 10);
   control_timer_ = create_wall_timer(
     std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -510,14 +513,14 @@ bool VehicleControlNode::reserve_goal(
   }
   if (!has_fresh_control_telemetry(telemetry, true)) {
     const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
-    const double position_age_sec = telemetry.has_position ?
-      std::chrono::duration<double>(now - telemetry.position_received).count() :
+    const double position_age_sec = telemetry.local_observation.source_timestamp_us != 0U ?
+      std::chrono::duration<double>(now - telemetry.local_observation.received).count() :
       std::numeric_limits<double>::quiet_NaN();
-    const double status_age_sec = telemetry.has_status ?
-      std::chrono::duration<double>(now - telemetry.status_received).count() :
+    const double status_age_sec = telemetry.status_observation.source_timestamp_us != 0U ?
+      std::chrono::duration<double>(now - telemetry.status_observation.received).count() :
       std::numeric_limits<double>::quiet_NaN();
-    const double land_age_sec = telemetry.has_land_state ?
-      std::chrono::duration<double>(now - telemetry.land_state_received).count() :
+    const double land_age_sec = telemetry.land_observation.source_timestamp_us != 0U ?
+      std::chrono::duration<double>(now - telemetry.land_observation.received).count() :
       std::numeric_limits<double>::quiet_NaN();
     RCLCPP_WARN(
       get_logger(), "Rejecting %s: telemetry unavailable or stale (position_valid=%s, "
@@ -601,29 +604,13 @@ bool VehicleControlNode::reserve_goal(
 bool VehicleControlNode::has_fresh_control_telemetry(
   const VehicleTelemetry & telemetry, const bool require_land_state) const
 {
-  const std::chrono::steady_clock::time_point current_time = std::chrono::steady_clock::now();
-  const std::function<bool(const std::chrono::steady_clock::time_point &, double)> is_recent =
-    [&current_time](
-      const std::chrono::steady_clock::time_point & received, const double timeout_sec) {
-      const std::chrono::steady_clock::duration age = current_time - received;
-      return age >= std::chrono::steady_clock::duration::zero() &&
-             age <= std::chrono::duration<double>(timeout_sec);
-    };
-  return has_fresh_position(telemetry) && telemetry.has_status &&
-         is_recent(telemetry.status_received, telemetry_timeout_sec_) &&
-         (!require_land_state ||
-         (telemetry.has_land_state && is_recent(telemetry.land_state_received,
-         std::max(telemetry_timeout_sec_, minimum_land_state_timeout_sec))));
+  return telemetry.position_valid && telemetry.status_valid &&
+         (!require_land_state || telemetry.land_state_valid);
 }
 
 bool VehicleControlNode::has_fresh_position(const VehicleTelemetry & telemetry) const
 {
-  const std::chrono::steady_clock::duration age =
-    std::chrono::steady_clock::now() - telemetry.position_received;
-  return telemetry.has_position && telemetry.position_valid &&
-         is_finite_position(telemetry.position_enu) &&
-         age >= std::chrono::steady_clock::duration::zero() &&
-         age <= std::chrono::duration<double>(telemetry_timeout_sec_);
+  return telemetry.position_valid;
 }
 
 bool VehicleControlNode::has_same_local_reference(
@@ -808,9 +795,7 @@ void VehicleControlNode::hold_current_position()
 {
   const VehicleTelemetry telemetry = px4_adapter_->telemetry();
   std::lock_guard<std::mutex> lock(control_mutex_);
-  if (telemetry.has_position && telemetry.position_valid &&
-    is_finite_position(telemetry.position_enu))
-  {
+  if (telemetry.position_valid) {
     target_position_ = telemetry.position_enu;
   }
   target_yaw_rad_.reset();
@@ -823,7 +808,9 @@ void VehicleControlNode::publish_state()
   const VehicleTelemetry telemetry = px4_adapter_->telemetry();
   swarm_interfaces::msg::VehicleState state{};
   state.header.stamp = now();
-  state.header.frame_id = "local_enu";
+  const std::string vehicle_namespace(get_namespace());
+  state.header.frame_id = vehicle_namespace == "/" ?
+    "local_enu" : vehicle_namespace.substr(1) + "/local_enu";
   state.position.x = telemetry.position_enu[0];
   state.position.y = telemetry.position_enu[1];
   state.position.z = telemetry.position_enu[2];
@@ -831,39 +818,39 @@ void VehicleControlNode::publish_state()
   state.velocity.y = telemetry.velocity_enu[1];
   state.velocity.z = telemetry.velocity_enu[2];
   state.position_valid = has_fresh_position(telemetry);
-  state.velocity_valid = telemetry.velocity_valid && state.position_valid;
+  state.velocity_valid = telemetry.velocity_valid;
   state.yaw_rad = static_cast<float>(telemetry.yaw_enu_rad);
-  state.yaw_valid = telemetry.yaw_valid && state.position_valid;
+  state.yaw_valid = telemetry.yaw_valid;
   state.setpoint_publication_count = telemetry.setpoint_publication_count;
+  state.connection_epoch = telemetry.connection_epoch;
   state.local_frame_revision = telemetry.local_frame_revision;
-  state.global_reference_valid = state.position_valid && telemetry.xy_global && telemetry.z_global &&
-    std::isfinite(telemetry.reference_latitude_deg) &&
-    std::isfinite(telemetry.reference_longitude_deg) &&
-    std::isfinite(telemetry.reference_altitude_amsl_m) &&
-    telemetry.reference_latitude_deg >= -90.0 && telemetry.reference_latitude_deg <= 90.0 &&
-    telemetry.reference_longitude_deg >= -180.0 && telemetry.reference_longitude_deg <= 180.0;
-  const std::optional<GlobalPosition> current_global = global_position(telemetry);
-  state.global_position_valid = state.position_valid && current_global.has_value();
-  if (state.global_position_valid) {
-    state.geographic_position = swarm_geometry::to_message(*current_global);
+  state.heading_revision = telemetry.heading_revision;
+  state.local_sample_timestamp_us = telemetry.local_observation.sample_timestamp_us.value_or(0U);
+  state.global_reference_valid = telemetry.xy_global && telemetry.z_global &&
+    swarm_geometry::is_valid({
+      telemetry.reference_latitude_deg, telemetry.reference_longitude_deg,
+      telemetry.reference_altitude_amsl_m});
+  if (state.global_reference_valid) {
+    state.reference_latitude_deg = telemetry.reference_latitude_deg;
+    state.reference_longitude_deg = telemetry.reference_longitude_deg;
+    state.reference_altitude_amsl_m = telemetry.reference_altitude_amsl_m;
   }
-  state.reference_latitude_deg = telemetry.reference_latitude_deg;
-  state.reference_longitude_deg = telemetry.reference_longitude_deg;
-  state.reference_altitude_amsl_m = telemetry.reference_altitude_amsl_m;
-  const std::chrono::steady_clock::time_point current_time = std::chrono::steady_clock::now();
-  const std::chrono::steady_clock::duration status_age = current_time - telemetry.status_received;
-  const std::chrono::steady_clock::duration land_age = current_time - telemetry.land_state_received;
-  const std::chrono::duration<double> freshness(telemetry_timeout_sec_);
-  state.armed = telemetry.has_status && status_age <= freshness && telemetry.armed;
-  state.offboard = telemetry.has_status && status_age <= freshness && telemetry.offboard;
-  state.holding = telemetry.has_status && status_age <= freshness && telemetry.navigation_state ==
+  state.global_position_valid = telemetry.geographic_position.has_value();
+  if (telemetry.geographic_position) {
+    state.geographic_position = swarm_geometry::to_message(*telemetry.geographic_position);
+    state.horizontal_position_uncertainty_m = telemetry.horizontal_position_uncertainty_m;
+    state.vertical_position_uncertainty_m = telemetry.vertical_position_uncertainty_m;
+  }
+  state.status_valid = telemetry.status_valid;
+  state.armed = telemetry.armed;
+  state.offboard = telemetry.offboard;
+  state.holding = state.status_valid && telemetry.navigation_state ==
     px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
-  state.mission = telemetry.has_status && status_age <= freshness && telemetry.navigation_state ==
+  state.mission = state.status_valid && telemetry.navigation_state ==
     px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_MISSION;
-  state.landed = telemetry.has_land_state &&
-    land_age >= std::chrono::steady_clock::duration::zero() &&
-    land_age <= std::chrono::duration<double>(std::max(telemetry_timeout_sec_, minimum_land_state_timeout_sec)) &&
-    telemetry.landed;
+  state.failsafe = telemetry.failsafe;
+  state.land_state_valid = telemetry.land_state_valid;
+  state.landed = telemetry.landed;
   state.battery_available = telemetry.battery_available;
   state.battery_percentage = telemetry.battery_percentage;
   state_publisher_->publish(state);
@@ -872,8 +859,8 @@ void VehicleControlNode::publish_state()
 void VehicleControlNode::publish_control_setpoint()
 {
   const VehicleTelemetry telemetry = px4_adapter_->telemetry();
-  const bool landed_and_disarmed = telemetry.has_land_state && telemetry.landed &&
-    telemetry.has_status && !telemetry.armed;
+  const bool landed_and_disarmed = telemetry.land_state_valid && telemetry.landed &&
+    telemetry.status_valid && !telemetry.armed;
   Position position{};
   std::optional<double> yaw_enu_rad;
   bool should_publish = false;
@@ -897,7 +884,7 @@ void VehicleControlNode::publish_control_setpoint()
       stream_requested_ = false;
       stream_mode_established_ = false;
     }
-    if (stream_requested_ && stream_mode_established_ && telemetry.has_status &&
+    if (stream_requested_ && stream_mode_established_ && telemetry.status_valid &&
       telemetry.offboard == false && has_fresh_control_telemetry(telemetry, false))
     {
       stream_requested_ = false;
@@ -941,7 +928,7 @@ void VehicleControlNode::finish_goal()
   landing_command_started_ = false;
   target_yaw_rad_.reset();
   look_at_position_enu_.reset();
-  if (telemetry.has_status && telemetry.offboard == false &&
+  if (telemetry.status_valid && telemetry.offboard == false &&
     has_fresh_control_telemetry(telemetry, false))
   {
     stream_requested_ = false;
@@ -1883,7 +1870,7 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
     goal_handle->publish_feedback(approach_feedback);
     std::chrono::steady_clock::time_point last_feedback = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point last_position_received =
-      reference_telemetry.position_received;
+      reference_telemetry.local_observation.received;
     RCLCPP_INFO(
       get_logger(), "Orbit mode stable; waiting for commanded radius %.2f m and altitude %.2f m",
       radius_m, center_position[2]);
@@ -1902,9 +1889,9 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
       if (!has_same_local_reference(current, reference_telemetry)) {
         throw std::runtime_error("PX4 local position reference or reset counter changed during Orbit");
       }
-      if (current.position_received != last_position_received) {
+      if (current.local_observation.received != last_position_received) {
         const OrbitProgressSample sample = orbit_progress.update(current.position_enu);
-        last_position_received = current.position_received;
+        last_position_received = current.local_observation.received;
         radial_error_m = sample.radial_error_m;
         completed_revolutions = sample.completed_revolutions;
         feedback_status = sample.in_orbit_band ? "orbiting" : "approaching_circle";
