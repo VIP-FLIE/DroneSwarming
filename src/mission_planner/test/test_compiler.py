@@ -114,6 +114,36 @@ def test_fleet_members_select_only_their_assignment() -> None:
         compile_plan(encoded, 'uav_3', start())
 
 
+def test_explicit_landing_is_fixed_and_can_be_the_only_destination() -> None:
+    mission = assignment()
+    mission['landing_position'] = {
+        'latitude_deg': 47.0,
+        'longitude_deg': 8.0,
+        'altitude_amsl_m': 500.0,
+    }
+    mission['path'] = {'type': 'waypoints', 'points': []}
+    planned = compile_plan(document(mission), 'uav_1', start(30, 0, 0))
+    assert planned.landing_position == REFERENCE
+    assert planned.waypoint_positions == ()
+    mission.pop('landing_position')
+    with pytest.raises(ValueError, match='requires an explicit landing position'):
+        compile_plan(document(mission), 'uav_1', start())
+
+
+def test_explicit_landing_respects_the_route_envelope_and_requires_native_landing() -> None:
+    mission = assignment()
+    mission['landing_position'] = {
+        'latitude_deg': 47.0,
+        'longitude_deg': 8.03,
+        'altitude_amsl_m': 500.0,
+    }
+    with pytest.raises(ValueError, match='landing exceeds the configured horizontal'):
+        compile_plan(document(mission), 'uav_1', start())
+    mission['path'] = {'type': 'circle'}
+    with pytest.raises(ValueError, match='without a circle'):
+        compile_plan(document(mission), 'uav_1', start())
+
+
 @pytest.mark.parametrize('identifiers', [['uav_1', 'uav_1'], ['*']])
 def test_duplicate_and_wildcard_vehicle_ids_are_rejected(
     identifiers: list[str],

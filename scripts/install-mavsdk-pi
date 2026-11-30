@@ -34,7 +34,7 @@ build_directory="$(mktemp -d /tmp/drone-mavsdk.XXXXXXXX)"
 trap 'rm -rf -- "$build_directory"' EXIT
 
 apt-get update
-apt-get install --no-install-recommends --no-upgrade -y \
+apt-get install --no-install-recommends --no-upgrade -y libjsoncpp-dev \
     build-essential cmake git libssl-dev curl zip unzip autoconf libtool pkg-config python3
 git clone --depth 1 --branch "v${mavsdk_version}" --recursive \
     https://github.com/mavlink/MAVSDK.git "$build_directory/source"

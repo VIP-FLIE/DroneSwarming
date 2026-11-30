@@ -49,7 +49,16 @@ from swarm_interfaces.action import (
     Takeoff,
 )
 from swarm_interfaces.msg import GeographicPosition, TrajectoryPoint, VehicleState
-from torture_local_supervisor import LocalSupervisorPeer
+from torture_local_supervisor import (
+    CLAIM,
+    OWNED,
+    RENEW,
+    REQUEST,
+    RESPONSE,
+    RETAINED,
+    VERSION,
+    LocalSupervisorPeer,
+)
 from torture_provenance import sha256_file
 from torture_runner import verify_isolation
 
@@ -239,20 +248,23 @@ class DirectLocalSupervisor:
     def exchange(self, operation: int, goal_id: bytes) -> int:
         """Send one exact packet and return the verified response phase."""
         if self.socket is None:
-            raise ConnectionError('Local test supervisor disconnected')
+            message = 'Local test supervisor disconnected'
+            raise ConnectionError(message)
         self.sequence += 1
-        self.socket.sendall(struct.pack('!BBQ16s', 1, operation, self.sequence, goal_id))
-        version, phase, sequence, epoch = struct.unpack('!BBQQ', self.socket.recv(18))
-        if version != 1 or sequence != self.sequence or epoch == 0:
-            raise RuntimeError('Malformed test supervisor response')
+        self.socket.sendall(REQUEST.pack(VERSION, operation, self.sequence, goal_id))
+        version, phase, sequence, epoch = RESPONSE.unpack(self.socket.recv(RESPONSE.size))
+        if version != VERSION or sequence != self.sequence or epoch == 0:
+            message = 'Malformed test supervisor response'
+            raise RuntimeError(message)
         return phase
 
     def claim(self, handle: ClientGoalHandle) -> None:
         """Transfer authority to the exact UUID returned by the ROS action server."""
         with self.lock:
             goal_id = bytes(handle.goal_id.uuid)
-            if self.exchange(1, goal_id) != 3:
-                raise RuntimeError('Controller denied its accepted local test goal')
+            if self.exchange(CLAIM, goal_id) != OWNED:
+                message = 'Controller denied its accepted local test goal'
+                raise RuntimeError(message)
             self.goal_id = goal_id
 
     def refresh(self) -> None:
@@ -264,7 +276,7 @@ class DirectLocalSupervisor:
                 if self.goal_id is None:
                     continue
                 try:
-                    if self.exchange(2, self.goal_id) in (3, 4):
+                    if self.exchange(RENEW, self.goal_id) in (OWNED, RETAINED):
                         continue
                 except (OSError, RuntimeError, struct.error):
                     pass
@@ -432,7 +444,10 @@ class Harness:
         client = ActionClient(self.node, action_type, name, callback_group=self.group)
         self.clients.append(client)
         if name.startswith('vehicle_control/') and action_type in (
-            Takeoff, NavigateTo, FollowTrajectory, OrbitPoint
+            Takeoff,
+            NavigateTo,
+            FollowTrajectory,
+            OrbitPoint,
         ):
             self.direct_local_clients.add(client)
         if not client.wait_for_server(timeout_sec=DISCOVERY_TIMEOUT_SEC):
@@ -481,8 +496,7 @@ class Harness:
     def close(self) -> None:
         """Terminate real nodes before stopping their peers, including faulted actions."""
         self.stopping.set()
-        if self.direct_supervisor is not None:
-            self.direct_supervisor.close()
+        self.close_direct_supervisor()
         shutdown_signals: dict[int, signal.Signals] = {}
         failed_shutdowns: dict[int, int | None] = {}
         for process in self.processes:
@@ -528,6 +542,11 @@ class Harness:
         """Stop the synthetic lease peer after the executor process exits."""
         if self.local_supervisor is not None:
             self.local_supervisor.close()
+
+    def close_direct_supervisor(self) -> None:
+        """Close the raw-action test client's supervision before process cleanup."""
+        if self.direct_supervisor is not None:
+            self.direct_supervisor.close()
 
 
 class StateSource:

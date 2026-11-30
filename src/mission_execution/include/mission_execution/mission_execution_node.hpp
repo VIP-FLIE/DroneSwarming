@@ -116,6 +116,7 @@ private:
     const std::optional<swarm_interfaces::msg::VehicleState> & captured_state = std::nullopt);
 
   swarm_interfaces::FlightCapabilities flight_capabilities_;
+  bool require_explicit_landing_{false};
   double telemetry_timeout_sec_{1.0};
   double starting_position_timeout_sec_{10.0};
   double action_server_timeout_sec_{10.0};

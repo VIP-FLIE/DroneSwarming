@@ -88,6 +88,14 @@ class MissionPlanner(Node):
                 )
                 for position in instructions.waypoint_positions
             ]
+            if instructions.landing_position is not None:
+                landing: GeographicOrigin = instructions.landing_position
+                response.has_explicit_landing_position = True
+                response.landing_position = GeographicPosition(
+                    latitude_deg=landing.latitude_deg,
+                    longitude_deg=landing.longitude_deg,
+                    altitude_amsl_m=landing.altitude_amsl_m,
+                )
             if instructions.orbit_center_geographic is not None:
                 center: GeographicOrigin = instructions.orbit_center_geographic
                 response.orbit_after_waypoints = True

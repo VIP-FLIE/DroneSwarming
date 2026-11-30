@@ -261,6 +261,9 @@ VehicleControlNode::VehicleControlNode()
   if (flight_capabilities_.allows(true)) {
     local_supervisor_ = std::make_unique<LocalSupervisor>(supervisor_path);
   }
+  startup_setting.additional_constraints.clear();
+  startup_setting.description = "Require a fixed WGS84 and AMSL recovery destination on stored routes";
+  require_explicit_landing_ = declare_parameter<bool>("require_explicit_landing", false, startup_setting);
   rcl_interfaces::msg::ParameterDescriptor fixed_setting;
   fixed_setting.read_only = true;
   const std::string topic_prefix =
@@ -543,6 +546,10 @@ VehicleControlNode::VehicleControlNode()
   onboard_server_ = rclcpp_action::create_server<FlyMission>(
     this, "vehicle_control/fly_mission",
     [this](const rclcpp_action::GoalUUID & goal_id, std::shared_ptr<const FlyMission::Goal> goal) {
+      if (require_explicit_landing_ && !goal->has_explicit_landing_position) {
+        RCLCPP_WARN(get_logger(), "Rejecting onboard mission without an explicit landing position");
+        return rclcpp_action::GoalResponse::REJECT;
+      }
       try {
         static_cast<void>(build_onboard_plan(*goal, px4_adapter_->telemetry(), default_position_tolerance_m_));
       } catch (const std::exception & exception) {

@@ -88,6 +88,7 @@ class MissionInstructions:
     orbit_radius_m: float = 0.0
     orbit_speed_mps: float = 0.0
     orbit_timeout_sec: float = 0.0
+    landing_position: GeographicOrigin | None = None
 
 
 @dataclass(frozen=True)
@@ -101,10 +102,11 @@ class FlightIntent:
     orbit: CircleOrbit | None
     origin: GeographicOrigin | None
     geographic_waypoints: tuple[GeographicOrigin, ...] | None = None
+    landing_position: GeographicOrigin | None = None
 
 
 def parse_origin(value: JsonValue) -> GeographicOrigin:
-    """Decode an explicit shared geographic origin with an AMSL height."""
+    """Decode WGS84 coordinates and explicit AMSL height."""
     origin: dict[str, JsonValue] = object_fields(
         value, {'latitude_deg', 'longitude_deg', 'altitude_amsl_m'}
     )
@@ -194,7 +196,7 @@ def parse_intent(entry: dict[str, JsonValue]) -> FlightIntent:
     object_fields(
         entry,
         required | {'vehicle_ids'},
-        {'origin', 'altitude_amsl_m'},
+        {'origin', 'altitude_amsl_m', 'landing_position'},
     )
     frame_value: JsonValue = entry['frame_id']
     if frame_value not in ('relative_enu', 'relative_body', 'shared_enu', 'wgs84'):
@@ -226,6 +228,18 @@ def parse_intent(entry: dict[str, JsonValue]) -> FlightIntent:
         raise ValueError('shared_enu requires a geographic origin')
     if frame == 'relative_body' and origin is not None:
         raise ValueError('relative_body does not accept a geographic origin')
+    landing_position: GeographicOrigin | None = (
+        parse_origin(entry['landing_position']) if 'landing_position' in entry else None
+    )
+    if landing_position is not None and path.get('type') == 'circle':
+        raise ValueError('explicit landing position requires native landing without a circle')
+    if path.get('type') == 'waypoints' and path.get('points') == []:
+        object_fields(path, {'type', 'points'})
+        if landing_position is None:
+            raise ValueError('an empty waypoint route requires an explicit landing position')
+        return FlightIntent(
+            frame, altitude_m, acceptance_m, (), None, origin, landing_position=landing_position
+        )
     geographic_waypoints: tuple[GeographicOrigin, ...] | None = None
     if frame == 'wgs84' and altitude_amsl_m is not None:
         if path.get('type') == 'waypoints':
@@ -247,6 +261,7 @@ def parse_intent(entry: dict[str, JsonValue]) -> FlightIntent:
         orbit,
         origin,
         geographic_waypoints,
+        landing_position,
     )
 
 
@@ -349,7 +364,7 @@ def compile_plan(
         return enu_to_geographic(east_m, north_m, intent.takeoff_altitude_m, starting_global)
 
     def validate_destination(
-        position: GeographicOrigin, stage: str, radius_m: float = 0.0
+        position: GeographicOrigin, stage: str, radius_m: float = 0.0, *, requires_climb: bool = True
     ) -> None:
         """Bound geographic destinations in meters about the captured launch position."""
         east_m, north_m, up_m = geographic_to_enu(position, starting_global)
@@ -358,10 +373,10 @@ def compile_plan(
             > limits.maximum_distance_m + POSITION_COMPARISON_TOLERANCE_M
         ):
             raise ValueError(f'{stage} exceeds the configured horizontal distance from mission start')
-        if not 0.0 < up_m <= limits.maximum_altitude_m + POSITION_COMPARISON_TOLERANCE_M:
-            raise ValueError(
-                f'{stage} altitude must be above mission start and within the configured limit'
-            )
+        if abs(up_m) > limits.maximum_altitude_m + POSITION_COMPARISON_TOLERANCE_M:
+            raise ValueError(f'{stage} altitude exceeds the configured limit from mission start')
+        if requires_climb and up_m <= 0.0:
+            raise ValueError(f'{stage} altitude must be above mission start')
 
     positions: tuple[GeographicOrigin, ...] = (
         intent.geographic_waypoints
@@ -373,8 +388,16 @@ def compile_plan(
     )
     for index, position in enumerate(positions, start=1):
         validate_destination(position, f'waypoint {index}')
+    if intent.landing_position is not None:
+        validate_destination(intent.landing_position, 'landing', requires_climb=False)
     if intent.orbit is None:
-        return MissionInstructions(takeoff_climb_m, positions, acceptance_radius_m, None)
+        return MissionInstructions(
+            takeoff_climb_m,
+            positions,
+            acceptance_radius_m,
+            None,
+            landing_position=intent.landing_position,
+        )
     orbit: CircleOrbit = intent.orbit
     radius_m: float = _encode_positive_float32(
         orbit.radius_m, 'orbit radius (m)', limits.maximum_orbit_radius_m, MINIMUM_ORBIT_RADIUS_M

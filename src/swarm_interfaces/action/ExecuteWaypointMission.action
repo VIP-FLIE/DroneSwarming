@@ -13,6 +13,9 @@ geometry_msgs/Point[] waypoint_offsets
 float32 position_tolerance_m
 float32 waypoint_timeout_sec
 bool land_after_waypoints
+# An explicit WGS84 and AMSL recovery destination for embedded native landing.
+bool has_explicit_landing_position
+swarm_interfaces/GeographicPosition landing_position
 # Requests native ROI heading toward the geographic or resolved relative point.
 bool look_at_point_of_interest
 # Point-of-interest offset in the selected relative frame from the captured start.

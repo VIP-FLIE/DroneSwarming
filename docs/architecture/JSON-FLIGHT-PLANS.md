@@ -14,7 +14,7 @@ sequenceDiagram
     Caller->>Executor: ExecuteFlightPlan(JSON content)
     Executor->>Executor: Reserve command and capture start state
     Executor->>Planner: PlanFlight(JSON, vehicle ID, start state)
-    Planner-->>Executor: Geographic waypoints and optional geographic orbit center
+    Planner-->>Executor: Geographic waypoints and optional orbit center or landing position
     Executor->>Executor: Validate geographic route and meter-based bounds
     Executor->>Control: FlyMission(fixed geographic route)
     Control->>PX4: Upload geographic Takeoff, waypoints, optional Land
@@ -43,6 +43,8 @@ Relative ENU routes use the vehicle's captured geographic start. Relative body r
 `VehicleState.connection_epoch` identifies the captured connection. A changed epoch before dispatch invalidates the captured launch state. `VehicleState.local_frame_revision` identifies changes to the estimator's local reference. Geographic destinations remain fixed across local resets during planning and execution. A finite circle retains a geographic center until it is projected into the current local frame at handoff; subsequent local resets abort that orbit.
 
 Cancellation or explicit landing interrupts a pending planning request. A late planning response cannot start flight. Uploaded-route cancellation confirms native Hold and ends the ROS action. JSON missions start landed and disarmed. Successful completion requires the selected assignment's exact waypoint count and fresh landed and disarmed state in the original connection epoch.
+
+Version 2 assigns a fixed WGS84/AMSL `landing_position` for native landing. The selected assignment can contain zero waypoints with this position. Fleet launch can require this field by setting the startup-only `require_explicit_landing` parameter on mission execution and vehicle control. See the [explicit landing example](../../src/mission_planner/examples/explicit-landing-fleet.json).
 
 ## Fleet limits
 

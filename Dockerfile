@@ -24,7 +24,7 @@ ENV ROS_DISTRO=${ROS_DISTRO} \
 SHELL ["/bin/bash", "-o", "pipefail", "-x", "-c"]
 
 RUN apt-get update \
-    && apt-get install --no-install-recommends -y clangd g++ util-linux \
+    && apt-get install --no-install-recommends -y clangd g++ libjsoncpp-dev util-linux \
     && rm -rf /var/lib/apt/lists/*
 
 RUN source /etc/os-release \

@@ -15,7 +15,7 @@ flowchart LR
     Control -->|VehicleState| Executor
     Executor <-->|Local Offboard supervision| Control
     Control <-->|DDS telemetry and commands| PX4[PX4]
-    Control <-->|MAVLink upload and progress| PX4
+    Control <-->|MAVLink upload, readback, and plan progress| PX4
 ```
 
 `mission_execution` validates intent, captures mission state, admits one ordinary command, and dispatches child actions. An explicit landing request interrupts ordinary work and waits for the child to terminate before dispatching landing. An unknown child outcome blocks further dispatch.
