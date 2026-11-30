@@ -22,9 +22,12 @@ if [[ "$tier" == packages ]] && (($# > 0)); then
     printf 'The %s tier takes no arguments.\n' "$tier" >&2
     exit 2
 fi
-if [[ "$tier" == fleet-sitl ]] && { (($# > 1)) || { (($# == 1)) && [[ "$1" != --security ]]; }; }; then
-    printf 'Usage: %s fleet-sitl [--security]\n' "${0##*/}" >&2
-    exit 2
+if [[ "$tier" == fleet-sitl ]] && (($# > 0)); then
+    if ! { (($# == 1)) && [[ "$1" == --security ]]; } &&
+        ! { (($# == 2)) && [[ "$1" == --case && "$2" =~ ^fixed-sectors(-peer-loss|-suite)?$ ]]; }; then
+        printf 'Usage: %s fleet-sitl [--security | --case fixed-sectors|fixed-sectors-peer-loss|fixed-sectors-suite]\n' "${0##*/}" >&2
+        exit 2
+    fi
 fi
 if [[ "$tier" == sitl ]] && (($# > 0)); then
     if (($# != 2 && $# != 4)) || [[ "$1" != --case || ! "$2" =~ ^(FT-0[0-7]|RECOVERY-0[1-6]|NATIVE-0[1-2])$ ]] ||
@@ -136,7 +139,7 @@ if [[ "$tier" == sitl ]]; then
     exec bash tests/run-headless-sitl "${2:-FT-01}" "${4:-topic}"
 fi
 if [[ "$tier" == fleet-sitl ]]; then
-    exec bash tests/run-fleet-sitl "$@"
+    exec bash tests/run-fleet-sitl "${2:-${1:-all}}"
 fi
 for argument in "$@"; do
     if [[ "$argument" == --trace-rmw ]]; then

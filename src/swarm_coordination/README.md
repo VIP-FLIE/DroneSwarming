@@ -66,7 +66,7 @@ The landing box encloses the other reserves for in-place local Land. Each modell
 meter of clearance inside the declared boxes.
 
 - The coordinator sends a single public `execute_waypoint_mission` request with WGS84 waypoints,
-  the declared climb, and an explicit WGS84 landing destination. Departure requires fresh local
+  the declared climb, and an explicit WGS84 landing destination. Departure requires fresh identity-verified local
   landed/disarmed telemetry and a climb inside the declared departure and hold reserves. The
   coordinator also requires a current, compatible, boot-bound observation from every configured peer.
 - The local operator creates a regular `takeoff` marker in the aircraft's private sortie directory.
@@ -111,6 +111,30 @@ expects launch pads at east −25 and +25 meters, north zero, in its shared site
 `uav_alpha/takeoff` or `uav_bravo/takeoff` locally to authorize that aircraft's route. Create
 the corresponding `land` file for local recovery. Retain the dispatch files throughout the sortie,
 including across process restarts.
+
+## Dual-PX4 test
+
+Run the fixed-sector scenario in the networkless fleet harness:
+
+```bash
+./scripts/test-workspace fleet-sitl --case fixed-sectors
+```
+
+The scenario writes both takeoff markers once, then observes the two coordinators and PX4
+controllers passively. It checks matching plan digests and waypoint progress on each peer topic,
+each controller's own command and arming evidence, and disarm after landing. The harness records
+independent Gazebo poses for both aircraft and checks simultaneous flight, containment in each
+owner's reserve, and position at the planned landing. Find the pose trace in
+`run-logs/fleet-sitl-test-*/runs/*/fixed-sectors-gazebo-enu.json`. The same run records per-aircraft
+commands and task status in `fixed-sectors-dds.json`.
+
+Run `./scripts/test-workspace fleet-sitl --case fixed-sectors-peer-loss` to pause only the Alpha
+coordinator while both PX4 controllers are airborne. The harness checks that Bravo expires Alpha's
+observation locally while both controllers keep publishing independent DDS status. It resumes Alpha
+and checks same-boot rejoin with a newer report. Both aircraft must still land within their owned
+reserves. Pass `--case fixed-sectors-suite` to run both scenarios with a fresh pair of simulated
+controllers for each case. The PX4 test heartbeat stays on loopback. After marker consumption the
+test sends no ground requests.
 
 ## Coordination transport requirements
 
