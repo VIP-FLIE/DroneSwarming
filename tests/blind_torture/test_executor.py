@@ -449,10 +449,11 @@ class PlannerPeerTorture(ExecutorFixture):
         self.assertEqual(self.peer.received, [])
 
     def test_real_planner_executor_handoff(self) -> None:
-        self.boot(airborne=False)
         self.launch('mission_planner', vehicle_id='uav_1')
         self.planner()
         self.canary()
+        self.node.destroy_client(self.plan_client)
+        self.boot(airborne=False)
         handle = self.send(
             'mission_execution/execute_flight_plan',
             ExecuteFlightPlan,
