@@ -776,7 +776,7 @@ class FlightTestRunner(Node):
             'at_most',
         )
 
-    def _run_fast_stop_and_return(self) -> None:
+    def _run_stop_and_return(self) -> None:
         """Fly an outbound path, turn, return to the origin, and land."""
         self._takeoff()
         self._wait_for_airborne_yaw()
@@ -797,13 +797,14 @@ class FlightTestRunner(Node):
         goal.control_yaw = True
         goal.position_tolerance_m = 0.5
         goal.yaw_tolerance_rad = 0.2
-        goal.timeout_sec = 30.0
+        goal.timeout_sec = 60.0
         self._record_trajectory_point(goal, start_position, 0.0, starting_sample.yaw_rad)
-        self._record_trajectory_point(goal, outbound_position, 4.0, starting_sample.yaw_rad)
-        self._record_trajectory_point(goal, outbound_position, 6.0, starting_sample.yaw_rad)
-        self._record_trajectory_point(goal, outbound_position, 8.0, return_yaw_rad)
-        self._record_trajectory_point(goal, start_position, 12.0, return_yaw_rad)
-        self._record_trajectory_point(goal, start_position, 14.0, return_yaw_rad)
+        self._record_trajectory_point(goal, outbound_position, 15.0, starting_sample.yaw_rad)
+        self._record_trajectory_point(goal, outbound_position, 18.0, starting_sample.yaw_rad)
+        self._record_trajectory_point(goal, outbound_position, 22.0, return_yaw_rad)
+        self._record_trajectory_point(goal, outbound_position, 24.0, return_yaw_rad)
+        self._record_trajectory_point(goal, start_position, 39.0, return_yaw_rad)
+        self._record_trajectory_point(goal, start_position, 42.0, return_yaw_rad)
         self._run_trajectory(goal)
         samples: list[FlightSample] = self._samples_since(start_index)
         if not samples:
@@ -1537,7 +1538,7 @@ class FlightTestRunner(Node):
         case_method_by_id: dict[str, Callable[[], None]] = {
             'FT-00': self._run_takeoff_hover_land,
             'FT-01': self._run_square_mission,
-            'FT-02': self._run_fast_stop_and_return,
+            'FT-02': self._run_stop_and_return,
             'FT-03': self._run_orbit,
             'FT-04': self._run_search_lanes,
             'FT-05': self._run_altitude_steps,

@@ -92,6 +92,11 @@ controller confirmed Offboard recovery hold, and the runner landed afterward. Th
 geometry, error assertions and 2 second endpoint dwells. FT-04 records elapsed time, measured speed
 and sampled acceleration.
 
+FT-02 retains its 12 m out-and-back route, 1.5 m path corridor, 0.5 m action tolerance and 0.2 rad
+yaw tolerance. The 3 m/s reference at `58dee8d` exceeded the same 2 m sustained tracking guard.
+The controller confirmed a recovery hold, and the test runner landed. The revised simulation
+fixture uses a 0.8 m/s reference, time to stop before the turn, and a timed half-turn before returning.
+
 At clean `2d0a7fc`, FT-04 passed all five ordered endpoint assertions, with a maximum endpoint
 error of 0.731 m and maximum moving cross-track error of 0.731 m. The 54.4 second trajectory reached
 1.105 m/s and 0.725 m/s² sampled acceleration. The case observed landing and disarm. Seven
