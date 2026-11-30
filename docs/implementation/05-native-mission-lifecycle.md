@@ -5,8 +5,8 @@
 The native route path already delegates static waypoints to PX4 through MAVSDK `MissionRaw`. The retained
 SITL summary reports that an uploaded route could continue and land after vehicle control was killed while
 the agent and ground station remained running. The application must treat a missing Pi or an uncertain
-status as an aircraft whose route may still be active. The current upload callback uses item count and a
-maximum sequence number as progress evidence. Seeing tests recorded accepted success for impossible child
+status as an aircraft whose route may still be active. At the source baseline, the upload callback used
+item count and a maximum sequence number as progress evidence. Seeing tests recorded accepted success for impossible child
 waypoint counts. Same-length traffic and external replacement are source-visible protocol risks that need
 fault injection on the pinned stack.
 [Mission upload](../../src/vehicle_control/src/onboard_mission.cpp#L132) ·
@@ -112,8 +112,9 @@ to `/tmp/droneswarming-campaign.XQz4Se/`.
 | Targeted seeing rerun | The same nine cases passed on clean `7e7d992`. The installed executor binary SHA-256 matched the first run. See `plan-05/run-logs/seeing-test-20261130T212114Z-3XczAv/cases/report.md`. |
 | Fixture lint | Pinned Ruff passed lint and formatting for `harness.py` and `test_executor_faults.py` on `7e7d992`. |
 
-Open acceptance work includes MAVSDK/PX4 stored-route identity, direct protocol and link-loss SITL checks,
-restart and replacement reconciliation, and the Plan 04 explicit WGS84/AMSL landing integration. The fleet
+At this executor checkpoint, open acceptance work included MAVSDK/PX4 stored-route identity, direct protocol
+and link-loss SITL checks, restart and replacement reconciliation, and the Plan 04 explicit WGS84/AMSL
+landing integration. The fleet
 landing contract requires a fixed recovery position validated with the immutable geographic route before upload.
 
 ## Flight-enabled SITL baseline
@@ -130,3 +131,28 @@ zero Offboard setpoint publications. The native action completed in 35.04 second
 The revision, test command, flight report, telemetry, and PX4 ULog are under
 `run-logs/qualification/native-ft01-3d6c0b9/`. Command reconciliation and stored-route changes require a
 fresh run on the integrated revision.
+
+
+## Native protocol and landing evidence
+
+The protocol uses MAVSDK 4.2.0 MissionRaw for transfer and MavlinkDirect for targeted upload acknowledgments
+and stored plan progress. PX4 v1.17.0 at `d6f12ad1c4f70ad3230afd7d86e971421e02fef4` emits the plan CRC in
+`MISSION_ACK.opaque_id` and `MISSION_CURRENT.mission_id`. The pinned Linux amd64 image uses Ubuntu 24.04,
+ROS 2 Jazzy, and JsonCpp `1.9.5-6build1`. Its image ID is
+`sha256:cc5ca5037f4ad316e67d2c0c6ffac47b4959cdfdf48222d37a1e11a1bbf0003b`.
+[PX4 mission protocol source](https://raw.githubusercontent.com/PX4/PX4-Autopilot/v1.17.0/src/modules/mavlink/mavlink_mission.cpp) ·
+[MAVSDK MavlinkDirect interface](https://mavsdk.mavlink.io/v4/en/cpp/api_reference/classmavsdk_1_1_mavlink_direct.html)
+
+| Check | Evidence |
+| --- | --- |
+| Native FT-01 | Clean `65e700bb049efc68df0e6c32138a7f7ddfe77090` passed. The controller verified plan ID `1936163910` by reading back six items before arming. Four geographic waypoints, PX4 completion, touchdown, and disarming were observed for that mission. See `plan-05/run-logs/sitl-test-20261130T224037Z-My50de/runs/20261130T224543Z/`, including `qualification.status`, console logs, the telemetry bag, and the ULog. |
+| Initial full package run | The clean `65e700b` build passed all eight packages. `colcon test-result --verbose` reported 205 tests and two failure entries for one existing bringup case. The first coordinate-reset case timed out waiting for the public goal response. The native mission, executor, and planner package tests passed. See `plan-05/run-logs/packages-test-20261130T224010Z-Q8MQga/test-result.log`. |
+| Explicit landing package and synthetic regressions | Clean `484cb425e4271ad7f31b07d72da78a4239dd0e3b` passed 174 scoped package tests, ten seeing cases, and the targeted blind regression for malformed geographic uploads. The empty legacy landing request was rejected before SDK discovery. See `plan-05/run-logs/plan05-verified-landing-484cb42/`. |
+| ROI and explicit landing SITL | Clean `484cb42` verified plan ID `1168989210` with Takeoff, ROI setup, one waypoint, ROI clear, and Land. The selected route ended landed and disarmed 0.980 m horizontally from its explicit recovery destination. See `plan-05/run-logs/plan05-verified-landing-484cb42/runs/20261130T225156Z/explicit-landing.json`, console logs, telemetry bag, and ULog. |
+| Active final position check | Clean `168b6e9de473b83e8dbc71832e44cbb5e24fca59` passed 174 scoped package tests, the ten seeing cases, and the targeted blind case. The simulated ROI and explicit landing repeated with plan ID `361572868` and 1.083 m horizontal touchdown error. See `plan-05/run-logs/plan05-final-progress-168b6e9/` and `runs/20261130T225704Z/explicit-landing.json`. |
+| First mission-link loss attempt | PX4 startup stopped on the stale ULog symlink from the prior simulation in the same container. The attempt ended before an aircraft state was available. See `plan-05/run-logs/plan05-final-progress-168b6e9/runs/20261130T225752Z/console/px4.log`. |
+
+The controller and executor use the startup-only `require_explicit_landing` parameter for fleet admission.
+The [explicit landing example](../../src/mission_planner/examples/explicit-landing-fleet.json) assigns separate
+WGS84/AMSL recovery locations. Native arm64 and macOS ARM64 build qualification, supervised hardware checks,
+actual DDS or companion-process loss, and real external replacement and restart fault injection remain open.
