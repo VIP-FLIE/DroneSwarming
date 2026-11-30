@@ -1,0 +1,48 @@
+"""Launch namespaced application stacks from a flight-disabled fleet manifest."""
+
+from pathlib import Path
+
+from launch import LaunchContext, LaunchDescription
+from launch.actions import (
+    DeclareLaunchArgument,
+    GroupAction,
+    IncludeLaunchDescription,
+    OpaqueFunction,
+    SetEnvironmentVariable,
+)
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration
+
+from drone_bringup.fleet_manifest import load_fleet_manifest
+
+
+def _include_aircraft(context: LaunchContext) -> list[GroupAction]:
+    """Validate every aircraft before including any of the child launches."""
+    manifest = load_fleet_manifest(Path(LaunchConfiguration('manifest').perform(context)))
+    child_launch = str(Path(__file__).with_name('single_vehicle.launch.py'))
+    return [
+        GroupAction(
+            [
+                IncludeLaunchDescription(
+                    PythonLaunchDescriptionSource(child_launch),
+                    launch_arguments=identity.launch_arguments().items(),
+                ),
+            ],
+        )
+        for identity in manifest
+    ]
+
+
+def generate_launch_description() -> LaunchDescription:
+    """Limit discovery to localhost and load the manifest-backed simulated fleet."""
+    example_path = Path(__file__).parent.parent / 'config' / 'simulated_fleet.json'
+    return LaunchDescription(
+        [
+            DeclareLaunchArgument(
+                'manifest', default_value=str(example_path), description='Version 1 fleet JSON'
+            ),
+            SetEnvironmentVariable('ROS_AUTOMATIC_DISCOVERY_RANGE', 'LOCALHOST'),
+            SetEnvironmentVariable('ROS_STATIC_PEERS', ''),
+            OpaqueFunction(function=_include_aircraft),
+        ],
+    )
