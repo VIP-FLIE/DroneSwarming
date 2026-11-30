@@ -28,6 +28,7 @@
 #include <swarm_interfaces/srv/plan_flight.hpp>
 
 #include "mission_execution/geometry.hpp"
+#include "mission_execution/local_supervisor_client.hpp"
 
 namespace mission_execution
 {
@@ -75,6 +76,12 @@ private:
   std::string frame_error(const swarm_interfaces::msg::VehicleState & captured_state);
   /// Checks the fused estimate and captured connection epoch across local resets.
   std::string global_state_error(std::uint64_t connection_epoch);
+  /// Claims an accepted local child while its parent command can still supervise it.
+  std::string claim_supervision(
+    const rclcpp_action::GoalUUID & child_id, std::uint64_t epoch,
+    const std::function<bool()> & is_interrupted);
+  /// Renews while the local connection and the current vehicle observation remain valid.
+  void renew_supervision();
   /// Sends JSON to the planning service and executes its validated selected assignment.
   void execute_flight_plan(const std::shared_ptr<FlightPlanHandle> & goal_handle);
   /// Creates a public operation endpoint with shared command admission.
@@ -113,6 +120,9 @@ private:
   MissionLimits mission_limits_;
   std::string vehicle_id_;
   std::string local_frame_id_;
+  std::unique_ptr<LocalSupervisorClient> local_supervisor_;
+  rclcpp::CallbackGroup::SharedPtr supervision_group_;
+  rclcpp::TimerBase::SharedPtr supervision_timer_;
   bool command_active_{false};
   bool landing_pending_{false};
   std::atomic<bool> stopping_{false};

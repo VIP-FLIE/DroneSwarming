@@ -72,6 +72,19 @@ LocalSupervisorClient::~LocalSupervisorClient()
   close_locked();
 }
 
+bool LocalSupervisorClient::prepare()
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (descriptor_ >= 0) {
+    struct pollfd status {descriptor_, POLLIN, 0};
+    if (poll(&status, 1, 0) == 0) {
+      return true;
+    }
+    close_locked();
+  }
+  return connect_locked();
+}
+
 bool LocalSupervisorClient::connect_locked()
 {
   struct sockaddr_un address {};
@@ -141,8 +154,7 @@ SupervisorClaim LocalSupervisorClient::claim(
   const supervision::GoalId & goal, const std::uint64_t controller_epoch)
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (controller_epoch == 0U || goal == supervision::GoalId{} ||
-    (descriptor_ < 0 && !connect_locked()))
+  if (controller_epoch == 0U || goal == supervision::GoalId{} || descriptor_ < 0)
   {
     return SupervisorClaim::Failed;
   }
@@ -161,7 +173,7 @@ SupervisorClaim LocalSupervisorClient::claim(
   return SupervisorClaim::Owned;
 }
 
-bool LocalSupervisorClient::renew()
+bool LocalSupervisorClient::renew(const std::uint64_t observed_controller_epoch)
 {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!lease_) {
@@ -170,7 +182,7 @@ bool LocalSupervisorClient::renew()
   const supervision::Lease old_lease = *lease_;
   const supervision::Clock::time_point started_at = supervision::Clock::now();
   if (!supervision::is_lease_current(
-      old_lease, connection_id_, old_lease.controller_epoch, started_at))
+      old_lease, connection_id_, observed_controller_epoch, started_at))
   {
     close_locked();
     return false;

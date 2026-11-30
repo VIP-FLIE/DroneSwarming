@@ -13,6 +13,7 @@ find_package(swarm_geometry REQUIRED)
 
 add_executable(mission_execution_node
   src/geometry.cpp
+  src/local_supervisor_client.cpp
   src/main.cpp
   src/mission_execution_node.cpp
 )
@@ -47,6 +48,7 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_command_authority
     test/test_command_authority.cpp src/mission_execution_node.cpp src/geometry.cpp
+    src/local_supervisor_client.cpp
     TIMEOUT 90
   )
   target_compile_features(test_command_authority PRIVATE cxx_std_17)

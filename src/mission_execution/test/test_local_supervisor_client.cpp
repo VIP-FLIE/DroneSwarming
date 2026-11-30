@@ -125,13 +125,14 @@ TEST_F(SupervisorPeer, ClaimRenewAndReleaseShareOneConnection)
       return passed;
     });
   LocalSupervisorClient client(path_);
+  ASSERT_TRUE(client.prepare());
   EXPECT_EQ(client.claim(goal, epoch), SupervisorClaim::Pending);
   EXPECT_FALSE(client.owns(goal, epoch));
   EXPECT_EQ(client.claim(goal, epoch), SupervisorClaim::Owned);
   EXPECT_TRUE(client.owns(goal, epoch));
   EXPECT_FALSE(client.owns(other_goal, epoch));
   EXPECT_FALSE(client.owns(goal, epoch + 1U));
-  EXPECT_TRUE(client.renew());
+  EXPECT_TRUE(client.renew(epoch));
   client.release();
   EXPECT_FALSE(client.owns(goal, epoch));
   client.close();
@@ -157,8 +158,9 @@ TEST_F(SupervisorPeer, MissingRenewalReplyDropsTheConnection)
       return closed;
     });
   LocalSupervisorClient client(path_);
+  ASSERT_TRUE(client.prepare());
   EXPECT_EQ(client.claim(goal, epoch), SupervisorClaim::Owned);
-  EXPECT_FALSE(client.renew());
+  EXPECT_FALSE(client.renew(epoch));
   EXPECT_FALSE(client.owns(goal, epoch));
   EXPECT_TRUE(peer.get());
 }
@@ -180,6 +182,7 @@ TEST_F(SupervisorPeer, MismatchedSequenceClosesWithoutGrantingAuthority)
       return closed;
     });
   LocalSupervisorClient client(path_);
+  ASSERT_TRUE(client.prepare());
   EXPECT_EQ(client.claim(goal, epoch), SupervisorClaim::Failed);
   EXPECT_FALSE(client.owns(goal, epoch));
   EXPECT_TRUE(peer.get());
@@ -189,6 +192,7 @@ TEST_F(SupervisorPeer, PublicDirectoryCannotProvideAuthority)
 {
   ASSERT_EQ(chmod(directory_.c_str(), 0755), 0);
   LocalSupervisorClient client(path_);
+  EXPECT_FALSE(client.prepare());
   EXPECT_EQ(client.claim(goal, epoch), SupervisorClaim::Failed);
   EXPECT_FALSE(client.owns(goal, epoch));
 }

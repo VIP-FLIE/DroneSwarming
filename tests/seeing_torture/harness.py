@@ -49,6 +49,7 @@ from swarm_interfaces.action import (
     Takeoff,
 )
 from swarm_interfaces.msg import GeographicPosition, TrajectoryPoint, VehicleState
+from torture_local_supervisor import LocalSupervisorPeer
 from torture_provenance import sha256_file
 from torture_runner import verify_isolation
 
@@ -299,6 +300,7 @@ class Harness:
         self.events: IO[str] = (self.directory / 'events.jsonl').open('w')
         self.lock = threading.RLock()
         self.processes: list[subprocess.Popen[bytes]] = []
+        self.local_supervisor: LocalSupervisorPeer | None = None
         self.logs: list[IO[bytes]] = []
         self.clients: list[ActionClient] = []
         self.direct_local_clients: set[ActionClient] = set()
@@ -363,6 +365,11 @@ class Harness:
     ) -> StateSource:
         """Launch the executor with injectable application telemetry and short response limits."""
         source = StateSource(self, airborne=airborne)
+        supplied = parameters or {}
+        profile = supplied.get('flight_capability_profile', 'offboard_simulation')
+        if profile == 'offboard_simulation' and 'local_supervisor_socket' not in supplied:
+            self.local_supervisor = LocalSupervisorPeer()
+            supplied = {**supplied, 'local_supervisor_socket': self.local_supervisor.path}
         self.launch(
             'mission_execution',
             {
@@ -372,7 +379,7 @@ class Harness:
                 'telemetry_timeout_sec': '0.3',
                 'starting_position_timeout_sec': '0.5',
                 'action_server_timeout_sec': '0.5',
-                **(parameters or {}),
+                **supplied,
             },
         )
         wait_for(lambda: source.publisher.get_subscription_count() > 0, DISCOVERY_TIMEOUT_SEC)
@@ -497,6 +504,7 @@ class Harness:
             )
             if process.returncode != 0 and process.pid not in self.expected_process_exits:
                 failed_shutdowns[process.pid] = process.returncode
+        self.close_local_supervisor()
         self.executor.shutdown(timeout_sec=2.0)
         self.spin_thread.join(timeout=2.0)
         for client in self.clients:
@@ -515,6 +523,11 @@ class Harness:
                 f'executor still running: {self.spin_thread.is_alive()}'
             )
             raise RuntimeError(message)
+
+    def close_local_supervisor(self) -> None:
+        """Stop the synthetic lease peer after the executor process exits."""
+        if self.local_supervisor is not None:
+            self.local_supervisor.close()
 
 
 class StateSource:

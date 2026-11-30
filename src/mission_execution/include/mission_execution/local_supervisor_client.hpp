@@ -17,16 +17,18 @@ enum class SupervisorClaim {Pending, Owned, Failed};
 class LocalSupervisorClient
 {
 public:
-  /// Records the controller endpoint. The first claim opens the connection.
+  /// Records the controller endpoint. Preparation opens the connection.
   explicit LocalSupervisorClient(std::string socket_path);
   /// Withdraws supervision before releasing the socket.
   ~LocalSupervisorClient();
 
+  /// Connects before the ROS child request can reserve an unclaimed operation.
+  bool prepare();
   /// Requests permission for the exact accepted child in the observed controller epoch.
   SupervisorClaim claim(
     const swarm_interfaces::local_supervision::GoalId & goal, std::uint64_t controller_epoch);
   /// Renews the bound goal once. Loss of a valid acknowledgement closes the connection.
-  bool renew();
+  bool renew(std::uint64_t observed_controller_epoch);
   /// Checks whether a matching grant is still current on the executor's steady clock.
   bool owns(
     const swarm_interfaces::local_supervision::GoalId & goal,
