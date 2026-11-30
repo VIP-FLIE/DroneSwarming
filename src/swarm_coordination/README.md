@@ -2,8 +2,9 @@
 
 The package validates fixed reservations for synthetic SAR scenarios and tracks peer observations.
 
-`PeerObservationWindow` tracks the order and age of samples for one bound peer session. Its tests
-pass synthetic samples directly to the receiver.
+`PeerStatusTransport` publishes and receives bounded `swarm_interfaces/msg/PeerStatus` messages.
+The fleet observation launch starts one `peer_status_node` per aircraft. Each node derives position
+and PX4 failsafe status from its local `vehicle_state` at 4 Hz. It reports task state as unknown.
 
 ## Receiver contract
 
@@ -56,14 +57,16 @@ PYTHONPATH=src/swarm_coordination:src/swarm_geometry python3 -m unittest discove
 
 ## Coordination transport requirements
 
-The planned transport payload for [search coordination](../../docs/implementation/11-leaderless-search-coordination.md)
+The transport payload for [search coordination](../../docs/implementation/11-leaderless-search-coordination.md)
 carries the flight plan ID, task ID, local task status, geographic position and its validity, health and
 its validity, and the last verified route progress. Position uses WGS84 latitude and longitude in degrees
 and AMSL altitude in meters. Peer reports are observations. Flight requests enter through local `mission_execution`.
 
-Periodic observations use a shallow best-effort stream with volatile durability. Deadline and liveliness
+Periodic observations use a best-effort stream with depth one and volatile durability. Deadline and liveliness
 events can prompt an expiry check. The receiver clock and accepted sequence determine freshness.
 Flight admission requires independent local telemetry and identity checks.
 Commissioned participant identity and topic permissions are prerequisites for trusting a transport source.
-The current receiver and report are Python library types. ROS message encoding, topic delivery, session rebind verification,
-and workload qualification are open in [fleet identity and peer transport](../../docs/implementation/10-fleet-identity-and-peer-transport.md).
+The simulated fleet generates fresh boot IDs and supplies every peer binding when it starts.
+Run its ROS regression tests in a dedicated local domain with no hardware or external network.
+Independent aircraft boot verification and permissions remain
+[qualification requirements](../../docs/implementation/10-fleet-identity-and-peer-transport.md).

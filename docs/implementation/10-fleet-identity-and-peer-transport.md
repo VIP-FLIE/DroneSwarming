@@ -60,6 +60,12 @@ filesystem and log directory. These are gaps in real PX4 isolation coverage.
 - The [peer observation window](../../src/swarm_coordination/README.md#receiver-contract) fixes one
   namespace, aircraft ID, and boot ID. It rejects stale sequences and expires observations using
   receiver-local monotonic time. Synthetic tests cover crossed routes and session rebind behavior.
+- The observation launch starts one ROS peer publisher per aircraft and gives its subscribers the
+  exact expected boot IDs. Each publisher samples its local application telemetry. The fleet
+  launch requires an explicit native landing destination for stored waypoint missions.
+  The networkless amd64 run under `artifacts-plan-10-transport/` passed peer ordering, ROS delivery,
+  fleet graph, and Ruff checks. The same run recorded one DDS goal-response timeout in the
+  existing planner execution flow.
 - The [flight-test runner](../../src/flight_test/README.md#individual-flight-tests) accepts an aircraft
   namespace for telemetry, command endpoints, and separate case evidence. Unit tests cover both root and
   nested namespaces, incompatible estimator frames, and per-aircraft case locks. All 43 flight-test
@@ -70,8 +76,8 @@ filesystem and log directory. These are gaps in real PX4 isolation coverage.
   topic prefixes in ROS domain 80. The container used `--network none`, private IPC, Fast DDS and
   `ROS_LOCALHOST_ONLY=1`. The image ID, source hashes, and raw logs are in the campaign artifact
   directory `artifacts-plan-10/`.
-- Real controller identity checks, multi-instance SITL, operator and peer permissions, ROS peer
-  transport, and Linux, Mac and Pi network qualification remain open.
+- Real controller identity checks, multi-instance SITL, operator and peer permissions, independent
+  session rebind verification, and Linux, Mac and Pi network qualification remain open.
 
 ## Acceptance tests
 

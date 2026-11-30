@@ -16,7 +16,7 @@ _MAX_PX4_SYSTEM_ID = 255
 _MAX_XRCE_CLIENT_KEY = (1 << 31) - 1
 _MAX_UDP_PORT = 65_535
 _AIRFRAME_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*')
-_ROS_IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+_ROS_IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,63}')
 _ROS_PATH = re.compile(r'(/[A-Za-z_][A-Za-z0-9_]*)+')
 _MAVLINK_LISTENER = re.compile(r'udpin://([0-9.]{7,15}):([1-9][0-9]{0,4})')
 _AIRCRAFT_FIELDS = {
@@ -70,6 +70,7 @@ class AircraftIdentity:
             'px4_system_id': str(self.px4_system_id),
             'mission_connection_url': self.mission_listener.url,
             'flight_capability_profile': self.flight_capability_profile,
+            'require_explicit_landing': 'true',
             'enable_flight_commands': 'false',
         }
 

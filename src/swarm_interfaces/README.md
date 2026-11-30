@@ -1,5 +1,14 @@
 # swarm_interfaces
 
+## Peer status
+
+`PeerStatus` carries the source aircraft and boot IDs, session sequence, verified observations,
+and optional task state on `<namespace>/peer_status`. The receiver binds the source topic and
+identity in its local configuration and measures expiry using its monotonic clock. A nonempty
+`flight_plan_id` contains the lowercase SHA-256 of the commissioned sector plan. The zero-valued
+task status means unknown. Topic reliability is best effort with volatile durability and depth one.
+[Peer transport contract](../swarm_coordination/README.md)
+
 ## Local supervision protocol
 
 The version 1 Offboard supervision protocol uses one Linux Unix-domain sequenced packet connection.

@@ -79,6 +79,7 @@ All relative mission waypoints use one captured starting position. Earlier waypo
 | `flight_capability_profile` | Select available flight operations | `native` |
 | `local_supervisor_socket` | Authenticate opt-in Offboard operation claims | Empty |
 | `native_takeoff_altitude_m` | Commission one native standalone takeoff height | `0.0`, disabled |
+| `require_explicit_landing` | Require a fixed recovery destination for a stored route | `false`, required in the fleet profile |
 | `mission_connection_url` | Connect the mission protocol client | `udpin://0.0.0.0:14540` |
 
 These settings are independent. A ROS namespace configures neither the PX4 DDS namespace nor a MAVLink destination. Multiple vehicles require matching identities and separate mission endpoints. The [JSON flow](JSON-FLIGHT-PLANS.md) explains relative, shared-origin, and geographic assignments.
@@ -89,7 +90,11 @@ The [fleet observation launch](../../src/drone_bringup/README.md#fleet-observati
 
 Single-vehicle waypoint execution and individual flight operations are implemented. JSON version 2 supports explicit per-vehicle assignments. Two-namespace ROS tests cover assignment selection with simulated action backends.
 
-[`swarm_coordination`](../../src/swarm_coordination/README.md) validates synthetic fixed-sector reservations and applies receiver-local peer expiry. All phase volumes remain reserved across partition, session changes, and reported completion. Peer discovery and flight admission require transport and runtime integration. Automatic allocation, collision avoidance, perception-driven flight, urgent-intent arbitration, ROS mission resume, and airborne route replacement are unimplemented. Multi-vehicle PX4 flight and physical hardware remain outside the completed validation.
+`swarm_coordination` exchanges direct ROS observations between configured namespaces and validates
+fixed-sector reservations. Each receiver expires reports locally. All phase volumes remain reserved
+across partition, session changes, and reported completion. Flight admission, multi-aircraft flight,
+and independent physical session verification require further qualification.
+[Peer and coordination package](../../src/swarm_coordination/README.md)
 
 ## Architecture diagram
 

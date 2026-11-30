@@ -33,8 +33,8 @@ ignore = [
 ]
 
 [lint.isort]
-known-first-party = ["drone_bringup"]
-known-third-party = ["launch", "launch_ros"]
+known-first-party = ["drone_bringup", "swarm_coordination"]
+known-third-party = ["launch", "launch_ros", "rcl_interfaces", "rclpy", "swarm_interfaces"]
 
 [format]
 quote-style = "single"

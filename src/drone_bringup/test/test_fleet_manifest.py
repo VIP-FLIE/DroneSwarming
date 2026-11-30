@@ -34,6 +34,7 @@ class FleetManifestTest(unittest.TestCase):
                 'px4_system_id': '11',
                 'mission_connection_url': 'udpin://127.0.0.1:14541',
                 'flight_capability_profile': 'native',
+                'require_explicit_landing': 'true',
                 'enable_flight_commands': 'false',
             },
         )
@@ -65,6 +66,7 @@ class FleetManifestTest(unittest.TestCase):
         invalid_values = (
             ('namespace', '/fleet_sim/alpha/'),
             ('namespace', 'fleet_sim/alpha'),
+            ('vehicle_id', 'a' * 65),
             ('px4_topic_prefix', '/fleet_sim_px4//alpha/fmu'),
             ('px4_system_id', True),
             ('px4_system_id', 256),

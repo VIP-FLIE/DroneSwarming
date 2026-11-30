@@ -9,6 +9,8 @@
   <buildtool_depend>ament_cmake_python</buildtool_depend>
   <depend>swarm_geometry</depend>
   <depend>swarm_interfaces</depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>rcl_interfaces</exec_depend>
   <export>
     <build_type>ament_cmake</build_type>
   </export>

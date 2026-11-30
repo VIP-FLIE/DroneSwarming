@@ -29,12 +29,14 @@ ROS_DOMAIN_ID=80 ros2 launch drone_bringup fleet_observe.launch.py
 The launch validates all records before starting an application stack per aircraft. It sets ROS
 discovery to `LOCALHOST` and clears static peers. Each stack uses `enable_flight_commands=false`.
 The `native` capability profile selects the flight capability set independently of this gate.
-PX4, Gazebo, XRCE-DDS agents, and peer publishers have separate lifecycles.
+Both mission nodes require a [fixed landing destination](../../docs/architecture/JSON-FLIGHT-PLANS.md).
+Each aircraft has a local [peer observation publisher](../swarm_coordination/README.md) with a
+fresh boot ID for the launch. PX4, Gazebo, and XRCE-DDS agents have separate lifecycles.
 
 | Aircraft field | Version 1 validation |
 | --- | --- |
 | `airframe_id` | Unique commissioning identifier. ASCII letters, digits, dots, hyphens, and underscores. Starts with a letter or digit. |
-| `vehicle_id` | Unique application assignment ID in ROS identifier syntax. |
+| `vehicle_id` | Unique application assignment ID in ROS identifier syntax, up to 64 characters. |
 | `namespace` | Unique absolute ROS namespace with one or more ordinary name segments. |
 | `px4_topic_prefix` | Unique absolute PX4 DDS prefix in the same path syntax. |
 | `xrce_client_key` | Unique integer from 1 through 2147483647. Commissioning metadata. |
