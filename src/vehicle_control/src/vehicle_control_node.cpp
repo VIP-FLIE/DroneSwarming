@@ -80,6 +80,7 @@ constexpr std::chrono::milliseconds feedback_interval(200);
 constexpr double minimum_setpoint_rate_hz = 2.0;
 constexpr double maximum_setpoint_rate_hz = 100.0;
 constexpr double maximum_timeout_sec = 3600.0;
+constexpr double maximum_native_takeoff_start_drift_m = 1.0;
 // PX4 LandDetector republishes unchanged state once per second.
 constexpr double minimum_land_state_timeout_sec = 2.0;
 constexpr std::chrono::seconds prestream_duration(1);
@@ -707,6 +708,8 @@ bool VehicleControlNode::reserve_goal(
   active_goal_id_ = goal_id;
   ++active_operation_;
   active_connection_epoch_ = telemetry.connection_epoch;
+  reserved_native_takeoff_start_ = is_native_takeoff ?
+    telemetry.geographic_position : std::nullopt;
   if (requires_local_control) {
     LocalAuthority authority;
     authority.entry_mode = telemetry.navigation_state;
@@ -1240,6 +1243,7 @@ void VehicleControlNode::finish_goal()
   std::lock_guard<std::mutex> lock(control_mutex_);
   active_goal_ = GoalKind::None;
   active_goal_id_ = {};
+  reserved_native_takeoff_start_.reset();
   landing_command_started_ = false;
   pending_local_control_.reset();
   if (local_control_ && local_control_->authority.phase != LocalPhase::Hold) {
@@ -1416,14 +1420,24 @@ void VehicleControlNode::execute_native_takeoff(const std::shared_ptr<TakeoffHan
   std::shared_ptr<Takeoff::Result> result = std::make_shared<Takeoff::Result>();
   std::string failure_message;
   bool arm_may_have_applied = false;
+  bool confirmed_native_hold = false;
   try {
+    std::optional<GlobalPosition> admitted_start;
+    {
+      std::lock_guard<std::mutex> lock(control_mutex_);
+      admitted_start = reserved_native_takeoff_start_;
+    }
     const VehicleTelemetry initial = px4_adapter_->telemetry();
-    if (is_interrupted() || !onboard_mission_ || !can_start_native_takeoff(initial) ||
+    if (is_interrupted() || !onboard_mission_ || !admitted_start ||
+      !can_start_native_takeoff(initial) ||
       initial.navigation_state == VehicleStatus::NAVIGATION_STATE_AUTO_TAKEOFF)
     {
       throw std::runtime_error("Native takeoff requires confirmed landed, disarmed PX4 preflight state");
     }
     const double px4_height_m = static_cast<double>(onboard_mission_->read_takeoff_height(is_interrupted));
+    RCLCPP_INFO(
+      get_logger(), "Live PX4 MIS_TAKEOFF_ALT %.3f m, requested native takeoff %.3f m",
+      px4_height_m, requested_height_m);
     if (!swarm_interfaces::takeoff_heights_match(px4_height_m, requested_height_m)) {
       throw std::runtime_error("Requested takeoff height differs from the live PX4 MIS_TAKEOFF_ALT");
     }
@@ -1433,7 +1447,14 @@ void VehicleControlNode::execute_native_takeoff(const std::shared_ptr<TakeoffHan
     {
       throw std::runtime_error("PX4 state changed during native takeoff preflight");
     }
-    const double starting_altitude_amsl_m = reference.geographic_position->altitude_amsl_m;
+    const std::optional<Position> start_drift =
+      global_to_enu(*reference.geographic_position, *admitted_start);
+    if (!start_drift || distance(*start_drift, Position{}) > maximum_native_takeoff_start_drift_m ||
+      std::abs((*start_drift)[2]) > default_position_tolerance_m_)
+    {
+      throw std::runtime_error("Vehicle moved from the accepted native takeoff start");
+    }
+    const double starting_altitude_amsl_m = admitted_start->altitude_amsl_m;
     const float unset = std::numeric_limits<float>::quiet_NaN();
     const CommandOutcome mode = request_transition(
       "native Takeoff mode",
@@ -1483,6 +1504,7 @@ void VehicleControlNode::execute_native_takeoff(const std::shared_ptr<TakeoffHan
         if (!settled_since) {
           settled_since = now;
         } else if (now - *settled_since >= hold_settle_duration) {
+          confirmed_native_hold = true;
           if (goal_handle->is_canceling()) {
             result->message = "Native takeoff canceled after arming. PX4 reached settled native Hold.";
             goal_handle->canceled(result);
@@ -1510,7 +1532,8 @@ void VehicleControlNode::execute_native_takeoff(const std::shared_ptr<TakeoffHan
     throw std::runtime_error("Native takeoff did not confirm settled PX4 Hold before its deadline");
   } catch (const std::exception & exception) {
     result->message = exception.what();
-    if (!arm_may_have_applied && goal_handle->is_canceling()) {
+    result->success = false;
+    if ((!arm_may_have_applied || confirmed_native_hold) && goal_handle->is_canceling()) {
       goal_handle->canceled(result);
     } else {
       goal_handle->abort(result);
