@@ -1,5 +1,29 @@
 # swarm_interfaces
 
+## Local supervision protocol
+
+The version 1 Offboard supervision protocol uses one Linux Unix-domain sequenced packet connection.
+The configured `local_supervisor_socket` path belongs in a service-owned directory with mode 0700.
+Endpoints validate the peer effective UID from kernel socket credentials. Processes running under the
+same service UID share the local trust boundary. Remote ROS peers have no supervision endpoint.
+
+| Packet | Fields in order |
+| --- | --- |
+| Request, 26 bytes | Version, operation, 64-bit sequence, 16-byte accepted ROS child goal ID |
+| Response, 18 bytes | Version, phase, echoed 64-bit sequence, 64-bit controller telemetry epoch |
+
+Integers use network byte order. Version 1 operations are claim (1), renew (2), and release (3).
+Response phases are denied (1), pending (2), owned (3), retained (4), and released (5).
+Each connection has one request outstanding and a strictly increasing nonzero sequence.
+The server grants only the exact accepted, unclaimed goal. A retained hold can transfer to a
+new accepted goal on the same connection. A renewal uses the existing goal ID, connection, and epoch.
+
+Renewal runs every 100 milliseconds. The controller expires the lease 500 milliseconds after the
+last grant or renewal on its own steady clock. The controller withdraws the lease on a disconnect,
+malformed packet, invalid request from its owner, changed epoch, or authority loss. The accepted goal
+remains revoked after expiry. A new socket cannot renew that goal. The executor closes on a timed-out
+response or invalid response sequence or epoch. Native actions use their ROS result and vehicle state.
+
 Compiled mission destinations use `GeographicPosition`: float64 WGS84 latitude/longitude in degrees and altitude in meters above mean sea level. Shared planning geometry uses ENU meters from a documented geographic anchor. PX4 message types remain confined to `vehicle_control`.
 
 Public endpoints belong to `mission_execution`. `vehicle_control/<operation>` endpoints are internal execution contracts. Build and source the entire workspace after changing these messages, actions, or services.
