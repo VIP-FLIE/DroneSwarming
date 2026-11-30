@@ -2,13 +2,45 @@
 
 ## Issue and evidence
 
-`swarm_coordination` is an empty scaffold. JSON version 2 can select preassigned routes by vehicle ID.
-Existing integration tests establish planner selection with mock action backends. They supply no evidence
-about separation, peer loss, or reassignment. The recorded process-loss test shows why a missing peer cannot
-release airspace by timeout. PX4 can continue a stored route even after the associated application process
-disappears. [Coordination scaffold](../../src/swarm_coordination/README.md) ·
+JSON version 2 selects preassigned routes by vehicle ID. Existing integration tests establish planner
+selection with mock action backends. PX4 can continue a stored route after its application process
+disappears, so airspace reservations remain in force through peer timeout.
+[Coordination package](../../src/swarm_coordination/README.md) ·
 [Fleet assignment selection](../../src/mission_planner/mission_planner/compiler.py#L237) ·
 [Stored-route process loss](../testing/SINGLE-DRONE-READINESS.md#what-the-existing-evidence-establishes)
+
+## Synthetic checkpoint
+
+- The preloaded reservation document is pinned by an independently supplied SHA-256 digest. The validator
+  checks one shared geographic anchor, exact fleet membership, and closed departure, survey, hold, return,
+  and landing boxes. Any contact between two aircraft's boxes blocks simulated admission with the conflicting
+  owners and phases in the diagnostic.
+- Each synthetic receiver uses the Plan 10 accepted sequence and local expiry window. Retired boot
+  IDs stay retired for the life of the receiver. Plan or task mismatch blocks simulated admission until compatible
+  evidence arrives in the current verified session. Partition, completion, and grounding preserve all
+  reservations. [Synthetic fixtures and test command](../../src/swarm_coordination/README.md#synthetic-fixed-sectors)
+- Flight admission, transport encoding and session verification, native mission completion, recovery
+  containment, headless multi-PX4 SITL, and Pi workload qualification remain open. Integration depends on
+  [05](05-native-mission-lifecycle.md), [06](06-action-recovery-and-shutdown.md), and
+  [10](10-fleet-identity-and-peer-transport.md). Physical qualification depends on
+  [09](09-pi-deployment-and-recovery.md).
+
+### Checkpoint evidence
+
+The clean amd64 package build used ROS 2 Jazzy in project image
+`sha256:cc5ca5037f4ad316e67d2c0c6ffac47b4959cdfdf48222d37a1e11a1bbf0003b` on 2026-11-30.
+The container used a read-only source mount and disabled networking. The synthetic receiver ran without
+ROS nodes or flight commands.
+
+| Check | Result |
+| --- | --- |
+| `colcon build --packages-up-to swarm_coordination --symlink-install` | Three packages built |
+| `colcon test --packages-select swarm_coordination` | Two suites passed, covering 14 deterministic cases |
+| `colcon test-result --verbose` | Two suites, zero errors, failures, or skips |
+
+Colcon records the build and test logs under `log/latest_build/` and `log/latest_test/`. CTest records
+its XML under `build/swarm_coordination/Testing/`. Multi-PX4 flight, single-aircraft SITL regression,
+native arm64 build, and hardware qualification remain unrun for this checkpoint.
 
 ## Implementation
 

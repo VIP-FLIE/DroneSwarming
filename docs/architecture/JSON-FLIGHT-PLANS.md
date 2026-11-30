@@ -49,3 +49,8 @@ Version 2 assigns a fixed WGS84/AMSL `landing_position` for native landing. The 
 ## Fleet limits
 
 The CLI submits to one namespace at a time. Sending the same file to several executors provides independent assignment selection. It provides no synchronized start, automatic allocation, collision avoidance, peer-health monitoring, or reassignment. ROS pause/resume, airborne plan replacement, and perception-driven detours are unimplemented.
+
+The [synthetic reservation document](../../src/mission_planner/examples/synthetic/two-sector-reservations.json)
+uses one site origin and five ENU volumes per assigned aircraft. Its approved digest identifies the exact
+preloaded file. The coordination tests read this document through the Python reservation validator.
+[Reservation validation](../../src/swarm_coordination/README.md#synthetic-fixed-sectors)
