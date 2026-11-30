@@ -12,6 +12,13 @@ from flight_test.runner import FlightSample, FlightTestFailure, FlightTestRunner
 from flight_test import runner as runner_module
 
 
+def make_runner(namespace: str = '/') -> FlightTestRunner:
+    """Create a runner with synthetic telemetry supplied by the caller."""
+    runner = FlightTestRunner.__new__(FlightTestRunner)
+    runner.vehicle_namespace = namespace
+    return runner
+
+
 def make_sample(yaw_valid: bool, armed: bool = False) -> FlightSample:
     """Build a fresh state sample at the selected flight phase."""
     return FlightSample(
@@ -38,7 +45,7 @@ def test_landed_readiness_does_not_require_final_yaw_alignment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Allow takeoff when PX4 reports valid landed position but unfinished yaw alignment."""
-    runner = FlightTestRunner.__new__(FlightTestRunner)
+    runner = make_runner()
     runner.case_id = 'FT-02'
     runner.samples = deque([make_sample(yaw_valid=False)])
     client = Mock()
@@ -54,11 +61,41 @@ def test_landed_readiness_does_not_require_final_yaw_alignment(
     runner._wait_for_ready(1.0, (client,))
 
 
+def test_selected_namespace_requires_its_own_frame_and_nodes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Admit a fleet case with independent graph nodes and reject another frame."""
+    runner = make_runner('/site/uav_1')
+    runner.samples = deque([replace(make_sample(yaw_valid=False), frame_id='site/uav_1/local_enu')])
+    runner.telemetry_fault = None
+    client = Mock()
+    client.server_is_ready.return_value = True
+    monkeypatch.setattr(runner_module.rclpy, 'ok', Mock(return_value=True))
+    monkeypatch.setattr(runner_module.rclpy, 'spin_once', Mock())
+    monkeypatch.setattr(
+        FlightTestRunner,
+        'get_node_names_and_namespaces',
+        Mock(
+            return_value=[
+                ('vehicle_control', '/site/uav_1'),
+                ('mission_execution', '/site/uav_1'),
+                ('vehicle_control', '/site/uav_2'),
+                ('mission_execution', '/site/uav_2'),
+            ]
+        ),
+    )
+
+    runner._wait_for_ready(1.0, (client,))
+    runner.samples.append(replace(runner.samples[-1], frame_id='site/uav_2/local_enu'))
+    with pytest.raises(FlightTestFailure, match='position telemetry is stale or invalid'):
+        runner._current_sample()
+
+
 def test_heading_command_waits_for_airborne_yaw_alignment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Accept heading commands only after fresh airborne yaw becomes valid."""
-    runner = FlightTestRunner.__new__(FlightTestRunner)
+    runner = make_runner()
     runner.samples = deque([make_sample(yaw_valid=False, armed=True)])
     runner.telemetry_fault = None
     runner.expect_offboard = True
@@ -83,7 +120,7 @@ def test_airborne_yaw_timeout_fails_before_heading_command(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Abort a heading case if PX4 never reports final yaw alignment."""
-    runner = FlightTestRunner.__new__(FlightTestRunner)
+    runner = make_runner()
     runner.samples = deque([make_sample(yaw_valid=False, armed=True)])
     runner.telemetry_fault = None
     runner.expect_offboard = True
@@ -98,7 +135,7 @@ def test_landing_result_waits_for_final_state_update(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Accept a terminal mode update arriving after the landing action result."""
-    runner = FlightTestRunner.__new__(FlightTestRunner)
+    runner = make_runner()
     runner.samples = deque([replace(make_sample(yaw_valid=True), offboard=True)])
     runner.telemetry_fault = None
     runner.land_client = Mock()
@@ -122,7 +159,7 @@ def test_landing_result_cannot_replace_missing_terminal_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fail the unchanged final-state check when telemetry never confirms landing."""
-    runner = FlightTestRunner.__new__(FlightTestRunner)
+    runner = make_runner()
     runner.samples = deque([replace(make_sample(yaw_valid=True), offboard=True)])
     runner.telemetry_fault = None
     runner.land_client = Mock()
@@ -138,7 +175,7 @@ def test_unknown_ground_state_cannot_confirm_landing(
     monkeypatch: pytest.MonkeyPatch, unknown_field: str
 ) -> None:
     """Require the touchdown and status streams after a successful landing action."""
-    runner = FlightTestRunner.__new__(FlightTestRunner)
+    runner = make_runner()
     runner.samples = deque([replace(make_sample(yaw_valid=True), **{unknown_field: False})])
     runner.telemetry_fault = None
     monkeypatch.setattr(runner_module, 'LANDED_STATE_TIMEOUT_SEC', 0.02)

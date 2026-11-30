@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+if [[ ! -f /.dockerenv || ! -e /sys/class/net/lo ]] || (( $(find /sys/class/net -mindepth 1 -maxdepth 1 | wc -l) != 1 )); then
+    printf 'Headless flight tests require scripts/test-workspace sitl in a networkless container.\n' >&2
+    exit 2
+fi
+if [[ ! -d /artifacts || "${ROS_DOMAIN_ID:-}" != 41 ]]; then
+    printf 'Headless flight tests require the isolated test mount and ROS domain 41.\n' >&2
+    exit 2
+fi
+
+test_workspace="$(pwd)"
+px4_root=/opt/PX4-Autopilot
+ln -s "$test_workspace/worlds" /workspace/worlds
+mkdir -p -- /artifacts/runs
+ln -s /artifacts/runs /workspace/run-logs
+cp -- "$test_workspace/px4/server.config" "$px4_root/src/modules/simulation/gz_bridge/server.config"
+cp -- "$test_workspace/px4/gz_env.sh" "$px4_root/build/px4_sitl_default/rootfs/gz_env.sh"
+export DRONE_RUN_ID DRONE_RUN_DIR ROS_LOG_DIR
+DRONE_RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
+DRONE_RUN_DIR="/workspace/run-logs/$DRONE_RUN_ID"
+ROS_LOG_DIR="$DRONE_RUN_DIR/ros"
+mkdir -p -- "$ROS_LOG_DIR" "$DRONE_RUN_DIR/console"
+export HEADLESS=1 GZ_IP=127.0.0.1 LIBGL_ALWAYS_SOFTWARE=1 QT_QPA_PLATFORM=offscreen
+export PX4_PARAM_UXRCE_DDS_DOM_ID="$ROS_DOMAIN_ID"
+export PX4_GZ_WORLD=vip_windy PX4_GZ_MODEL=vip_x500
+
+sha256sum "$px4_root/build/px4_sitl_default/bin/px4" > "$DRONE_RUN_DIR/px4-executable.sha256"
+
+declare -a process_ids=() process_names=()
+
+start() {
+    local name="$1"
+    shift
+    printf '%q ' "$@" > "$DRONE_RUN_DIR/console/$name.command"
+    printf '\n' >> "$DRONE_RUN_DIR/console/$name.command"
+    env --default-signal=INT,TERM,QUIT setsid "$@" > "$DRONE_RUN_DIR/console/$name.log" 2>&1 &
+    process_ids+=("$!")
+    process_names+=("$name")
+}
+
+stop() {
+    local result="$?"
+    trap - EXIT
+    local index process_id exit_code
+    local -a early_exits=()
+    for ((index=${#process_ids[@]} - 1; index >= 0; index--)); do
+        process_id="${process_ids[index]}"
+        if ! kill -INT -- "-$process_id" 2>/dev/null &&
+            ! kill -INT "$process_id" 2>/dev/null; then
+            early_exits+=("${process_names[index]}")
+        fi
+    done
+    local deadline=$((SECONDS + 10))
+    for ((index=${#process_ids[@]} - 1; index >= 0; index--)); do
+        process_id="${process_ids[index]}"
+        while kill -0 -- "-$process_id" 2>/dev/null && ((SECONDS < deadline)); do
+            sleep 0.05
+        done
+        if kill -KILL -- "-$process_id" 2>/dev/null; then
+            touch "$DRONE_RUN_DIR/console/${process_names[index]}.forced-stop"
+            if ((result == 0)); then
+                result=2
+            fi
+        fi
+        exit_code=0
+        wait "$process_id" || exit_code="$?"
+        printf '%s\n' "$exit_code" > "$DRONE_RUN_DIR/console/${process_names[index]}.status"
+    done
+    if ((${#early_exits[@]} > 0)); then
+        printf '%s\n' "${early_exits[@]}" > "$DRONE_RUN_DIR/console/early-exits.txt"
+        if ((result == 0)); then
+            result=2
+        fi
+    fi
+    if ! ros2 bag info "$DRONE_RUN_DIR/vehicle-state-bag" > "$DRONE_RUN_DIR/console/telemetry-info.log" 2>&1 ||
+        ! grep -Eq 'Messages:[[:space:]]+[1-9][0-9]*' "$DRONE_RUN_DIR/console/telemetry-info.log"; then
+        if ((result == 0)); then
+            result=2
+        fi
+    fi
+    printf '%s\n' "$result" > "$DRONE_RUN_DIR/qualification.status"
+    exit "$result"
+}
+
+trap stop EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+start agent "$test_workspace/scripts/xrce-agent"
+start gcs-heartbeat python3 "$test_workspace/tests/gcs_heartbeat.py"
+start px4 "$test_workspace/scripts/px4-sitl" --daemon
+start application ros2 launch drone_bringup single_vehicle.launch.py \
+    enable_flight_commands:=true flight_capability_profile:=native
+start telemetry ros2 bag record -o "$DRONE_RUN_DIR/vehicle-state-bag" --topics /vehicle_state
+
+printf 'Headless FT-01 run: %s\n' "$DRONE_RUN_ID"
+timeout --signal=TERM --kill-after=10s 270s "$test_workspace/scripts/test-flights" --case FT-01 \
+    2>&1 | tee "$DRONE_RUN_DIR/console/mission.log"

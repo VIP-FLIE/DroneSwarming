@@ -1,0 +1,34 @@
+name: Headless PX4 qualification
+
+on:
+  schedule:
+    - cron: '23 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-mission:
+    name: Native FT-01 mission
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build pinned simulator image
+        shell: bash
+        run: |
+          mkdir -p run-logs
+          docker compose build development 2>&1 | tee run-logs/image-build.log
+      - name: Run isolated headless native mission
+        run: ./scripts/test-workspace sitl
+      - name: Publish simulator evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: headless-sitl-${{ github.sha }}
+          path: run-logs/
+          retention-days: 30
+          if-no-files-found: error

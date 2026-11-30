@@ -116,3 +116,10 @@ ros2 topic echo /vehicle_state --once
 Use the application namespace in both endpoint paths when namespaced. Confirm a successful landing result and fresh state with `landed: true` and `armed: false`. If the application cannot confirm landing, use QGroundControl's landing control and verify touchdown and disarming there.
 
 After landing, press Ctrl-C in the launch shell and use [Container lifecycle](#container-lifecycle) to stop the container. Ctrl-C stops ROS processes; an uploaded PX4 mission can continue after those processes exit.
+
+
+## Isolated test containers
+
+The [verification tiers](../testing/README.md#isolated-verification-tiers) run package tests,
+synthetic ROS cases, and headless PX4 SITL in separate containers. The headless tier uses software
+rendering and writes reports, telemetry and ULogs to the checkout's ignored `run-logs/` directory.

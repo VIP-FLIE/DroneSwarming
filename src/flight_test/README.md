@@ -23,6 +23,16 @@ The runner records `vehicle-state.csv`, `commanded-trajectory.csv`, `action-even
 variable selects the active run. A caller may provide `--artifact-dir` to the ROS command to
 create one explicitly named directory.
 
+Select one configured aircraft by ROS namespace:
+
+```bash
+./scripts/test-flights --case FT-01 --namespace /uav_1
+```
+
+The namespace scopes the telemetry subscription and all action clients. The runner records it in
+the case results and places named aircraft cases under `flight-tests/aircraft/<namespace>/`.
+Each aircraft has its own case lock within the simulation run.
+
 | Case | Flight sequence |
 | --- | --- |
 | FT-00 | Take off, hover, land |
@@ -47,7 +57,7 @@ assertions. Position, yaw, validity flags, timestamps, and setpoint counts remai
 Measured state may inform the next test intent; that intent still enters mission execution.
 The runner creates no clients for `vehicle_control/*`.
 
-The runner waits for fresh root-frame `local_enu` telemetry, a known connection epoch, valid landed and disarmed observations, and the required action servers before sending the first goal. Each case checks its own measured outcomes and ends landed, disarmed, and
+The runner waits for fresh estimator telemetry, a known connection epoch, valid landed and disarmed observations, and the required action servers in the selected namespace before sending the first goal. The estimator frame is `local_enu` at the root and `<namespace>/local_enu` for a named aircraft. Each case checks its own measured outcomes and ends landed, disarmed, and
 outside Offboard. Explicit landing and FT-01 wait up to 15 seconds after the action result for
 the independent state topic to confirm all three conditions. A failed case attempts a landing action if the vehicle is airborne or remains in
 Offboard. The next case can use the same running simulation; its takeoff action starts a new
@@ -74,3 +84,12 @@ contact monitor. The case makes no building-clearance or collision-safety claim.
 Telemetry CSV output records geographic validity, latitude, longitude, AMSL altitude, uncertainty, connection epoch, local and heading revisions, PX4 sample timestamp, battery validity, and explicit mode and touchdown validity alongside local ENU measurements. A connection or frame change ends a case that uses local measurements. Relative mission input compiles into geographic targets. Standalone trajectory cases retain local ENU coordinates.
 
 FT-07 takes off, flies 3 meters forward at the captured heading, returns to an exact GPS/AMSL target captured after takeoff, moves 2 meters north, and lands. Each observed endpoint must be within 0.75 meters. Run it with `./scripts/test-flights --case FT-07`. Geographic coordinates, frame revision, and local meter measurements are recorded in the telemetry CSV.
+
+
+## Headless native-mission verification
+
+Run `./scripts/test-workspace sitl` at the host checkout after building the project image. The
+isolated container runs FT-01 with the native capability profile, headless Gazebo, PX4, the XRCE
+agent and a loopback GCS heartbeat. It captures `/vehicle_state` in rosbag2 alongside the existing
+flight-case reports and PX4 ULogs. The per-case console files record the runner command, ROS
+domain, middleware, overlay path, executable hash and exit status. [Test tiers](../../docs/testing/README.md#isolated-verification-tiers)

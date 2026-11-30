@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 if (($# < 1)); then
-    printf 'Usage: %s {packages|blind|seeing} [runner arguments]\n' "${0##*/}" >&2
+    printf 'Usage: %s {packages|blind|seeing|sitl} [runner arguments]\n' "${0##*/}" >&2
     exit 2
 fi
 tier="$1"
@@ -11,13 +11,14 @@ case "$tier" in
     packages) domain=0 ;;
     blind) domain=213 ;;
     seeing) domain=83 ;;
+    sitl) domain=41 ;;
     *)
         printf 'Unknown test tier: %s\n' "$tier" >&2
         exit 2
         ;;
 esac
-if [[ "$tier" == packages ]] && (($# > 0)); then
-    printf 'The packages tier takes no arguments.\n' >&2
+if [[ "$tier" == packages || "$tier" == sitl ]] && (($# > 0)); then
+    printf 'The %s tier takes no arguments.\n' "$tier" >&2
     exit 2
 fi
 
@@ -45,7 +46,11 @@ printf '%s\n' "$status" > "$artifact_directory/worktree-status.txt"
 image_id="$(docker image inspect --format '{{.Id}}' "$image")"
 printf 'image_id=%s\n' "$image_id" >> "$artifact_directory/run-info.txt"
 
-exec docker run --rm --init --network none --ipc private --cpus 2 --memory 3g --pids-limit 256 \
+resources=(--cpus 2 --memory 3g --pids-limit 256)
+if [[ "$tier" == sitl ]]; then
+    resources=(--cpus 4 --memory 5g --pids-limit 512)
+fi
+exec docker run --rm --init --network none --ipc private "${resources[@]}" \
     --pull never \
     --mount "type=bind,src=$repository_root,dst=/source,readonly" \
     --mount "type=bind,src=$artifact_directory,dst=/artifacts" \
@@ -59,12 +64,18 @@ exec docker run --rm --init --network none --ipc private --cpus 2 --memory 3g --
 set -Ee -o pipefail
 source /opt/ros/jazzy/setup.bash
 source /opt/px4_ros2/install/setup.bash
+export CMAKE_BUILD_PARALLEL_LEVEL=2
 tier="$1"
 shift
 mkdir /test-workspace
 cd /test-workspace
 cp -a /source/src /source/tests .
-find src tests -type f ! -path "*/__pycache__/*" -print0 |
+snapshot=(src tests)
+if [[ "$tier" == sitl ]]; then
+    cp -a /source/scripts /source/px4 /source/worlds .
+    snapshot+=(scripts px4 worlds)
+fi
+find "${snapshot[@]}" -type f ! -path "*/__pycache__/*" -print0 |
     sort -z | xargs -0 sha256sum > /artifacts/snapshot.sha256
 requires_build=true
 for argument in "$@"; do
@@ -73,6 +84,7 @@ for argument in "$@"; do
     fi
 done
 if [[ "$tier" == packages ]]; then
+    unset ROS_DOMAIN_ID DISABLE_ROS_ISOLATION
     colcon --log-base /artifacts/colcon-build build --symlink-install --parallel-workers 2 \
         2>&1 | tee /artifacts/build.log
     source install/setup.bash
@@ -94,11 +106,18 @@ if [[ "$tier" == packages ]]; then
             exit "$status"
         fi
     done
+elif [[ "$tier" == sitl ]]; then
+    colcon --log-base /artifacts/colcon-build build --symlink-install --parallel-workers 2 \
+        --packages-up-to drone_bringup flight_test 2>&1 | tee /artifacts/build.log
+    source install/setup.bash
 elif [[ "$requires_build" == true ]]; then
     colcon --log-base /artifacts/colcon-build build --symlink-install --parallel-workers 2 \
         --packages-up-to vehicle_control mission_execution mission_planner \
         2>&1 | tee /artifacts/build.log
     source install/setup.bash
+fi
+if [[ "$tier" == sitl ]]; then
+    exec bash tests/run-headless-sitl
 fi
 for argument in "$@"; do
     if [[ "$argument" == --trace-rmw ]]; then

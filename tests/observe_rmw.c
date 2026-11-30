@@ -64,7 +64,7 @@ static void append_event(const char * event, size_t length)
   }
 }
 
-/// Serialize effective QoS obtained from the middleware endpoint rather than its input defaults.
+/// Serialize effective QoS queried from the middleware endpoint.
 static void record_qos(
   const char * service, const char * endpoint, rmw_ret_t result, const rmw_qos_profile_t * qos)
 {

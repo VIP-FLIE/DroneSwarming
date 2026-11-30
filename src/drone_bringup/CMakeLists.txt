@@ -11,32 +11,24 @@ install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
-  add_test(
-    NAME command_endpoints
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_command_endpoints.py"
-  )
-  set_tests_properties(command_endpoints PROPERTIES TIMEOUT 35)
-  add_test(
-    NAME planner_execution_flow
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_planner_execution_flow.py"
-  )
-  set_tests_properties(planner_execution_flow PROPERTIES TIMEOUT 60)
-  set_tests_properties(command_endpoints planner_execution_flow
-    PROPERTIES ENVIRONMENT "ROS_DOMAIN_ID=79"
-  )
+  find_package(ament_cmake_ros REQUIRED)
+  find_package(launch_testing_ament_cmake REQUIRED)
+  function(add_isolated_launch_test path)
+    add_launch_test(
+      "${path}"
+      RUNNER "${ament_cmake_ros_DIR}/run_test_isolated.py"
+      ENV "ROS_LOCALHOST_ONLY=1" "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST" "ROS_STATIC_PEERS="
+      ${ARGN}
+    )
+  endfunction()
+  add_isolated_launch_test(test/test_command_endpoints.py TIMEOUT 35)
+  add_isolated_launch_test(test/test_planner_execution_flow.py TIMEOUT 60)
+  add_isolated_launch_test(test/test_fleet_observe_launch.py TIMEOUT 35)
   add_test(
     NAME fleet_manifest
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_fleet_manifest.py"
   )
-  add_test(
-    NAME fleet_observe_launch
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_fleet_observe_launch.py"
-  )
   set_tests_properties(fleet_manifest PROPERTIES TIMEOUT 10)
-  set_tests_properties(fleet_observe_launch PROPERTIES
-    TIMEOUT 35
-    ENVIRONMENT "ROS_DOMAIN_ID=80;ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_STATIC_PEERS="
-  )
 
   unset(RUFF_EXECUTABLE CACHE)
   find_program(RUFF_EXECUTABLE NAMES ruff)

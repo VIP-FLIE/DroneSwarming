@@ -38,6 +38,33 @@ constexpr float maximum_waypoint_timeout_sec = 600.0F;
 constexpr double maximum_route_result_timeout_sec = maximum_timeout_sec + result_timeout_margin_sec +
   static_cast<double>(maximum_planned_waypoints + 1U) * static_cast<double>(maximum_waypoint_timeout_sec);
 
+using Land = swarm_interfaces::action::Land;
+using LandHandle = rclcpp_action::ServerGoalHandle<Land>;
+constexpr char landing_queued[] = "LAND_QUEUED";
+constexpr char landing_sent[] = "LAND_SENT";
+constexpr char landing_descent_reported[] = "LAND_DESCENT_REPORTED";
+constexpr char landing_confirmed[] = "LAND_LANDED_DISARMED";
+constexpr char landing_unconfirmed[] = "LAND_UNCONFIRMED";
+constexpr char landing_not_sent[] = "LAND_NOT_SENT";
+
+enum class ChildDispatch {NotAttempted, Attempted, Sent};
+
+/// Publishes public landing progress without interrupting the accepted command.
+void publish_landing_status(const std::shared_ptr<LandHandle> & handle, const std::string & status)
+{
+  try {
+    if (handle->is_active()) {
+      std::shared_ptr<Land::Feedback> feedback = std::make_shared<Land::Feedback>();
+      feedback->status = status;
+      handle->publish_feedback(feedback);
+    }
+  } catch (const std::exception & exception) {
+    RCLCPP_WARN(
+      rclcpp::get_logger("mission_execution"), "Could not publish landing feedback: %s",
+      exception.what());
+  }
+}
+
 /// Stores synchronization state for one asynchronous child action.
 template<typename ActionT>
 struct ChildActionState
@@ -135,7 +162,8 @@ ChildActionOutcome run_child_action(
   const std::function<std::string()> & execution_error,
   FeedbackCallback feedback_callback,
   const std::function<void(rclcpp_action::ResultCode, const typename ActionT::Result &)> &
-  copy_result = [](rclcpp_action::ResultCode, const typename ActionT::Result &) {})
+  copy_result = [](rclcpp_action::ResultCode, const typename ActionT::Result &) {},
+  const std::function<void(ChildDispatch)> & observe_dispatch = [](ChildDispatch) {})
 {
   using Client = rclcpp_action::Client<ActionT>;
   using GoalHandle = rclcpp_action::ClientGoalHandle<ActionT>;
@@ -219,8 +247,10 @@ ChildActionOutcome run_child_action(
       child_state->condition.notify_all();
     };
   child_pending->store(true);
+  observe_dispatch(ChildDispatch::Attempted);
   std::shared_future<typename GoalHandle::SharedPtr> goal_response =
     client->async_send_goal(goal, options);
+  observe_dispatch(ChildDispatch::Sent);
 
   while (goal_response.wait_for(callback_poll_interval) != std::future_status::ready) {
     std::string response_error;
@@ -752,7 +782,7 @@ std::optional<swarm_interfaces::msg::VehicleState> MissionExecutionNode::mission
     return std::nullopt;
   }
   if (phase == MissionHandoff::Landed) {
-    return state.landed && !state.armed ? std::optional{state} : std::nullopt;
+    return state.landed && !state.armed && !state.offboard ? std::optional{state} : std::nullopt;
   }
   const bool is_expected_mode = phase == MissionHandoff::NativeHold ?
     state.holding && !state.offboard : state.offboard && !state.holding;
@@ -780,6 +810,9 @@ typename rclcpp_action::Server<ActionT>::SharedPtr MissionExecutionNode::create_
              rclcpp_action::CancelResponse::ACCEPT;
     },
     [this, client, is_landing](const std::shared_ptr<Handle> handle) {
+      if constexpr (std::is_same_v<ActionT, Land>) {
+        publish_landing_status(handle, landing_queued);
+      }
       enqueue_goal<ActionT>(handle, [this, handle, client, is_landing]() {
         execute_operation<ActionT>(handle, client, is_landing);
       }, is_landing);
@@ -799,6 +832,7 @@ void MissionExecutionNode::execute_operation(
     result->final_yaw_error_rad = std::numeric_limits<float>::quiet_NaN();
   }
   const std::shared_ptr<const typename ActionT::Goal> goal = goal_handle->get_goal();
+  ChildDispatch dispatch = ChildDispatch::NotAttempted;
   try {
     const std::function<bool()> is_interrupted = [this, goal_handle, is_landing]() {
         return goal_handle->is_canceling() || stopping_.load() || !rclcpp::ok() ||
@@ -853,15 +887,56 @@ void MissionExecutionNode::execute_operation(
         return active_state_error(operation, connection_epoch, requires_active_yaw);
       },
       [goal_handle](const typename ActionT::Feedback & feedback) {
-        if (goal_handle->is_active()) {
+        if constexpr (std::is_same_v<ActionT, Land>) {
+          publish_landing_status(
+            goal_handle, feedback.status == "PX4 landing in progress" ?
+            landing_descent_reported : feedback.status);
+        } else if (goal_handle->is_active()) {
           goal_handle->publish_feedback(std::make_shared<typename ActionT::Feedback>(feedback));
         }
       },
       [result](rclcpp_action::ResultCode, const typename ActionT::Result & child_result) {
         *result = child_result;
+      },
+      [&dispatch, goal_handle](const ChildDispatch phase) {
+        dispatch = phase;
+        if constexpr (std::is_same_v<ActionT, Land>) {
+          if (phase == ChildDispatch::Sent) {
+            publish_landing_status(goal_handle, landing_sent);
+          }
+        }
       });
     result->success = outcome.succeeded && !is_interrupted();
     result->message = outcome.message;
+    if constexpr (std::is_same_v<ActionT, Land>) {
+      if (result->success && result->landed) {
+        const std::chrono::steady_clock::time_point deadline = deadline_after(action_server_timeout_sec_);
+        while (!is_interrupted() && std::chrono::steady_clock::now() < deadline &&
+          !mission_handoff_state(MissionHandoff::Landed, snapshot.connection_epoch))
+        {
+          std::this_thread::sleep_for(callback_poll_interval);
+        }
+        result->success = !is_interrupted() &&
+          mission_handoff_state(MissionHandoff::Landed, snapshot.connection_epoch).has_value();
+        if (!result->success) {
+          result->message = "Fresh telemetry did not confirm touchdown and disarm";
+        }
+      } else if (result->success) {
+        result->success = false;
+        result->message = "Child result did not confirm touchdown";
+      }
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        result->landed = has_fresh_state() &&
+          latest_vehicle_state_.connection_epoch == snapshot.connection_epoch &&
+          latest_vehicle_state_.land_state_valid && latest_vehicle_state_.landed;
+      }
+      const char * const status = result->success && result->landed ? landing_confirmed :
+        (dispatch == ChildDispatch::NotAttempted ? landing_not_sent : landing_unconfirmed);
+      result->success = result->success && result->landed;
+      result->message = std::string(status) + ": " + result->message;
+      publish_landing_status(goal_handle, status);
+    }
     if (!is_landing) {
       std::lock_guard<std::mutex> lock(command_mutex_);
       if (landing_pending_) {
@@ -875,6 +950,12 @@ void MissionExecutionNode::execute_operation(
     }
   } catch (const std::exception & exception) {
     result->message = exception.what();
+    if constexpr (std::is_same_v<ActionT, Land>) {
+      const char * const status = dispatch == ChildDispatch::NotAttempted ?
+        landing_not_sent : landing_unconfirmed;
+      result->message = std::string(status) + ": " + result->message;
+      publish_landing_status(goal_handle, status);
+    }
     finish_unsuccessful<ActionT>(goal_handle, result, !child_pending_->load());
   }
 }

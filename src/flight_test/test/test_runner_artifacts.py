@@ -7,7 +7,7 @@ import stat
 from pathlib import Path
 
 import pytest
-from flight_test.runner import main, resolve_artifact_directory
+from flight_test.runner import main, parse_arguments, resolve_artifact_directory
 
 
 def test_flights_in_one_run_get_distinct_artifact_directories(
@@ -60,12 +60,33 @@ def test_explicit_artifact_directory_is_readable_by_host_user(tmp_path: Path) ->
     assert stat.S_IMODE(artifact_directory.stat().st_mode) == 0o755
 
 
-def test_concurrent_flight_is_rejected(
+def test_namespaced_cases_have_distinct_artifact_roots(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Keep the two aircraft's case records in their explicit scopes."""
+    monkeypatch.setenv('DRONE_RUN_DIR', str(tmp_path))
+    first = resolve_artifact_directory('FT-01', None, '/site/uav_1')
+    second = resolve_artifact_directory('FT-01', None, 'site/uav_2')
+    assert first.parent == tmp_path / 'flight-tests' / 'aircraft' / 'site' / 'uav_1'
+    assert second.parent == first.parent.with_name('uav_2')
+
+
+def test_namespace_rejects_path_traversal() -> None:
+    """Validate names before using them in ROS endpoints or artifact paths."""
+    with pytest.raises(SystemExit) as failure:
+        parse_arguments(['--case', 'FT-01', '--namespace', '/../other'])
+    assert failure.value.code == 2
+
+
+@pytest.mark.parametrize('namespace', ['/', '/site/uav_1'])
+def test_concurrent_flight_is_rejected(
+    namespace: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Prevent two standalone cases from commanding the same application."""
     run_directory: Path = tmp_path / 'run'
     lock_directory: Path = run_directory / 'flight-tests'
+    if namespace != '/':
+        lock_directory = lock_directory / 'aircraft' / 'site' / 'uav_1'
     lock_directory.mkdir(parents=True)
     monkeypatch.setenv('DRONE_RUN_DIR', str(run_directory))
     artifact_directory: Path = tmp_path / 'results' / 'FT-03'
@@ -75,11 +96,12 @@ def test_concurrent_flight_is_rejected(
         fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
         status: int = main(
-            ['--case', 'FT-03', '--artifact-dir', str(artifact_directory)]
+            ['--case', 'FT-03', '--artifact-dir', str(artifact_directory), '--namespace', namespace]
         )
 
     result: dict[str, object] = json.loads(
         (artifact_directory / 'case-result.json').read_text(encoding='utf-8')
     )
     assert status == 1
+    assert result['vehicle_namespace'] == namespace
     assert 'another flight case is already running' in str(result['failure'])

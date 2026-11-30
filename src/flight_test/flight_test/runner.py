@@ -26,8 +26,10 @@ from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import Point
 from rclpy.action import ActionClient
 from rclpy.action.client import ClientGoalHandle
+from rclpy.exceptions import InvalidNamespaceException
 from rclpy.node import Node
 from rclpy.task import Future
+from rclpy.validate_namespace import validate_namespace
 
 from flight_test.metrics import (
     cross_track_distance,
@@ -136,9 +138,11 @@ class FlightTestFailure(RuntimeError):
 class FlightTestRunner(Node):
     """Run one bounded flight scenario and record its vehicle telemetry."""
 
-    def __init__(self, case_id: str, artifact_directory: Path) -> None:
-        super().__init__('flight_test_runner')
+    def __init__(self, case_id: str, artifact_directory: Path, namespace: str = '/') -> None:
+        """Bind one case to the aircraft namespace and open its evidence streams."""
+        super().__init__('flight_test_runner', namespace=namespace, use_global_arguments=False)
         self.case_id: str = case_id
+        self.vehicle_namespace: str = self.get_namespace()
         self.artifact_directory: Path = artifact_directory
         self.telemetry_file = (artifact_directory / 'vehicle-state.csv').open(
             'w', newline='', encoding='utf-8'
@@ -209,18 +213,18 @@ class FlightTestRunner(Node):
         self.expect_airborne: bool = False
         self.expect_offboard: bool = True
         self.state_subscription = self.create_subscription(
-            VehicleState, '/vehicle_state', self._record_state, 10
+            VehicleState, 'vehicle_state', self._record_state, 10
         )
-        self.takeoff_client = ActionClient(self, Takeoff, '/mission_execution/takeoff')
-        self.navigation_client = ActionClient(self, NavigateTo, '/mission_execution/navigate_to')
-        self.land_client = ActionClient(self, Land, '/mission_execution/land')
+        self.takeoff_client = ActionClient(self, Takeoff, 'mission_execution/takeoff')
+        self.navigation_client = ActionClient(self, NavigateTo, 'mission_execution/navigate_to')
+        self.land_client = ActionClient(self, Land, 'mission_execution/land')
         self.mission_client = ActionClient(
-            self, ExecuteWaypointMission, '/execute_waypoint_mission'
+            self, ExecuteWaypointMission, 'execute_waypoint_mission'
         )
         self.trajectory_client = ActionClient(
-            self, FollowTrajectory, '/mission_execution/follow_trajectory'
+            self, FollowTrajectory, 'mission_execution/follow_trajectory'
         )
-        self.orbit_client = ActionClient(self, OrbitPoint, '/mission_execution/orbit_point')
+        self.orbit_client = ActionClient(self, OrbitPoint, 'mission_execution/orbit_point')
         self.case_started_monotonic_sec: float = 0.0
         self.case_active: bool = False
 
@@ -368,24 +372,22 @@ class FlightTestRunner(Node):
             has_fresh_state: bool = (
                 time.monotonic() - sample.received_monotonic_sec <= STATE_FRESHNESS_LIMIT_SEC
                 and sample.position_valid
-                and sample.frame_id == 'local_enu'
+                and sample.frame_id == local_frame_for(self.vehicle_namespace)
                 and sample.connection_epoch != 0
                 and sample.is_landed_and_disarmed
                 and not sample.failsafe
             )
             graph_nodes: list[tuple[str, str]] = self.get_node_names_and_namespaces()
             has_expected_nodes: bool = all(
-                (node_name, '/') in graph_nodes for node_name in required_node_names
-            ) and all(
-                sum(1 for graph_name, _ in graph_nodes if graph_name == node_name) == 1
+                graph_nodes.count((node_name, self.vehicle_namespace)) == 1
                 for node_name in required_node_names
             )
             has_actions: bool = all(client.server_is_ready() for client in required_clients)
             if has_fresh_state and has_expected_nodes and has_actions:
                 return
         raise FlightTestFailure(
-            'fresh local_enu landed telemetry, the expected root nodes, or a required '
-            'action server is unavailable'
+            f'fresh landed telemetry, unique flight nodes, or a required action server '
+            f'is unavailable in namespace {self.vehicle_namespace}'
         )
 
     def _current_sample(self, require_yaw: bool = False) -> FlightSample:
@@ -396,7 +398,7 @@ class FlightTestRunner(Node):
         sample_age_sec: float = time.monotonic() - sample.received_monotonic_sec
         if (
             sample_age_sec > STATE_FRESHNESS_LIMIT_SEC
-            or sample.frame_id != 'local_enu'
+            or sample.frame_id != local_frame_for(self.vehicle_namespace)
             or sample.connection_epoch == 0
             or not sample.position_valid
         ):
@@ -1559,6 +1561,7 @@ class FlightTestRunner(Node):
         ]
         result: dict[str, object] = {
             'case_id': self.case_id,
+            'vehicle_namespace': self.vehicle_namespace,
             'status': status,
             'started_at_utc': started_at_utc,
             'ended_at_utc': ended_at_utc,
@@ -1597,6 +1600,7 @@ class FlightTestRunner(Node):
         report_lines: list[str] = [
             f'# Flight test {self.case_id}',
             '',
+            f'- Aircraft namespace: `{self.vehicle_namespace}`',
             f'- Status: {status}',
             f'- Failure: {failure_message or "none"}',
             f'- First failed assertion: {first_failed_assertion}',
@@ -1647,6 +1651,26 @@ class FlightTestRunner(Node):
         return result
 
 
+def local_frame_for(namespace: str) -> str:
+    """Return the VehicleState estimator frame for an absolute ROS namespace."""
+    return 'local_enu' if namespace == '/' else f'{namespace.removeprefix("/")}/local_enu'
+
+
+def parse_vehicle_namespace(value: str) -> str:
+    """Accept a valid ROS namespace and return its absolute path."""
+    namespace: str = value if value.startswith('/') else f'/{value}'
+    try:
+        validate_namespace(namespace)
+    except InvalidNamespaceException as exception:
+        raise argparse.ArgumentTypeError(str(exception)) from exception
+    return namespace
+
+
+def aircraft_artifact_root(base: Path, namespace: str) -> Path:
+    """Keep the root layout and give each namespaced aircraft a directory."""
+    return base if namespace == '/' else base / 'aircraft' / namespace.removeprefix('/')
+
+
 def parse_arguments(arguments: list[str] | None = None) -> argparse.Namespace:
     """Parse one standalone flight and an optional artifact destination."""
     parser = argparse.ArgumentParser(description='Execute one PX4 SITL flight test case.')
@@ -1665,10 +1689,13 @@ def parse_arguments(arguments: list[str] | None = None) -> argparse.Namespace:
         required=True,
     )
     parser.add_argument('--artifact-dir', type=Path)
+    parser.add_argument('--namespace', type=parse_vehicle_namespace, default='/')
     return parser.parse_args(arguments)
 
 
-def resolve_artifact_directory(case_id: str, requested_directory: Path | None) -> Path:
+def resolve_artifact_directory(
+    case_id: str, requested_directory: Path | None, namespace: str = '/'
+) -> Path:
     """Create a unique artifact directory for one flight invocation."""
     if requested_directory is not None:
         artifact_directory: Path = requested_directory.resolve()
@@ -1680,8 +1707,9 @@ def resolve_artifact_directory(case_id: str, requested_directory: Path | None) -
         run_directory: Path = Path(run_directory_value).resolve()
         if not run_directory.is_dir():
             raise ValueError(f'run directory does not exist: {run_directory}')
-        artifact_root: Path = run_directory / 'flight-tests'
-        artifact_root.mkdir(exist_ok=True)
+        namespace = parse_vehicle_namespace(namespace)
+        artifact_root: Path = aircraft_artifact_root(run_directory / 'flight-tests', namespace)
+        artifact_root.mkdir(parents=True, exist_ok=True)
         timestamp: str = datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')
         artifact_directory = Path(
             tempfile.mkdtemp(prefix=f'{case_id}-{timestamp}-', dir=artifact_root)
@@ -1697,9 +1725,10 @@ def resolve_artifact_directory(case_id: str, requested_directory: Path | None) -
 def main(arguments: list[str] | None = None) -> int:
     """Run one flight and return nonzero unless every case gate passes."""
     options: argparse.Namespace = parse_arguments(arguments)
+    namespace: str = options.namespace
     try:
         artifact_directory: Path = resolve_artifact_directory(
-            str(options.case), options.artifact_dir
+            str(options.case), options.artifact_dir, namespace
         )
     except (OSError, ValueError) as exception:
         print(f'flight artifact setup failed: {exception}', file=sys.stderr)
@@ -1708,26 +1737,27 @@ def main(arguments: list[str] | None = None) -> int:
     runner: FlightTestRunner | None = None
     lock_stream: TextIO | None = None
     try:
-        lock_directory: Path = artifact_directory.parent
+        lock_directory: Path = aircraft_artifact_root(artifact_directory.parent, namespace)
         run_directory_value: str | None = os.environ.get('DRONE_RUN_DIR')
         if run_directory_value:
             run_directory: Path = Path(run_directory_value).resolve()
             if run_directory.is_dir():
-                lock_directory = run_directory / 'flight-tests'
-                lock_directory.mkdir(exist_ok=True)
+                lock_directory = aircraft_artifact_root(run_directory / 'flight-tests', namespace)
+        lock_directory.mkdir(parents=True, exist_ok=True)
         lock_stream = (lock_directory / '.flight-case.lock').open('a', encoding='utf-8')
         try:
             fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exception:
             raise FlightTestFailure('another flight case is already running') from exception
         rclpy.init(args=None)
-        runner = FlightTestRunner(str(options.case), artifact_directory)
+        runner = FlightTestRunner(str(options.case), artifact_directory, namespace)
         result: dict[str, object] = runner.run_case()
         print(f'{result["case_id"]}: {result["status"]}')
         return 0 if result['status'] == 'passed' else 1
     except Exception as exception:  # noqa: BLE001
         failure_result: dict[str, object] = {
             'case_id': str(options.case),
+            'vehicle_namespace': namespace,
             'status': 'failed',
             'failure': f'{type(exception).__name__}: {exception}',
         }

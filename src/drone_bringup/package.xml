@@ -13,8 +13,11 @@
   <exec_depend>mission_execution</exec_depend>
   <exec_depend>mission_planner</exec_depend>
   <test_depend>action_msgs</test_depend>
+  <test_depend>ament_cmake_ros</test_depend>
   <test_depend>ament_index_python</test_depend>
   <test_depend>geometry_msgs</test_depend>
+  <test_depend>launch_testing</test_depend>
+  <test_depend>launch_testing_ament_cmake</test_depend>
   <test_depend>rclpy</test_depend>
   <test_depend>ros2launch</test_depend>
   <test_depend>swarm_interfaces</test_depend>

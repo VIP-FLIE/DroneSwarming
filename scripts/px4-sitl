@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+if (($# > 1)) || { (($# == 1)) && [[ "$1" != --daemon ]]; }; then
+    printf 'Usage: %s [--daemon]\n' "${0##*/}" >&2
+    exit 2
+fi
+mode="${1:-}"
+
 repository_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ ! -f /.dockerenv && ! -f /run/.containerenv && -z "${REMOTE_CONTAINERS:-}" ]]; then
     export DRONE_LOG_ROLE=px4-sitl
@@ -8,7 +14,7 @@ if [[ ! -f /.dockerenv && ! -f /run/.containerenv && -z "${REMOTE_CONTAINERS:-}"
         env "PX4_GZ_WORLD=${PX4_GZ_WORLD:-vip_windy}" \
         "PX4_GZ_MODEL=${PX4_GZ_MODEL:-vip_x500}" \
         "PX4_PARAM_SIM_BAT_DRAIN=${PX4_PARAM_SIM_BAT_DRAIN:-900}" \
-        /workspace/scripts/px4-sitl
+        /workspace/scripts/px4-sitl "$@"
 fi
 
 run_id="${DRONE_RUN_ID:-}"
@@ -24,6 +30,7 @@ exec flock -n -E 75 "$lock_file" bash -c '
 set -Eeuo pipefail
 run_id="$1"
 px4_rootfs="$2"
+mode="$3"
 px4_build_dir="$(dirname -- "$px4_rootfs")"
 run_directory="/workspace/run-logs/$run_id"
 run_log_directory="$run_directory/px4/log"
@@ -124,7 +131,13 @@ if ! compgen -G "$px4_build_dir/etc/init.d-posix/airframes/*_gz_${px4_model}" >/
     exit 1
 fi
 printf "Gazebo model: %s\n" "$selected_model"
-exec env PX4_PARAM_SDLOG_MODE=2 \
-    "PX4_PARAM_SIM_BAT_DRAIN=${PX4_PARAM_SIM_BAT_DRAIN:-900}" PX4_GZ_WORLD="$selected_world" \
-    PX4_GZ_MODELS="$px4_models" make -C /opt/PX4-Autopilot px4_sitl "gz_$px4_model"
-' px4-sitl "$run_id" "$px4_rootfs"
+export PX4_PARAM_SDLOG_MODE=2
+export PX4_PARAM_SIM_BAT_DRAIN="${PX4_PARAM_SIM_BAT_DRAIN:-900}"
+export PX4_GZ_WORLD="$selected_world" PX4_GZ_MODELS="$px4_models"
+if [[ "$mode" == --daemon ]]; then
+    cd "$px4_build_dir/src/modules/simulation/gz_bridge"
+    export PX4_SIM_MODEL="gz_$px4_model" GZ_IP=127.0.0.1
+    exec "$px4_build_dir/bin/px4" -d
+fi
+exec make -C /opt/PX4-Autopilot px4_sitl "gz_$px4_model"
+' px4-sitl "$run_id" "$px4_rootfs" "$mode"

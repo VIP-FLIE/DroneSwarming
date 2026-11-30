@@ -245,8 +245,42 @@ class ExecutorFaults(unittest.TestCase):
         self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
         landing_result = self.harness.result(land_handle)
         self.assertFalse(landing_result.result.success)
+        self.assertIn('LAND_NOT_SENT', landing_result.result.message)
         self.assertEqual(len(landing.received), 0)
         self.assertGreaterEqual(backend.cancellations, 1)
+
+    def test_landing_result_requires_independent_touchdown_and_disarm(self) -> None:
+        """A child success while the aircraft remains airborne cannot confirm landing."""
+        landing = ControlledAction(self.harness, Land, 'land')
+        landing.landed = True
+        self.harness.mission_execution(airborne=True)
+        land_client = self.harness.client(Land, 'mission_execution/land')
+        handle = self.harness.send(land_client, Land.Goal(timeout_sec=1.0))
+        result = self.harness.result(handle)
+        self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assertFalse(result.result.success)
+        self.assertFalse(result.result.landed)
+        self.assertIn('LAND_UNCONFIRMED', result.result.message)
+
+    def test_landing_result_accepts_fresh_touchdown_and_disarm(self) -> None:
+        """A matching child result and independent telemetry confirm landing."""
+        landing = ControlledAction(self.harness, Land, 'land')
+        landing.hold = True
+        landing.landed = True
+        source = self.harness.mission_execution(airborne=True)
+        land_client = self.harness.client(Land, 'mission_execution/land')
+        handle = self.harness.send(land_client, Land.Goal(timeout_sec=1.0))
+        wait_for(landing.started.is_set)
+        with self.harness.lock:
+            source.state.armed = False
+            source.state.offboard = False
+            source.state.landed = True
+        landing.release.set()
+        result = self.harness.result(handle)
+        self.assertEqual(result.status, GoalStatus.STATUS_SUCCEEDED)
+        self.assertTrue(result.result.success, result.result.message)
+        self.assertTrue(result.result.landed)
+        self.assertIn('LAND_LANDED_DISARMED', result.result.message)
 
     def test_duplicate_cancel_does_not_reissue_child_cancel(self) -> None:
         """Repeated public cancels send a single request to the active child goal."""
