@@ -2,10 +2,11 @@
 <package format="3">
   <name>drone_bringup</name>
   <version>0.1.0</version>
-  <description>Configurable application launch for a single PX4-connected vehicle.</description>
+  <description>Configurable vehicle launch and manifest-backed fleet observation bringup.</description>
   <maintainer email="maintainer@example.com">DroneSwarming maintainers</maintainer>
   <license>BSD-3-Clause</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_cmake_python</buildtool_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>vehicle_control</exec_depend>

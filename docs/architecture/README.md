@@ -73,11 +73,13 @@ All relative mission waypoints use one captured starting position. Earlier waypo
 
 These settings are independent. A ROS namespace configures neither the PX4 DDS namespace nor a MAVLink destination. Multiple vehicles require matching identities and separate mission endpoints. The [JSON flow](JSON-FLIGHT-PLANS.md) explains relative, shared-origin, and geographic assignments.
 
+The [fleet observation launch](../../src/drone_bringup/README.md#fleet-observation-launch) reads these settings from a validated manifest. Each manifest row also records the airframe ID, XRCE client key, and capability profile. The launcher runs with localhost discovery and the flight command gate disabled.
+
 ## Supported scope
 
 Single-vehicle waypoint execution and individual flight operations are implemented. JSON version 2 supports explicit per-vehicle assignments. Two-namespace ROS tests cover assignment selection with simulated action backends.
 
-`swarm_coordination` is an empty scaffold. Peer discovery, automatic allocation, peer failure handling, collision avoidance, perception-driven flight, urgent-intent arbitration, ROS mission resume, and airborne route replacement are unimplemented. Multi-vehicle PX4 flight and physical hardware remain outside the completed validation.
+[`swarm_coordination`](../../src/swarm_coordination/README.md) provides a receiver-local peer observation window tested with synthetic samples. Peer discovery and flight coordination require transport and runtime integration. Automatic allocation, collision avoidance, perception-driven flight, urgent-intent arbitration, ROS mission resume, and airborne route replacement are unimplemented. Multi-vehicle PX4 flight and physical hardware remain outside the completed validation.
 
 ## Architecture diagram
 
