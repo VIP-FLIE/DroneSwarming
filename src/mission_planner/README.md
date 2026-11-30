@@ -90,6 +90,6 @@ The parser, lawnmower geometry, CLI behavior, legacy example, and focused tests 
 
 Fleet assignments are explicit. Automatic area partitioning, fleet broadcast, synchronized starts, inter-vehicle collision avoidance, peer health, allocation, and interrupted-route replanning are unimplemented. Sending overlapping geographic routes to several IDs does not provide separation. The [JSON execution flow](../../docs/architecture/JSON-FLIGHT-PLANS.md) describes the planning/execution boundary and fleet limits.
 
-All submitted plans, including relative routes and lawnmower paths, now require a valid geographic reference and a MAVLink mission connection. PX4 executes uploaded waypoints in Mission mode. See the [onboard mission setup and behavior](../../docs/architecture/PX4-ONBOARD-MISSIONS.md).
+The planning service requires the captured local position and fused WGS84/AMSL estimate in the selected aircraft's frame. Body-relative input also requires the captured yaw. Version 1 local ENU plans require a valid estimator geographic reference. Version 2 shared ENU plans use their explicit site `origin`. Flight execution requires a MAVLink mission connection. PX4 executes uploaded waypoints in Mission mode. [Onboard mission setup and behavior](../../docs/architecture/PX4-ONBOARD-MISSIONS.md)
 
 The [coordinate guide](../../docs/architecture/COORDINATES.md) documents navigation commands, GPS/heading accuracy limits, shared frames, and research sources. The supported platform has no vision or obstacle sensing.

@@ -55,7 +55,9 @@ Compiled mission destinations use WGS84 latitude/longitude and AMSL altitude. Me
 
 All relative mission waypoints use one captured starting position. Earlier waypoints do not change that origin. Standalone NavigateTo accepts WGS84/AMSL targets, relative ENU offsets, forward/left/up offsets at captured yaw, and legacy absolute local ENU targets. The [coordinate guide](COORDINATES.md) provides commands and the research basis.
 
-`VehicleState` supplies validity flags, freshness information, and a local-frame revision. Position/status freshness defaults to 1 second; land state allows at least 2 seconds to cover PX4's 1-second unchanged-state publication period. Its geographic reference places the local origin in latitude, longitude, and AMSL altitude. The planner and executor preserve geographic mission destinations through upload. A local-frame reset alone does not invalidate geographic destinations. An orbit center is projected at handoff and then depends on that local reference. `VehicleState.global_position_valid` gates the current geographic estimate.
+`VehicleState.header.stamp` records ROS publication time. The frame ID is `<aircraft namespace>/local_enu`, with `local_enu` for a root node. The PX4 adapter evaluates per-stream expiry on the local steady clock. `status_valid` gates mode, arm and failsafe flags, and `land_state_valid` gates touchdown. Fused geographic position has its own validity and AMSL uncertainty fields. Position, status and the fused estimate expire after 1 second by default. Land and battery allow at least 2 seconds.
+
+`connection_epoch` identifies a process-local PX4 connection. Local position and heading revisions identify their respective estimator resets. The geographic reference places the local origin in latitude, longitude, and AMSL altitude. The planner and executor preserve geographic mission destinations through local resets. An orbit center is projected at handoff and then depends on that local reference. [Telemetry streams and epochs](../../src/vehicle_control/README.md#telemetry-streams-and-epochs)
 
 | Setting | Purpose | Root-launch default |
 | --- | --- | --- |

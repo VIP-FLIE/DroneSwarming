@@ -29,9 +29,11 @@ Takeoff remains a vertical climb in meters from the captured start. Vehicle cont
 
 An optional finite-orbit tail retains its geographic center until the handoff. The executor projects it into the current local frame immediately before dispatching `OrbitPoint`. The local orbit rejects a subsequent reference change. Standalone geographic navigation projects its target at the vehicle-control boundary and aborts into a current-position hold if the estimator frame resets during execution. Submit a new navigation request after telemetry is usable.
 
-Position and status freshness use `telemetry_timeout_sec`, default 1 second. Land-state freshness allows at least 2 seconds because PX4 republishes unchanged land detection once per second. The additional land-state window does not extend position or status freshness.
+The fused PX4 estimate supplies the current WGS84 latitude and longitude, AMSL altitude, and horizontal and vertical position uncertainty. Read it only when `VehicleState.global_position_valid` is true. `global_reference_valid` separately gates the estimator-origin reference fields.
 
-`VehicleState.global_position_valid` gates the current `geographic_position`. `global_reference_valid` separately gates the estimator-origin reference fields. Local positions from two vehicles are not directly comparable. Use a shared geographic anchor before calculating inter-vehicle distances or shared geometry. A ROS namespace does not establish a coordinate transform.
+Telemetry frame `uav_1/local_enu` identifies the position, velocity, and yaw for ROS namespace `/uav_1`. The root frame ID is `local_enu`. The namespace-free `local_enu` in existing action goals selects the receiving aircraft's active estimator frame. Each local target is valid for its connection epoch and local-frame revision. A heading reset changes its own revision. It leaves previously resolved WGS84/AMSL destinations fixed.
+
+Project geographic positions through one explicit site anchor before calculating peer distances or shared geometry. The `origin` in a shared-ENU JSON assignment supplies that anchor. The ROS frame IDs identify distinct estimator origins. [Telemetry streams and epochs](../../src/vehicle_control/README.md#telemetry-streams-and-epochs)
 
 ## Navigation commands
 
