@@ -124,6 +124,7 @@ class SectorCoordinatorRosTest(TestCase):
         self._spin_for(0.15)
         self._request('takeoff')
         self._wait_for(lambda: self._mission_results == 1)
+        self._wait_for(lambda: (self._intent / 'takeoff.admission-observed').is_file())
         self.assertEqual(len(self._mission_goals), 1)
         self.assertTrue(self._mission_goals[0].has_explicit_landing_position)
         self.assertEqual(self._mission_goals[0].frame_id, 'wgs84')

@@ -14,10 +14,26 @@ class _MissionPhase(Enum):
 
     IDLE = auto()
     REQUEST_PENDING = auto()
+    ADMISSION_UNKNOWN = auto()
     ACTIVE = auto()
     LANDING_CONFIRMATION = auto()
     TERMINAL = auto()
     COMPLETE = auto()
+
+
+class TakeoffAdmission(Enum):
+    """Distinguish durable dispatch and its correlated admission response."""
+
+    UNREQUESTED = auto()
+    UNRESOLVED = auto()
+    OBSERVED = auto()
+
+
+_STARTUP_PHASE = {
+    TakeoffAdmission.UNREQUESTED: _MissionPhase.IDLE,
+    TakeoffAdmission.UNRESOLVED: _MissionPhase.ADMISSION_UNKNOWN,
+    TakeoffAdmission.OBSERVED: _MissionPhase.TERMINAL,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,18 +54,21 @@ class LocalSortie:
         expected_waypoints: int,
         *,
         confirmation_timeout_ns: int,
-        has_used_takeoff: bool,
+        admission_timeout_ns: int,
+        takeoff_admission: TakeoffAdmission,
         has_used_land: bool,
     ) -> None:
         """Reconcile a restarted process as unknown without replaying prior commands."""
         self._expected_waypoints = expected_waypoints
         self._confirmation_timeout_ns = confirmation_timeout_ns
-        self._phase = _MissionPhase.TERMINAL if has_used_takeoff else _MissionPhase.IDLE
+        self._admission_timeout_ns = admission_timeout_ns
+        self._phase = _STARTUP_PHASE[takeoff_admission]
         self._land_requested = has_used_land
         self._land_dispatched = has_used_land
         self._connection_epoch = 0
         self._completed_waypoints: int | None = None
         self._finished_at_ns = 0
+        self._requested_at_ns = 0
 
     @property
     def completed_waypoints(self) -> int | None:
@@ -67,7 +86,7 @@ class LocalSortie:
         if (
             not self._land_requested
             or self._land_dispatched
-            or self._phase is _MissionPhase.REQUEST_PENDING
+            or self._phase in {_MissionPhase.REQUEST_PENDING, _MissionPhase.ADMISSION_UNKNOWN}
             or not is_server_ready
         ):
             return False
@@ -77,6 +96,7 @@ class LocalSortie:
     def start_takeoff(
         self,
         connection_epoch: int,
+        requested_at_ns: int,
         *,
         is_ready: bool,
         is_plan_compatible: bool,
@@ -93,12 +113,23 @@ class LocalSortie:
         ):
             return False
         self._connection_epoch = connection_epoch
+        self._requested_at_ns = requested_at_ns
         self._phase = _MissionPhase.REQUEST_PENDING
         return True
 
+    def expire_mission_admission(self, now_ns: int) -> bool:
+        """Mark an overdue reply unknown and retain the public Land ordering barrier."""
+        if (
+            self._phase is _MissionPhase.REQUEST_PENDING
+            and now_ns - self._requested_at_ns >= self._admission_timeout_ns
+        ):
+            self._phase = _MissionPhase.ADMISSION_UNKNOWN
+            return True
+        return False
+
     def mission_response(self, *, is_accepted: bool) -> None:
         """Resolve public mission admission while retaining any pending landing."""
-        if self._phase is _MissionPhase.REQUEST_PENDING:
+        if self._phase in {_MissionPhase.REQUEST_PENDING, _MissionPhase.ADMISSION_UNKNOWN}:
             self._phase = _MissionPhase.ACTIVE if is_accepted else _MissionPhase.TERMINAL
 
     def mission_feedback(self, completed_waypoints: int) -> None:
@@ -136,10 +167,14 @@ class LocalSortie:
                 if evidence.connection_epoch == self._connection_epoch
                 else TaskStatus.UNKNOWN
             )
+        if self._phase in {_MissionPhase.REQUEST_PENDING, _MissionPhase.ADMISSION_UNKNOWN}:
+            return (
+                TaskStatus.ACCEPTED
+                if self._phase is _MissionPhase.REQUEST_PENDING
+                else TaskStatus.UNKNOWN
+            )
         if self._land_requested:
             return TaskStatus.GROUNDED if evidence.is_grounded else TaskStatus.UNKNOWN
-        if self._phase is _MissionPhase.REQUEST_PENDING:
-            return TaskStatus.ACCEPTED
         if self._phase in {_MissionPhase.ACTIVE, _MissionPhase.LANDING_CONFIRMATION}:
             return (
                 TaskStatus.EXECUTING

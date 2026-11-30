@@ -406,7 +406,7 @@ class SectorFlightCheck(FleetCheck):
         application_log = artifacts / 'console/application-fixed-sectors-peer-loss.log'
         initial_log = application_log.read_text(encoding='utf-8', errors='replace')
         match = re.search(
-            rf'\[sector_coordinator_{_PAUSED_PEER}-\d+\] process started with pid \[([0-9]+)\]',
+            rf'\[sector_coordinator_{_PAUSED_PEER}-\d+\]: process started with pid \[([0-9]+)\]',
             initial_log,
         )
         if match is None:
