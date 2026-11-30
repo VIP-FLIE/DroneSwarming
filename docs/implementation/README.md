@@ -3,29 +3,59 @@
 The plans use source at `149d788` on `mavlinkARM-Mac-Sim`, the Raspberry Pi 4 with 4 GB RAM, Ubuntu 24.04
 arm64, ROS 2 Jazzy, PX4 and `px4_msgs` v1.17.0, Micro XRCE-DDS Agent v2.4.3, and MAVSDK 4.2.0. Each aircraft
 has its own Pi and flight controller. Peers coordinate directly. Ground control can request takeoff and
-landing, and carries no swarm coordination traffic. The plans describe proposed changes.
+landing, and carries no swarm coordination traffic.
 [Version pins](../../.env) · [Current architecture](../architecture/README.md)
 
 ## Work packages
 
-| Plan | Scope | Dependencies for integration |
-| --- | --- | --- |
-| [01. Telemetry, clocks, and frames](01-telemetry-clocks-and-frames.md) | Per-stream health, source freshness, estimator resets, fused geographic position | Agree on state fields and their meanings with 02, 05, and 06 |
-| [02. Flight authority and capability profiles](02-flight-authority-and-capabilities.md) | Offboard ownership, publication gate, mode takeover, opt-in flight actions | 01 state contract, 03 command interface, 06 supervisor contract |
-| [03. PX4 command transactions](03-px4-command-transactions.md) | Adopt the PX4 VehicleCommand service, reconcile timeouts, and remove the shared ACK cache | 01 observation epochs for transition confirmation. The service probe can start independently |
-| [04. Preflight, numeric encoding, and deadlines](04-preflight-and-limits.md) | Shared operational limits, complete mission validation, checked wire and clock conversion | Agree on profile settings with 02 and the route contract with 05 |
-| [05. Native PX4 mission lifecycle](05-native-mission-lifecycle.md) | MAVSDK upload, stored route identity, verified progress, landing destination, restart | 01, 03, and 04 for the native runtime. Agree on action outcomes with 06 |
-| [06. ROS action recovery and process lifetime](06-action-recovery-and-shutdown.md) | Child cancellation and reconciliation, landing priority, worker lifetime, clean shutdown | 01 state contract, 02 control ownership, 03 command outcomes. Independent recovery is qualified in 09 |
-| [07. Optional trajectory and orbit operations](07-trajectory-and-orbit.md) | Measured route coverage, settled cancellation, native orbit and plausible revolutions | 01–06 as applicable. This work does not gate a profile that rejects these operations |
-| [08. Reproducible tests and overload](08-test-infrastructure-and-overload.md) | Test tiers, container entry points, CI, evidence provenance, callback and queue budgets | Start independently. Adopt the regressions from each work package as they land |
-| [09. Pi deployment and PX4 recovery](09-pi-deployment-and-recovery.md) | Arm64 build, hardware workload, recovery parameters, native mission qualification | Build work can start independently. Qualification uses 01–06 and 08 |
-| [10. Fleet identity and peer transport](10-fleet-identity-and-peer-transport.md) | Per-aircraft config, DDS discovery and permissions, namespaced SITL, peer health | Mock integration can start with the 01 schema. Multi-vehicle SITL uses 03, 05, 08, and the identity checks from 09 |
-| [11. Leaderless search coordination](11-leaderless-search-coordination.md) | Fixed sector ownership, direct peer reports, partition behavior, recovery volume separation | 05, 06, and 10 for integration. Simultaneous physical flight requires 09 |
+- [ ] [01. Telemetry, clocks, and frames](01-telemetry-clocks-and-frames.md)
+  - Per-stream health, source freshness, estimator resets, fused geographic position.
+  - Agree on state fields and their meanings with 02, 05, and 06.
+- [ ] [02. Flight authority and capability profiles](02-flight-authority-and-capabilities.md)
+  - Offboard ownership, publication gate, mode takeover, opt-in flight actions.
+  - Integrate with the 01 state contract, 03 command interface, and 06 supervisor contract.
+- [ ] [03. PX4 command transactions](03-px4-command-transactions.md)
+  - Adopt the PX4 VehicleCommand service, reconcile timeouts, and remove the shared ACK cache.
+  - The service probe can start independently. Transition confirmation uses 01 observation epochs.
+- [ ] [04. Preflight, numeric encoding, and deadlines](04-preflight-and-limits.md)
+  - Shared operational limits, complete mission validation, checked wire and clock conversion.
+  - Agree on profile settings with 02 and the route contract with 05.
+- [ ] [05. Native PX4 mission lifecycle](05-native-mission-lifecycle.md)
+  - MAVSDK upload, stored route identity, verified progress, landing destination, restart.
+  - Integrate the native runtime after 01, 03, and 04. Agree on action outcomes with 06.
+- [ ] [06. ROS action recovery and process lifetime](06-action-recovery-and-shutdown.md)
+  - Child cancellation and reconciliation, landing priority, worker lifetime, clean shutdown.
+  - Integrate with the 01 state contract, 02 control ownership, and 03 command outcomes. Qualify independent
+    recovery in 09.
+- [ ] [07. Optional trajectory and orbit operations](07-trajectory-and-orbit.md)
+  - Measured route coverage, settled cancellation, native orbit and plausible revolutions.
+  - Integrate with 01–06 as applicable. Profiles that reject these operations can proceed independently.
+- [ ] [08. Reproducible tests and overload](08-test-infrastructure-and-overload.md)
+  - Test tiers, container entry points, CI, evidence provenance, callback and queue budgets.
+  - Start independently. Adopt the regressions from each work package as they land.
+- [ ] [09. Pi deployment and PX4 recovery](09-pi-deployment-and-recovery.md)
+  - Arm64 build, hardware workload, recovery parameters, native mission qualification.
+  - Build work can start independently. Qualification uses 01–06 and 08.
+- [ ] [10. Fleet identity and peer transport](10-fleet-identity-and-peer-transport.md)
+  - Per-aircraft config, DDS discovery and permissions, namespaced SITL, peer health.
+  - Mock integration can start with the 01 schema. Multi-vehicle SITL uses 03, 05, 08, and the identity checks from 09.
+- [ ] [11. Leaderless search coordination](11-leaderless-search-coordination.md)
+  - Fixed sector ownership, direct peer reports, partition behavior, recovery volume separation.
+  - Integrate after 05, 06, and 10. Simultaneous physical flight requires 09.
 
 Agree on shared interfaces before implementing their consumers. Update the publisher, consumers, fake peers,
 examples, and package docs for a ROS interface change in the same integration change. Zero-initialized
 fields in older fixtures must retain safe meanings, such as unknown validity. Rebuild the interface overlays
 on every participant.
+
+## Completing a plan
+
+- Implement the plan and its regressions. Run the required acceptance checks and record the verified revision,
+  verdicts, and artifact locations.
+- Leave the plan in `docs/implementation/` and its checkbox unchecked while required checks fail, remain unrun, or lack evidence.
+- When the plan passes its required checks, move its Markdown file to `docs/implementation/completed/`. In the
+  same commit, fix relative links in the moved file and its inbound references, check off the entry above, and
+  change the entry's link to `completed/<filename>.md`.
 
 ## Shared interfaces
 
