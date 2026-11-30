@@ -63,6 +63,9 @@ Run each case in the same isolated headless tier.
 ./scripts/test-workspace sitl --case RECOVERY-01
 ./scripts/test-workspace sitl --case RECOVERY-02
 ./scripts/test-workspace sitl --case RECOVERY-03
+./scripts/test-workspace sitl --case RECOVERY-04
+./scripts/test-workspace sitl --case RECOVERY-05
+./scripts/test-workspace sitl --case RECOVERY-06
 ```
 
 | Case | Injected fault | Required PX4 and application observations |
@@ -70,18 +73,25 @@ Run each case in the same isolated headless tier.
 | RECOVERY-01 | Pause the application process group in airborne Mission, then terminate and restart it. Keep the XRCE agent and simulated ground station running. | Mission remains active during the pause. Independent MAVLink Hold settles. The restarted application observes Hold without setpoints and rejects a new ROS flight goal. Independent MAVLink Land ends in ground detection and disarm. |
 | RECOVERY-02 | Terminate the XRCE agent in airborne Mission. Keep the application and simulated ground station running. | The application invalidates PX4 status. MAVLink independently observes continued Mission, observes Hold after issuing the mode request, and confirms Land, ground detection, and disarm. |
 | RECOVERY-03 | Terminate the application and stop the simulated ground-station heartbeat in airborne Mission. | With the data-link-loss profile below, PX4 enters armed Land with a failsafe active, then reports ground detection and disarm. |
+| RECOVERY-04 | Use simulated battery drain with a 34 s discharge interval and a 0% minimum. | PX4 records a critical battery warning, switches to failsafe Land, detects ground, and disarms. |
+| RECOVERY-05 | Introduce a 22 m horizontal fence after PX4 accepts the mission and is airborne. | PX4 reads back the fence, records a fence breach, selects failsafe Land, detects ground, and disarms. |
+| RECOVERY-06 | Stop the simulated MAVLink manual control input in airborne Mission while still transmitting ground-station heartbeats. | PX4 records manual-control loss, selects failsafe Land, detects ground, and disarms. |
 
 The recovery scenarios use the `native` profile and a 6 m relative takeoff for the uploaded
 waypoint mission. A loopback MAVLink peer observes PX4 system 1 and supplies a simulated ground
 station while enabled. RECOVERY-03 sets `COM_DL_LOSS_T=5` seconds and `NAV_DLL_ACT=3` (Land) for that
-simulation. Readback also records the actual failsafe delay, disarm delay, Offboard loss action,
-manual control selection, and cruise and landing speeds. PX4 preflight checks remain enabled.
+simulation. RECOVERY-04 sets `SIM_BAT_DRAIN=34`, `SIM_BAT_MIN_PCT=0`, and `COM_LOW_BAT_ACT=2`
+(Land). RECOVERY-05 uses `GF_ACTION=5` (Land) and sets `GF_MAX_HOR_DIST=22` m after arming.
+RECOVERY-06 uses `COM_RC_IN_MODE=1`, `COM_RCL_EXCEPT=0`, and `NAV_RCL_ACT=3` (Land).
+Readback also records the actual failsafe and disarm delays, Offboard loss action, manual control
+selection, and cruise and landing speeds. PX4 preflight checks remain enabled.
 
 The runner bounds horizontal distance from the starting position to 75 m and the Hold window to
 2 m of horizontal drift after settling below 0.5 m/s. It records fault and command times,
 position, mode and landed observations from MAVLink, parameter readback, process logs, and a
-verdict. The headless tier also archives the application-state bag and PX4 ULog. Keep these
-simulation thresholds separate from the aircraft flight card.
+verdict. The headless tier also archives the application-state bag and PX4 ULog. RECOVERY-03
+through RECOVERY-06 require the ULog to confirm the specific firmware fault and its subsequent
+armed failsafe Land mode. Keep these simulation thresholds separate from the aircraft flight card.
 
 ### Diagnostic builds
 
