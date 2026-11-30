@@ -92,13 +92,31 @@ class ExecutorFaults(unittest.TestCase):
     def test_child_success_positive_control(self) -> None:
         """A consistent child terminal result must reach the public caller."""
         backend = ControlledAction(self.harness, Takeoff, 'takeoff')
-        self.harness.mission_execution()
+        backend.hold = True
+        source = self.harness.mission_execution()
         client = self.harness.client(Takeoff, 'mission_execution/takeoff')
         handle = self.harness.send(client, Takeoff.Goal(altitude_m=3.0))
         self.assertTrue(handle.accepted)
+        wait_for(backend.started.is_set)
+        with self.harness.lock:
+            source.state.armed = True
+            source.state.offboard = True
+            source.state.landed = False
+        backend.release.set()
         result = self.harness.result(handle)
         self.assertTrue(result.result.success, result.result.message)
         self.assertEqual(len(backend.received), 1)
+
+    def test_child_takeoff_success_requires_airborne_offboard_state(self) -> None:
+        """A successful takeoff child cannot substitute for independent vehicle state."""
+        ControlledAction(self.harness, Takeoff, 'takeoff')
+        self.harness.mission_execution()
+        client = self.harness.client(Takeoff, 'mission_execution/takeoff')
+        handle = self.harness.send(client, Takeoff.Goal(altitude_m=3.0))
+        result = self.harness.result(handle)
+        self.assertEqual(result.status, GoalStatus.STATUS_ABORTED)
+        self.assertFalse(result.result.success)
+        self.assertIn('did not confirm a supervised Offboard handoff', result.result.message)
 
     def test_contradictory_child_success_is_failure(self) -> None:
         """A SUCCEEDED status with success=false must not become public success."""

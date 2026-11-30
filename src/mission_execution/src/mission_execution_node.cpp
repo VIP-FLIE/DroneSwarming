@@ -107,6 +107,7 @@ struct ChildActionOutcome
   bool succeeded{false};
   std::string message;
   bool cancellation_completed{true};
+  std::optional<rclcpp_action::ResultCode> terminal_code{};
 };
 
 /// Identifies action result codes that establish a transport terminal state.
@@ -326,15 +327,17 @@ ChildActionOutcome run_child_action(
       }
       if (terminal_result->code == rclcpp_action::ResultCode::CANCELED) {
         return {false, terminal_result->result && !terminal_result->result->message.empty() ?
-          terminal_result->result->message : "Active child action was canceled"};
+          terminal_result->result->message : "Active child action was canceled",
+          true, terminal_result->code};
       }
       if (terminal_result->code == rclcpp_action::ResultCode::SUCCEEDED &&
         terminal_result->result && terminal_result->result->success)
       {
         if (parent_is_canceling()) {
-          return {false, "Command interrupted; active child action finished"};
+          return {false, "Command interrupted; active child action finished",
+            true, terminal_result->code};
         }
-        return {true, terminal_result->result->message};
+          return {true, terminal_result->result->message, true, terminal_result->code};
       }
       return {false, terminal_result->result ? terminal_result->result->message :
         "Child action returned no result", false};
@@ -799,13 +802,42 @@ std::optional<swarm_interfaces::msg::VehicleState> MissionExecutionNode::mission
   {
     return std::nullopt;
   }
-  if (phase == MissionHandoff::Landed) {
-    return state.landed && !state.armed && !state.offboard ? std::optional{state} : std::nullopt;
+  const bool landed_disarmed = state.landed && !state.armed && !state.offboard;
+  if (phase == MissionHandoff::Landed || phase == MissionHandoff::NativeStop ||
+    phase == MissionHandoff::LocalStop)
+  {
+    if (landed_disarmed) {
+      return state;
+    }
+    if (phase == MissionHandoff::Landed) {
+      return std::nullopt;
+    }
   }
-  const bool is_expected_mode = phase == MissionHandoff::NativeHold ?
+  const bool expects_native_hold =
+    phase == MissionHandoff::NativeHold || phase == MissionHandoff::NativeStop;
+  const bool is_expected_mode = expects_native_hold ?
     state.holding && !state.offboard : state.offboard && !state.holding;
   return state.armed && !state.landed && !state.mission && is_expected_mode ?
     std::optional{state} : std::nullopt;
+}
+
+std::optional<swarm_interfaces::msg::VehicleState> MissionExecutionNode::wait_for_handoff(
+  const MissionHandoff phase, const std::uint64_t connection_epoch,
+  const bool requires_local_position, const std::function<bool()> & is_interrupted)
+{
+  const std::chrono::steady_clock::time_point deadline = deadline_after(action_server_timeout_sec_);
+  do {
+    if (is_interrupted()) {
+      return std::nullopt;
+    }
+    const std::optional<swarm_interfaces::msg::VehicleState> state =
+      mission_handoff_state(phase, connection_epoch, requires_local_position);
+    if (state) {
+      return state;
+    }
+    std::this_thread::sleep_for(callback_poll_interval);
+  } while (std::chrono::steady_clock::now() < deadline);
+  return std::nullopt;
 }
 
 template<typename ActionT>
@@ -952,18 +984,23 @@ void MissionExecutionNode::execute_operation(
     if (supervised_goal && !outcome.succeeded && !outcome.cancellation_completed) {
       local_supervisor_->close();
     }
+    bool cancellation_completed = outcome.cancellation_completed;
     result->success = outcome.succeeded && !is_interrupted();
     result->message = outcome.message;
+    if constexpr (std::is_same_v<ActionT, swarm_interfaces::action::OrbitPoint>) {
+      if (result->success && (!std::isfinite(result->completed_revolutions) ||
+        result->completed_revolutions < goal->revolutions))
+      {
+        local_supervisor_->close();
+        result->success = false;
+        cancellation_completed = false;
+        result->message = "Orbit result did not confirm the requested revolutions";
+      }
+    }
     if constexpr (std::is_same_v<ActionT, Land>) {
       if (result->success && result->landed) {
-        const std::chrono::steady_clock::time_point deadline = deadline_after(action_server_timeout_sec_);
-        while (!is_interrupted() && std::chrono::steady_clock::now() < deadline &&
-          !mission_handoff_state(MissionHandoff::Landed, snapshot.connection_epoch))
-        {
-          std::this_thread::sleep_for(callback_poll_interval);
-        }
-        result->success = !is_interrupted() &&
-          mission_handoff_state(MissionHandoff::Landed, snapshot.connection_epoch).has_value();
+        result->success = wait_for_handoff(
+          MissionHandoff::Landed, snapshot.connection_epoch, false, is_interrupted).has_value();
         if (!result->success) {
           result->message = "Fresh telemetry did not confirm touchdown and disarm";
         }
@@ -982,17 +1019,42 @@ void MissionExecutionNode::execute_operation(
       result->success = result->success && result->landed;
       result->message = std::string(status) + ": " + result->message;
       publish_landing_status(goal_handle, status);
+    } else if (result->success) {
+      const std::function<bool()> handoff_is_interrupted =
+        [this, &is_interrupted, &supervised_goal, epoch = snapshot.connection_epoch]() {
+          return is_interrupted() || !supervised_goal ||
+                 !local_supervisor_->owns(*supervised_goal, epoch);
+        };
+      if (!wait_for_handoff(
+          MissionHandoff::OffboardHold, snapshot.connection_epoch, true, handoff_is_interrupted))
+      {
+        local_supervisor_->close();
+        result->success = false;
+        cancellation_completed = false;
+        result->message = "Fresh vehicle state did not confirm a supervised Offboard handoff";
+      }
+    } else if (cancellation_completed && outcome.terminal_code && goal_handle->is_canceling()) {
+      const std::optional<swarm_interfaces::msg::VehicleState> stopped = wait_for_handoff(
+        MissionHandoff::LocalStop, snapshot.connection_epoch, false,
+        [this]() {return stopping_.load() || !rclcpp::ok();});
+      cancellation_completed = stopped && (stopped->landed ||
+        (stopped->position_valid && is_finite_point(stopped->position) &&
+        supervised_goal && local_supervisor_->owns(*supervised_goal, snapshot.connection_epoch)));
+      if (!cancellation_completed) {
+        local_supervisor_->close();
+        result->message = "Fresh vehicle state did not confirm the local cancellation handoff";
+      }
     }
     if (!is_landing) {
       std::lock_guard<std::mutex> lock(command_mutex_);
       if (landing_pending_) {
-        result->message = "Command superseded by explicit landing: " + outcome.message;
+        result->message = "Command superseded by explicit landing: " + result->message;
       }
     }
     if (result->success) {
       goal_handle->succeed(result);
     } else {
-      finish_unsuccessful<ActionT>(goal_handle, result, outcome.cancellation_completed);
+      finish_unsuccessful<ActionT>(goal_handle, result, cancellation_completed);
     }
   } catch (const std::exception & exception) {
     if (supervised_goal) {
@@ -1382,29 +1444,34 @@ void MissionExecutionNode::execute_mission(
     if (!native_progress_failure.empty() || !onboard_outcome.succeeded) {
       result->message = "Onboard mission failed or was interrupted: " +
         (native_progress_failure.empty() ? onboard_outcome.message : native_progress_failure);
-      finish_unsuccessful<ActionT>(goal_handle, result,
-        native_progress_failure.empty() && onboard_outcome.cancellation_completed);
+      bool cancellation_completed =
+        native_progress_failure.empty() && onboard_outcome.cancellation_completed;
+      if (cancellation_completed && onboard_outcome.terminal_code && goal_handle->is_canceling()) {
+        cancellation_completed = wait_for_handoff(
+          MissionHandoff::NativeStop, connection_epoch, false,
+          [this]() {return stopping_.load() || !rclcpp::ok();}).has_value();
+        if (!cancellation_completed) {
+          result->message = "Fresh vehicle state did not confirm the native cancellation handoff";
+        }
+      }
+      finish_unsuccessful<ActionT>(goal_handle, result, cancellation_completed);
       return;
     }
 
-    const auto wait_for_handoff = [this, connection_epoch, &parent_is_canceling](
+    const auto require_handoff = [this, connection_epoch, &parent_is_canceling](
       const MissionHandoff phase, const bool requires_local_position, const std::string & description)
       -> swarm_interfaces::msg::VehicleState {
-        const std::chrono::steady_clock::time_point deadline = deadline_after(action_server_timeout_sec_);
-        do {
-          if (parent_is_canceling()) {
-            throw std::runtime_error("Mission interrupted during " + description);
-          }
-          const std::optional<swarm_interfaces::msg::VehicleState> state =
-            mission_handoff_state(phase, connection_epoch, requires_local_position);
-          if (state) {
-            return *state;
-          }
-          std::this_thread::sleep_for(callback_poll_interval);
-        } while (std::chrono::steady_clock::now() < deadline);
+        const std::optional<swarm_interfaces::msg::VehicleState> state = wait_for_handoff(
+          phase, connection_epoch, requires_local_position, parent_is_canceling);
+        if (state) {
+          return *state;
+        }
+        if (parent_is_canceling()) {
+          throw std::runtime_error("Mission interrupted during " + description);
+        }
         throw std::runtime_error("Fresh vehicle state did not confirm " + description);
       };
-    const swarm_interfaces::msg::VehicleState handoff_state = wait_for_handoff(
+    const swarm_interfaces::msg::VehicleState handoff_state = require_handoff(
       onboard_goal.land_after_waypoints ? MissionHandoff::Landed : MissionHandoff::NativeHold,
       goal->orbit_after_waypoints,
       onboard_goal.land_after_waypoints ? "native landing and disarm" : "native Hold handoff");
@@ -1481,7 +1548,7 @@ void MissionExecutionNode::execute_mission(
       if (!std::isfinite(completed_revolutions) || completed_revolutions < orbit_goal.revolutions) {
         throw std::runtime_error("Orbit result did not confirm the requested revolutions");
       }
-      wait_for_handoff(MissionHandoff::OffboardHold, true, "Offboard hold after orbit");
+      require_handoff(MissionHandoff::OffboardHold, true, "Offboard hold after orbit");
       result->orbit_completed = true;
       RCLCPP_INFO(get_logger(), "Mission OrbitPoint child action completed");
     }
@@ -1522,7 +1589,7 @@ void MissionExecutionNode::execute_mission(
       if (!has_landed) {
         throw std::runtime_error("Landing result did not confirm touchdown");
       }
-      wait_for_handoff(MissionHandoff::Landed, false, "landing and disarm");
+      require_handoff(MissionHandoff::Landed, false, "landing and disarm");
     }
 
     if (parent_is_canceling()) {
