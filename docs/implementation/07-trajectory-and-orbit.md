@@ -1,0 +1,72 @@
+# Optional trajectory and orbit operations
+
+## Issue and evidence
+
+`FollowTrajectory` succeeds when elapsed time reaches the final point and position and requested yaw settle
+there. It can miss an intermediate point. A November 13 synthetic case recorded this behavior and the
+historical FT-04 SITL run missed the third ordered target by 0.88 m against a 0.75 m criterion. Trajectory
+cancellation records a hold target and returns before observing settlement. `OrbitProgress` accumulates
+angles without measurement time or displacement plausibility. The teleport probe's result timed out, so the
+retained run does not establish a false completed revolution. Orbit recovery can also request Offboard after
+the original authority has changed.
+[Trajectory visit finding](../testing/torture-findings/03-timed-trajectory-skips-targets.md) ·
+[Cancellation finding](../testing/torture-findings/06-trajectory-cancellation-hold.md) ·
+[Orbit progress finding](../testing/torture-findings/17-orbit-estimator-progress.md) ·
+[Orbit takeover finding](../testing/torture-findings/10-orbit-recovery-after-takeover.md)
+
+## Implementation
+
+1. Keep these capabilities outside the initial native-only profile. Adopt uploaded PX4 waypoints for survey
+   routes with required visits and no synchronization constraint. Define the separate use case that requires
+   a timed trajectory before enabling it. Preserve application actions and the capability checks in 02.
+2. Decide and document whether input points are timed reference samples, required checkpoints, or both.
+   Express required checkpoint tolerances and timing allowances explicitly. Track monotonic measured
+   progress from ordered telemetry. Compare actual tracking error and ordered visits against declared
+   limits, and retain scheduled progress separately in feedback. Bound recovery after excessive deviation or
+   missed checkpoints. Final success requires the full measured contract and the current authority and
+   settle checks. Euclidean proximity alone does not establish tracking quality or continued control.
+3. Evaluate the matching PX4 ROS 2 Interface Library for one local maneuver in SITL. Start with registered
+   modes, mode ownership, and the typed position or multicopter Go-to setpoint available in the pinned
+   branch. Compare PX4 smoothing and tracking with the current piecewise-linear position setpoints. Pose an
+   exact timing requirement before choosing a smoother. Use measured speed, acceleration, tracking error,
+   setpoint gaps, and takeover behavior as selection criteria. Stay inside `vehicle_control` and retain the
+   running native baseline during evaluation. Verify dependency availability and runtime cost on arm64
+   before adopting it. [PX4 control interface](https://docs.px4.io/v1.17/en/ros2/px4_ros2_control_interface)
+   · [Release branch](https://github.com/Auterion/px4-ros2-interface-lib/tree/release/1.17)
+4. Keep native PX4 Orbit for circular motion. Use the timestamped ordered samples and epoch from 01.
+   Evaluate samples in the valid radius and altitude band. Publish measured progress in the requested
+   direction. Bound arc or displacement using elapsed sample time, the commissioned speed envelope and
+   measured estimator uncertainty. Handle long gaps, jitter at the wrap boundary, loss of heading when
+   required, and frame resets without crediting unverified arcs. Confirm measured completion and the
+   authorized hold from 02 before reporting success.
+   [PX4 Orbit mode](https://docs.px4.io/v1.17/en/flight_modes_mc/orbit)
+5. Reuse one settled-hold postcondition when the local API promises hold after cancellation. Measure
+   position and horizontal and vertical speed with advancing valid samples through the settle interval. Keep
+   the action in cancellation handling while the aircraft is braking. An externally selected mode, lost
+   supervisor, invalid frame, or expired settle budget returns the matching handoff state through 06. Never
+   reacquire a mode for an operation that lost authority.
+
+## Acceptance tests
+
+| Test | Required assertion |
+| --- | --- |
+| Trajectory starts and ends at the same point while the aircraft stays still | A missed required intermediate visit prevents success. A valid trajectory visits all required checkpoints in order |
+| FT-04 on the pinned simulator with predeclared tolerances | Report visits, cross-track error, maximum speed, acceleration, elapsed time, real-time factor, and any changed limits. Recovery landing does not convert a missed route into a pass |
+| Position resets, telemetry gaps, fast simulated angular jumps, duplicate samples, wrapped angles and valid orbit | No unsupported progress from gaps, jumps, or old samples. Include a valid independently measured orbit and give timeout probes enough time for bounded hold recovery |
+| Cancel while moving, cancel during handoff, pilot takeover, failsafe during Orbit, and stopped executor | Verify actual handoff and physical settle independently from ROS results. No command restores an externally selected mode |
+| Optional capabilities disabled | All public and internal requests are rejected without flight side effects. The native waypoint route still passes |
+
+## Repository changes
+
+- Update `vehicle_control/src/trajectory.cpp`, `orbit_progress.cpp`, the action implementations and source
+  interfaces as needed. Extend `test_trajectory.cpp`, `test_orbit_progress.cpp`, seeing pipeline and vehicle
+  cases, and `flight_test` measurements. Preserve the known FT-04 evidence and the unresolved original
+  teleport verdict.
+- Update [vehicle control](../../src/vehicle_control/README.md),
+  [mission execution](../../src/mission_execution/README.md), [coordinates](../architecture/COORDINATES.md),
+  [flight tests](../testing/README.md), and the architecture mode table. Label orbit and timed trajectory
+  examples with the required capability profile and update their success and cancellation descriptions.
+- Add a dependency only after the measured comparison. Pin the selected interface-library revision against
+  PX4 and `px4_msgs` v1.17.0. Declare it in the relevant package metadata and verify Linux, Mac ARM64
+  simulation and native Pi builds with the optional profile. Keep simulator and profiling tools outside the
+  Pi runtime.

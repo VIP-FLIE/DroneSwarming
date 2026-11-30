@@ -1,0 +1,88 @@
+# ROS action recovery and process lifetime
+
+## Issue and evidence
+
+The executor retains a child reservation after a missing terminal result. The synthetic uncooperative-child
+case demonstrated that an accepted public Land can remain undispatched. Removing serialization would allow
+conflicting actions. Worker exception handling has a separate source defect. The vehicle worker can release
+bookkeeping without finishing an accepted ROS goal. The historical C++ `SIGABRT` reports lack a native
+backtrace. The historical Python traceback identifies a Jazzy context invalidated while creating a wait set.
+Reproduce shutdown behavior on the installed runtime before choosing a mitigation.
+[Landing finding](../testing/torture-findings/07-landing-behind-unconfirmed-child.md) ·
+[Worker lifetime](../testing/torture-findings/20-controller-teardown-and-action-lifetime.md) ·
+[Planner shutdown](../testing/torture-findings/19-planner-signal-shutdown.md)
+
+## Implementation
+
+1. Keep one application reservation through ROS goal acceptance, dispatch, cancellation, terminal result,
+   and confirmed handoff. Represent pending acceptance, active, cancel requested, draining, terminal, and
+   unknown explicitly. Store the parent and child goal IDs and the local session. Handle late acceptance by
+   canceling that exact child. Ignore results from superseded sessions and guard against a second terminal
+   result. Reuse `rclcpp_action` goal handles and asynchronous operations.
+   [ROS 2 actions](https://design.ros2.org/articles/actions.html) ·
+   [Jazzy action client](https://github.com/ros2/rclcpp/blob/jazzy/rclcpp_action/include/rclcpp_action/client.hpp)
+2. Document three independent observations for every action. The ROS terminal code, the physical flight
+   postcondition, and current authority each have separate evidence. Keep success tied to all applicable
+   checks. Distinguish canceled with confirmed handoff, pilot or failsafe now in control, committed descent,
+   landed and disarmed, and unconfirmed state. Make typed result changes together with all fixtures and
+   callers, or use stable diagnostic codes when preserving compatibility. Do not use transport receipt or a
+   ROS cancel response as proof of physical stop.
+3. Keep landing priority and duplicate handling at the executor. Expose whether landing was queued, sent,
+   confirmed descending, landed and disarmed, or could not be confirmed. Bound initial notification
+   separately from child draining. Keep the reservation after unknown outcomes and prevent further ordinary
+   dispatch until a correlated terminal response or explicit reconciliation with the local controller and
+   fresh PX4 state. Agree with 02 on the local supervision session and with 05 on stored native route
+   identity. A remote peer or new process cannot renew an old operation. The commissioned independent
+   recovery procedure belongs to 09.
+4. Define landing admission according to the native action's actual requirements. Distinguish unavailable
+   local position from unavailable vehicle status and unknown authority. Qualify any supported native land
+   path under position loss in SITL. PX4 or the independent pilot path owns cases where application
+   prerequisites are unavailable. Treat a committed landing according to documented cancellation and mode
+   semantics. Apply consistent postconditions to every retained cancellation. A failed survey still returns
+   failure after a qualified recovery landing.
+5. Refactor the C++ worker boundary to keep terminal result responsibility with the typed accepted goal. Set
+   up a bounded stop signal and legal terminal-result path before worker execution. Use RAII for session and
+   callback ownership. Stop admission first, withdraw any unsupervised stream, signal workers, and complete
+   or mark outstanding goals while ROS is available. Bound dependency waits using 03 and 04. Join workers
+   and unsubscribe SDK callbacks before destroying action servers and adapter state. When a process or ROS
+   context disappears first, the client reports uncertainty within its own deadline.
+6. Reproduce SIGINT and SIGTERM on the pinned Python and ROS versions. Prefer normal `rclpy` lifecycle and
+   shutdown exceptions. If the wait-set race reproduces, use one explicit context and executor, and
+   serialize context invalidation with the end of spinning. If application signal ownership is required,
+   have one main-thread signal handler record a request and perform cleanup in normal control flow. Preserve
+   nonzero exit for startup faults and live-context errors. Capture native backtraces for any current
+   controller abort.
+   [Jazzy rclpy executor](https://github.com/ros2/rclpy/blob/jazzy/rclpy/rclpy/executors.py) ·
+   [Jazzy signal options](https://github.com/ros2/rclpy/blob/jazzy/rclpy/rclpy/signals.py)
+
+## Acceptance tests
+
+- Exercise late goal acceptance, duplicate cancellation, denied cancel after committed landing, lost result,
+  uncooperative child, duplicate Land, and near-simultaneous success and cancel. Assert one physical command
+  owner, a bounded public outcome and no conflicting child dispatch.
+- Kill or restart executor and vehicle control during each handoff, and verify that a new process cannot
+  renew or recreate an old Offboard session. Reconcile a stored native route without an automatic arm or
+  resume. Verify timely notice when a ROS Land request was never sent.
+- Inject an unhandled exception before and inside the typed worker body and a failure during result
+  publication. While the context is alive, require one legal terminal result or a documented
+  already-terminal state. Verify a bounded unknown result when the server disappears.
+- Run repeated SIGINT and SIGTERM during idle, startup, planning, command wait, transfer, and callback
+  activity. Record completion and cleanup separately. Require clean expected shutdown and visible genuine
+  faults.
+- In SITL, check committed descent, settled hold, touchdown, disarm and unconfirmed cases against PX4 and
+  independent observations. Confirm the independent recovery exercise when ROS cannot dispatch landing.
+
+## Repository changes
+
+- Update `mission_execution_node.cpp`, both C++ entry points and worker lifetimes,
+  `mission_planner/node.py`, and action contracts that expose recovery outcomes. Extend
+  `test_command_authority.cpp`, seeing executor cases, and the blind cancel and late-response cases. Add
+  lifecycle integration scenarios through 08.
+- Update [mission execution](../../src/mission_execution/README.md),
+  [vehicle control](../../src/vehicle_control/README.md),
+  [onboard mission guide](../architecture/PX4-ONBOARD-MISSIONS.md), and root stop/recovery instructions.
+  Give one documented example of each successful landing and unconfirmed landing result and the
+  corresponding operator action.
+- Update container shutdown or init settings only if the recorded signal behavior requires it. Run teardown
+  under Linux container, Mac simulator target, and native Pi launch and supervisor paths. Record whether the
+  process received the signal, the ROS context state, output cessation, and PX4 state.
