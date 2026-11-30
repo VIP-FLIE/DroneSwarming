@@ -18,6 +18,10 @@ class MissionPlanner(Node):
     def __init__(self, namespace: str | None = None) -> None:
         """Create a planning service with immutable geometry and flight bounds."""
         super().__init__('mission_planner', namespace=namespace)
+        vehicle_namespace: str = self.get_namespace().strip('/')
+        self.local_frame_id: str = (
+            f'{vehicle_namespace}/local_enu' if vehicle_namespace else 'local_enu'
+        )
         descriptor = ParameterDescriptor(read_only=True)
         self.limits = PlanningLimits(
             float(self.declare_parameter('maximum_altitude_m', 30.0, descriptor).value),
@@ -37,12 +41,13 @@ class MissionPlanner(Node):
         try:
             state = request.starting_state
             if (
-                state.header.frame_id != 'local_enu'
+                state.header.frame_id != self.local_frame_id
+                or state.connection_epoch == 0
                 or not state.position_valid
                 or not state.global_position_valid
             ):
                 raise ValueError(
-                    'planning requires valid local and geographic position in the start snapshot'
+                    'planning requires valid local and geographic position in the aircraft frame'
                 )
             reference: GeographicOrigin | None = None
             if state.global_reference_valid:

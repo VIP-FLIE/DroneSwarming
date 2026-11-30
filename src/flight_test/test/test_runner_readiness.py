@@ -18,12 +18,15 @@ def make_sample(yaw_valid: bool, armed: bool = False) -> FlightSample:
         received_monotonic_sec=time.monotonic(),
         header_stamp_sec=0.0,
         frame_id='local_enu',
+        connection_epoch=1,
         position_enu=(0.0, 0.0, 0.0),
         velocity_enu=(0.0, 0.0, 0.0),
         yaw_rad=0.0,
         position_valid=True,
         velocity_valid=True,
         yaw_valid=yaw_valid,
+        status_valid=True,
+        land_state_valid=True,
         armed=armed,
         offboard=armed,
         landed=not armed,
@@ -128,3 +131,18 @@ def test_landing_result_cannot_replace_missing_terminal_state(
 
     with pytest.raises(FlightTestFailure, match='did not report landed'):
         runner._land()
+
+
+@pytest.mark.parametrize('unknown_field', ['status_valid', 'land_state_valid'])
+def test_unknown_ground_state_cannot_confirm_landing(
+    monkeypatch: pytest.MonkeyPatch, unknown_field: str
+) -> None:
+    """Require the touchdown and status streams after a successful landing action."""
+    runner = FlightTestRunner.__new__(FlightTestRunner)
+    runner.samples = deque([replace(make_sample(yaw_valid=True), **{unknown_field: False})])
+    runner.telemetry_fault = None
+    monkeypatch.setattr(runner_module, 'LANDED_STATE_TIMEOUT_SEC', 0.02)
+    monkeypatch.setattr(runner_module.rclpy, 'spin_once', Mock())
+
+    with pytest.raises(FlightTestFailure, match='did not report landed'):
+        runner._wait_for_landed_state()

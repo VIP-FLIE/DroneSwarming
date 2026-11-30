@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -48,15 +49,17 @@ private:
   bool reserve_command(bool is_goal_valid, bool is_landing = false);
   /// Reports shutdown or a pending landing that interrupts ordinary flight work.
   bool command_is_interrupted();
+  /// Checks transport freshness and frame identity with the state mutex held.
+  bool has_fresh_state() const;
   /// Returns a diagnostic when state cannot support the selected operation.
   std::string state_error(bool is_takeoff, bool is_landing, bool requires_yaw);
-  /// Captures one finite position after waiting for fresh application telemetry.
+  /// Captures fresh local and fused geographic positions for one mission start.
   swarm_interfaces::msg::VehicleState starting_state(
     const std::function<bool()> & is_interrupted);
   /// Rejects a changed local coordinate frame while executing translated instructions.
   std::string frame_error(const swarm_interfaces::msg::VehicleState & captured_state);
-  /// Reports loss of the geographic estimate without coupling targets to local resets.
-  std::string global_state_error();
+  /// Checks the fused estimate and captured connection epoch across local resets.
+  std::string global_state_error(std::uint64_t connection_epoch);
   /// Sends JSON to the planning service and executes its validated selected assignment.
   void execute_flight_plan(const std::shared_ptr<FlightPlanHandle> & goal_handle);
   /// Creates a public operation endpoint with shared command admission.
@@ -89,6 +92,7 @@ private:
   double maximum_plan_altitude_m_{30.0};
   double maximum_plan_distance_m_{100.0};
   std::string vehicle_id_;
+  std::string local_frame_id_;
   bool command_active_{false};
   bool landing_pending_{false};
   std::atomic<bool> stopping_{false};

@@ -184,7 +184,9 @@ struct Px4Adapter::Implementation
       prefix + "/out/vehicle_status_v1", px4_stream_qos(),
       [this](const px4_msgs::msg::VehicleStatus & message, const rclcpp::MessageInfo & info) {
         std::lock_guard<std::mutex> lock(mutex);
-        if (!accept(status_history, telemetry.status_observation, message.timestamp, 0U, info, timeout)) {
+        if (!accept(
+            status_history, telemetry.status_observation, message.timestamp, 0U, info, timeout))
+        {
           return;
         }
         telemetry.status_valid =
@@ -204,7 +206,9 @@ struct Px4Adapter::Implementation
       prefix + "/out/vehicle_land_detected", px4_stream_qos(),
       [this](const px4_msgs::msg::VehicleLandDetected & message, const rclcpp::MessageInfo & info) {
         std::lock_guard<std::mutex> lock(mutex);
-        if (!accept(land_history, telemetry.land_observation, message.timestamp, 0U, info, slow_timeout)) {
+        if (!accept(
+            land_history, telemetry.land_observation, message.timestamp, 0U, info, slow_timeout))
+        {
           return;
         }
         telemetry.landed = message.landed;
@@ -221,7 +225,8 @@ struct Px4Adapter::Implementation
         }
         const GlobalPosition position{message.lat, message.lon, message.alt};
         telemetry.geographic_position.reset();
-        if (message.lat_lon_valid && message.alt_valid && swarm_geometry::is_valid(position) &&
+        if (message.lat_lon_valid && message.alt_valid && !message.dead_reckoning &&
+          swarm_geometry::is_valid(position) &&
           std::isfinite(message.eph) && message.eph >= 0.0F &&
           std::isfinite(message.epv) && message.epv >= 0.0F)
         {
@@ -248,7 +253,7 @@ struct Px4Adapter::Implementation
     acknowledgement_subscription = node.create_subscription<px4_msgs::msg::VehicleCommandAck>(
       prefix + "/out/vehicle_command_ack", px4_stream_qos(),
       [this](const px4_msgs::msg::VehicleCommandAck & message) {
-       // PX4 v1.17 leaves this command-origin flag unset in acknowledgements.
+        // PX4 v1.17 leaves this command-origin flag unset in acknowledgements.
         if (message.target_system != 255U || message.target_component != 1U)
         {
           return;
@@ -281,11 +286,21 @@ struct Px4Adapter::Implementation
       return false;
     }
 
+    const bool is_connection_pending = status_history.accepted && status_history.candidate;
+    const SteadyClock::time_point now = incoming.timing.received;
+    const bool has_connection_gap = status_history.accepted &&
+      !telemetry.status_observation.is_fresh(now, timeout) &&
+      !telemetry.local_observation.is_fresh(now, timeout) &&
+      !telemetry.global_observation.is_fresh(now, timeout);
+    if (!is_status && (is_connection_pending || has_connection_gap)) {
+      return false;
+    }
+
     if (history.accepted) {
       const IncomingObservation & previous = *history.accepted;
       const Timeout lead = source_lead(incoming.timing, previous.timing);
       const bool is_same_publisher = incoming.publisher == previous.publisher;
-      if (is_same_publisher && advances(incoming.timing, previous.timing) &&
+      if (!has_connection_gap && is_same_publisher && advances(incoming.timing, previous.timing) &&
         lead >= -stream_timeout && lead <= stream_timeout)
       {
         history.accepted = incoming;
@@ -296,7 +311,8 @@ struct Px4Adapter::Implementation
       // Late samples cannot establish a new clock. Status rollback requires a gap and a second sample.
       const bool is_rollback = timestamp_us < previous.timing.source_timestamp_us &&
         !previous.timing.is_fresh(incoming.timing.received, stream_timeout);
-      if (!is_status || (is_same_publisher && !is_rollback && lead <= stream_timeout)) {
+      if (!is_status ||
+        (is_same_publisher && !is_rollback && !has_connection_gap && lead <= stream_timeout)) {
         return false;
       }
     }
@@ -355,13 +371,17 @@ struct Px4Adapter::Implementation
     std::lock_guard<std::mutex> lock(mutex);
     const SteadyClock::time_point now = SteadyClock::now();
     VehicleTelemetry result = telemetry;
-    const bool has_fresh_local = result.local_observation.is_fresh(now, timeout);
+    const bool is_connection_pending = status_history.accepted && status_history.candidate;
+    const bool has_fresh_local = !is_connection_pending &&
+      result.local_observation.is_fresh(now, timeout);
     result.position_valid &= has_fresh_local;
     result.velocity_valid &= has_fresh_local;
     result.yaw_valid &= has_fresh_local;
-    result.status_valid &= result.status_observation.is_fresh(now, timeout);
-    result.land_state_valid = result.land_observation.is_fresh(now, slow_timeout);
-    result.battery_available &= result.battery_observation.is_fresh(now, slow_timeout);
+    result.status_valid &= !is_connection_pending && result.status_observation.is_fresh(now, timeout);
+    result.land_state_valid = !is_connection_pending &&
+      result.land_observation.is_fresh(now, slow_timeout);
+    result.battery_available &= !is_connection_pending &&
+      result.battery_observation.is_fresh(now, slow_timeout);
     if (!has_fresh_local) {
       result.xy_global = false;
       result.z_global = false;
@@ -380,7 +400,7 @@ struct Px4Adapter::Implementation
     if (!result.battery_available) {
       result.battery_percentage = std::numeric_limits<float>::quiet_NaN();
     }
-    if (!result.global_observation.is_fresh(now, timeout)) {
+    if (is_connection_pending || !result.global_observation.is_fresh(now, timeout)) {
       result.geographic_position.reset();
     }
     return result;

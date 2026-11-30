@@ -102,12 +102,31 @@ class FlightSample:
     position_valid: bool
     velocity_valid: bool
     yaw_valid: bool
+    status_valid: bool
+    land_state_valid: bool
     armed: bool
     offboard: bool
     landed: bool
     setpoint_publication_count: int
+    failsafe: bool = False
+    connection_epoch: int = 0
+    local_frame_revision: int = 0
+    heading_revision: int = 0
+    local_sample_timestamp_us: int = 0
     global_position_valid: bool = False
     geographic_position: tuple[float, float, float] = (math.nan, math.nan, math.nan)
+
+
+    @property
+    def is_landed_and_disarmed(self) -> bool:
+        """Require independent mode and touchdown evidence for the ground state."""
+        return (
+            self.status_valid
+            and self.land_state_valid
+            and self.landed
+            and not self.armed
+            and not self.offboard
+        )
 
 
 class FlightTestFailure(RuntimeError):
@@ -140,15 +159,25 @@ class FlightTestRunner(Node):
                 'position_valid',
                 'velocity_valid',
                 'yaw_valid',
+                'status_valid',
+                'land_state_valid',
                 'armed',
                 'offboard',
                 'landed',
+                'failsafe',
                 'setpoint_publication_count',
                 'global_position_valid',
                 'latitude_deg',
                 'longitude_deg',
                 'altitude_amsl_m',
+                'horizontal_position_uncertainty_m',
+                'vertical_position_uncertainty_m',
+                'connection_epoch',
                 'local_frame_revision',
+                'heading_revision',
+                'local_sample_timestamp_us',
+                'battery_available',
+                'battery_percentage',
             )
         )
         self.command_file = (artifact_directory / 'commanded-trajectory.csv').open(
@@ -223,10 +252,17 @@ class FlightTestRunner(Node):
             velocity_valid=bool(message.velocity_valid)
             and all(math.isfinite(value) for value in velocity_enu),
             yaw_valid=bool(message.yaw_valid) and math.isfinite(float(message.yaw_rad)),
+            status_valid=bool(message.status_valid),
+            land_state_valid=bool(message.land_state_valid),
             armed=bool(message.armed),
             offboard=bool(message.offboard),
             landed=bool(message.landed),
             setpoint_publication_count=int(message.setpoint_publication_count),
+            failsafe=bool(message.failsafe),
+            connection_epoch=int(message.connection_epoch),
+            local_frame_revision=int(message.local_frame_revision),
+            heading_revision=int(message.heading_revision),
+            local_sample_timestamp_us=int(message.local_sample_timestamp_us),
             global_position_valid=bool(message.global_position_valid),
             geographic_position=(
                 float(message.geographic_position.latitude_deg),
@@ -241,13 +277,22 @@ class FlightTestRunner(Node):
                 > SAMPLE_GAP_LIMIT_SEC
             ):
                 self.telemetry_fault = 'vehicle_state sample gap exceeded 0.5 seconds'
+            if (
+                sample.connection_epoch != previous_sample.connection_epoch
+                or sample.local_frame_revision != previous_sample.local_frame_revision
+                or sample.frame_id != previous_sample.frame_id
+            ):
+                self.telemetry_fault = 'vehicle connection or local frame changed during the case'
         if (
             self.case_active
             and self.expect_airborne
             and (
-                not message.armed
-                or message.landed
-                or (self.expect_offboard and not message.offboard)
+                not sample.status_valid
+                or not sample.land_state_valid
+                or sample.failsafe
+                or not sample.armed
+                or sample.landed
+                or (self.expect_offboard and not sample.offboard)
             )
         ):
             self.telemetry_fault = 'vehicle left its required armed flight mode unexpectedly'
@@ -263,15 +308,23 @@ class FlightTestRunner(Node):
                 sample.position_valid,
                 sample.velocity_valid,
                 sample.yaw_valid,
+                sample.status_valid,
+                sample.land_state_valid,
                 sample.armed,
                 sample.offboard,
                 sample.landed,
+                sample.failsafe,
                 sample.setpoint_publication_count,
-                bool(message.global_position_valid),
-                float(message.geographic_position.latitude_deg),
-                float(message.geographic_position.longitude_deg),
-                float(message.geographic_position.altitude_amsl_m),
-                int(message.local_frame_revision),
+                sample.global_position_valid,
+                *sample.geographic_position,
+                float(message.horizontal_position_uncertainty_m),
+                float(message.vertical_position_uncertainty_m),
+                sample.connection_epoch,
+                sample.local_frame_revision,
+                sample.heading_revision,
+                sample.local_sample_timestamp_us,
+                bool(message.battery_available),
+                float(message.battery_percentage),
             )
         )
         self.telemetry_file.flush()
@@ -316,8 +369,9 @@ class FlightTestRunner(Node):
                 time.monotonic() - sample.received_monotonic_sec <= STATE_FRESHNESS_LIMIT_SEC
                 and sample.position_valid
                 and sample.frame_id == 'local_enu'
-                and sample.landed
-                and not sample.armed
+                and sample.connection_epoch != 0
+                and sample.is_landed_and_disarmed
+                and not sample.failsafe
             )
             graph_nodes: list[tuple[str, str]] = self.get_node_names_and_namespaces()
             has_expected_nodes: bool = all(
@@ -340,7 +394,12 @@ class FlightTestRunner(Node):
             raise FlightTestFailure('vehicle state has not been received')
         sample: FlightSample = self.samples[-1]
         sample_age_sec: float = time.monotonic() - sample.received_monotonic_sec
-        if sample_age_sec > STATE_FRESHNESS_LIMIT_SEC or not sample.position_valid:
+        if (
+            sample_age_sec > STATE_FRESHNESS_LIMIT_SEC
+            or sample.frame_id != 'local_enu'
+            or sample.connection_epoch == 0
+            or not sample.position_valid
+        ):
             raise FlightTestFailure(
                 'vehicle position telemetry is stale or invalid '
                 f'(age={sample_age_sec:.2f} s, limit={STATE_FRESHNESS_LIMIT_SEC:.2f} s, '
@@ -359,6 +418,8 @@ class FlightTestRunner(Node):
     def _require_airborne_sample(self, require_yaw: bool = False) -> FlightSample:
         """Require fresh armed telemetry in the mode required by the active case."""
         sample: FlightSample = self._current_sample(require_yaw=require_yaw)
+        if not sample.status_valid or not sample.land_state_valid or sample.failsafe:
+            raise FlightTestFailure('vehicle arm, mode, or land state is unknown or in failsafe')
         if not sample.armed or sample.landed or (self.expect_offboard and not sample.offboard):
             raise FlightTestFailure(
                 'vehicle left its required armed flight mode '
@@ -452,7 +513,7 @@ class FlightTestRunner(Node):
         if not self.samples:
             return
         sample: FlightSample = self._current_sample()
-        if sample.landed and not sample.armed and not sample.offboard:
+        if sample.is_landed_and_disarmed:
             return
         goal: Land.Goal = Land.Goal()
         goal.timeout_sec = 60.0
@@ -465,7 +526,7 @@ class FlightTestRunner(Node):
         while time.monotonic() < deadline:
             rclpy.spin_once(self, timeout_sec=0.05)
             landed_sample: FlightSample = self._current_sample()
-            if landed_sample.landed and not landed_sample.armed and not landed_sample.offboard:
+            if landed_sample.is_landed_and_disarmed:
                 return
         raise FlightTestFailure(
             'PX4 did not report landed, disarmed, and outside Offboard after landing'
@@ -608,11 +669,7 @@ class FlightTestRunner(Node):
         self.assertions.append(
             {
                 'name': 'landed, disarmed, and outside Offboard',
-                'passed': (
-                    self._current_sample().landed
-                    and not self._current_sample().armed
-                    and not self._current_sample().offboard
-                ),
+                'passed': self._current_sample().is_landed_and_disarmed,
             }
         )
         if start_index >= len(self.samples):
@@ -1331,7 +1388,7 @@ class FlightTestRunner(Node):
             'at_least',
         )
         offboard_duration_sec: float = self._longest_boolean_interval(
-            hold_samples, lambda sample: sample.offboard
+            hold_samples, lambda sample: sample.status_valid and sample.offboard
         )
         self._record_assertion(
             'post-cancel Offboard duration', offboard_duration_sec, 4.0, 'at_least'
@@ -1471,7 +1528,7 @@ class FlightTestRunner(Node):
             self.case_active = True
             case_method_by_id[self.case_id]()
             final_sample: FlightSample = self._current_sample()
-            if not final_sample.landed or final_sample.armed or final_sample.offboard:
+            if not final_sample.is_landed_and_disarmed:
                 raise FlightTestFailure(
                     'case ended without landed, disarmed, and outside Offboard state'
                 )
@@ -1483,7 +1540,7 @@ class FlightTestRunner(Node):
             failure_message = f'{type(exception).__name__}: {exception}'
             try:
                 sample: FlightSample = self._current_sample()
-                if sample.armed or not sample.landed or sample.offboard:
+                if not sample.is_landed_and_disarmed:
                     self._land()
                     self.recovery_message = 'landing action completed after case failure'
             except Exception as recovery_exception:  # noqa: BLE001

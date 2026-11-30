@@ -118,7 +118,11 @@ def geographic(
 def starting_state(*, airborne: bool = False) -> VehicleState:
     """Provide a finite, internally consistent telemetry baseline."""
     state = VehicleState()
-    state.header.frame_id = 'local_enu'
+    state.header.frame_id = 'blind/local_enu'
+    state.connection_epoch = 1
+    state.status_valid = True
+    state.land_state_valid = True
+    state.heading_revision = 1
     state.position = point(0.0, 0.0, 3.0 if airborne else 0.0)
     state.position_valid = True
     state.velocity_valid = True
