@@ -68,6 +68,10 @@ Lawnmower `area` is either `{"type":"polygon","vertices":[...]}` for a convex po
 
 The examples directory contains [relative fleet](examples/relative-fleet.json), [body-relative forward/left](examples/relative-body.json), [GPS fleet](examples/gps-fleet.json), [shared origin](examples/shared-origin.json), [lawnmower](examples/lawnmower.json), and [legacy SAR triangle](examples/legacy-triangle.json). Replace geographic coordinates and AMSL heights with values for the actual launch site before submission. The shared-origin example assigns 3 and 5 meters AMSL in the zero-elevation `vip_windy` simulation world to its two routes; it implements no collision avoidance or separation guarantee.
 
+The [synthetic two-sector reservation example](examples/synthetic/two-sector-reservations.json) is input
+to the coordination test library. The reservation schema uses one geographic anchor and declares closed
+phase volumes for each aircraft. [Synthetic reservation format](../swarm_coordination/README.md#synthetic-fixed-sectors)
+
 ## Validation and execution bounds
 
 - JSON is UTF-8, at most 65,536 bytes. Duplicate keys, non-finite numbers, booleans in numeric fields, unknown versions, and malformed structures are rejected.

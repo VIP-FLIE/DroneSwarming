@@ -281,6 +281,10 @@ Use the current 0.75 m SITL endpoint and drift checks as existing software-test 
 
 G2 permits shifting implementation effort to coordination. Two-vehicle SITL can be used earlier to investigate routing and fault isolation, but it does not close a single-vehicle safety defect.
 
+The fixed-sector synthetic tests preserve preassigned volumes during partition, peer reboot, and reported
+grounding. They reject mismatched plans and touching or overlapping declared volumes. The test inputs
+contain no measured margins or PX4 trajectories. [Synthetic checkpoint](../implementation/11-leaderless-search-coordination.md#synthetic-checkpoint)
+
 Before simultaneous physical flight:
 
 - [ ] Prove identity isolation with two PX4 instances, two independent local origins, distinct DDS keys, system IDs, prefixes, and MAVLink endpoints. Send a command to each vehicle and observe zero cross-command effects. Inject deliberately incorrect mappings.

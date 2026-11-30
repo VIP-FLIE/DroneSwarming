@@ -26,4 +26,9 @@ Public endpoints belong to `mission_execution`. `vehicle_control/<operation>` en
 
 `VehicleState.holding` and `VehicleState.mission` expose fresh native PX4 mode status. Uploaded mission cancellation confirms native Hold or landed/disarmed state. Navigation confirms a settled Offboard hold; orbit confirms Offboard recovery. The action result and state topic arrive independently.
 
-`SearchRegion`, `TaskAssignment`, and `VictimReport` are provisional definitions without coordination or perception runtime. The [coordinate guide](../../docs/architecture/COORDINATES.md) provides commands and sensing limits; the [planner guide](../mission_planner/README.md) defines JSON inputs; the [onboard mission guide](../../docs/architecture/PX4-ONBOARD-MISSIONS.md) defines upload and cancellation.
+`SearchRegion`, `TaskAssignment`, and `VictimReport` are provisional definitions without coordination or perception runtime.
+
+The synthetic fixed-sector tests use Python reports. A ROS peer-status message, transport wiring, and
+verified session binding are open in [Plan 10](../../docs/implementation/10-fleet-identity-and-peer-transport.md).
+
+The [coordinate guide](../../docs/architecture/COORDINATES.md) provides commands and sensing limits; the [planner guide](../mission_planner/README.md) defines JSON inputs; the [onboard mission guide](../../docs/architecture/PX4-ONBOARD-MISSIONS.md) defines upload and cancellation.
