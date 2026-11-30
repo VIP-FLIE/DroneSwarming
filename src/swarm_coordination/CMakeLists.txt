@@ -9,7 +9,10 @@ find_package(swarm_interfaces REQUIRED)
 include(CTest)
 
 ament_python_install_package(${PROJECT_NAME})
-install(PROGRAMS scripts/peer_status_node DESTINATION lib/${PROJECT_NAME})
+install(
+  PROGRAMS scripts/peer_status_node scripts/sector_coordinator
+  DESTINATION lib/${PROJECT_NAME}
+)
 
 if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -21,7 +24,19 @@ if(BUILD_TESTING)
     NAME sector_coordination
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_sector_coordination.py"
   )
-  set_tests_properties(peer_observations sector_coordination PROPERTIES TIMEOUT 10)
+  add_test(
+    NAME local_sortie
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_local_sortie.py"
+  )
+  set_tests_properties(peer_observations sector_coordination local_sortie PROPERTIES TIMEOUT 10)
+  add_test(
+    NAME sector_coordinator_ros
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_sector_coordinator_ros.py"
+  )
+  set_tests_properties(sector_coordinator_ros PROPERTIES
+    TIMEOUT 30
+    ENVIRONMENT "ROS_DOMAIN_ID=82;ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST;ROS_STATIC_PEERS="
+  )
   add_test(
     NAME peer_transport
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_peer_transport.py"

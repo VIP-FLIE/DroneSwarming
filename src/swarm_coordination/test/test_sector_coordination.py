@@ -21,6 +21,7 @@ TEST_DIRECTORY = Path(__file__).resolve().parent
 SIMULATED_PLAN = (
     TEST_DIRECTORY.parents[1] / 'mission_planner/examples/synthetic/two-sector-reservations.json'
 )
+NATIVE_PLAN = SIMULATED_PLAN.with_name('two-sector-native.json')
 CONFLICTING_PLAN = TEST_DIRECTORY / 'fixtures/conflicting-reservations.json'
 APPROVED_SHA256 = '9db0e1e355a9a6a09076310af16dd98178e01f28fd3464a729aa6f5f89850bcf'
 ALPHA_ID = 'uav_alpha'
@@ -112,7 +113,7 @@ class SectorPlanTest(unittest.TestCase):
         """Validate the site anchor and the versioned JSON envelope."""
         for field, value in (
             ('schema_version', True),
-            ('schema_version', 2),
+            ('schema_version', 3),
             (
                 'site_origin',
                 {
@@ -129,6 +130,25 @@ class SectorPlanTest(unittest.TestCase):
                     self._load_variant(json.dumps(plan))
         with self.assertRaisesRegex(SectorPlanError, 'duplicate JSON key'):
             self._load_variant('{"schema_version": 2, "schema_version": 1}')
+
+    def test_native_route_must_fit_every_handoff_and_in_place_landing_reserve(self) -> None:
+        """Validate fixed native route containment before local command admission."""
+        source = NATIVE_PLAN.read_text(encoding='utf-8')
+        plan = self._load_variant(source)
+        for assignment in plan.assignments:
+            self.assertIsNotNone(assignment.route)
+
+        outside_survey = json.loads(source)
+        route = outside_survey['assignments'][0]['route']
+        route['survey_waypoints_enu_m'][0] = [0, 0, 6]
+        with self.assertRaisesRegex(SectorPlanError, 'survey reserve'):
+            self._load_variant(json.dumps(outside_survey))
+
+        outside_recovery = json.loads(source)
+        volumes = outside_recovery['assignments'][0]['volumes']
+        volumes['landing']['maximum_enu_m'][1] = 8
+        with self.assertRaisesRegex(SectorPlanError, 'landing reserve must enclose'):
+            self._load_variant(json.dumps(outside_recovery))
 
     def _load_variant(self, document: str) -> SectorPlan:
         """Validate the schema and geometry of a deliberately modified test plan."""

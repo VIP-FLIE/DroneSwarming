@@ -55,6 +55,63 @@ Run the deterministic suites from the repository root:
 PYTHONPATH=src/swarm_coordination:src/swarm_geometry python3 -m unittest discover -s src/swarm_coordination/test -v
 ```
 
+## Isolated runtime
+
+The [version 2 example](../mission_planner/examples/synthetic/two-sector-native.json) uses the
+`vip_windy` site anchor and two native routes with separate recovery reserves. Version 2 adds a
+`route` to each version 1 assignment. The departure exit is in the departure and survey boxes.
+The final survey waypoint is in the survey and return boxes. The landing approach is in the return
+and landing boxes above the explicit landing destination. The hold box contains the airborne route.
+The landing box encloses the other reserves for in-place local Land. Each modelled handoff has one
+meter of clearance inside the declared boxes.
+
+- The coordinator sends a single public `execute_waypoint_mission` request with WGS84 waypoints,
+  the declared climb, and an explicit WGS84 landing destination. Departure requires fresh local
+  landed/disarmed telemetry and a climb inside the declared departure and hold reserves. The
+  coordinator also requires a current, compatible, boot-bound observation from every configured peer.
+- The local operator creates a regular `takeoff` marker in the aircraft's private sortie directory.
+  A rejected attempt needs a new marker. An accepted attempt writes `takeoff.dispatched` before
+  submitting the action. The directory lock allows one coordinator to act on the markers.
+- A local `land` marker takes precedence over departure and invokes the public
+  `mission_execution/land` endpoint once. The coordinator orders Land after an already submitted
+  mission goal response, so a delayed mission admission cannot follow the recovery. The mission
+  executor owns preemption and child draining. A missing goal response leaves the dispatch outcome
+  unknown and requires the independent recovery path.
+- Completion requires a successful native action with the expected waypoint count. A subsequent
+  fresh, same-connection-epoch state must confirm disarmed touchdown at the planned landing
+  point. Unknown or incompatible reports block new departure. Active local work remains subject to
+  its local executor and PX4 recovery policy. Reservations survive all peer status changes.
+- The isolated launch pins each boot for that launch. The same boot can rejoin with a newer
+  observation after a partition. A changed boot requires a new locally commissioned binding.
+  The simulation launch establishes bindings for trusted localhost participants. Deployment needs
+  verified transport identities and permissions.
+
+Work from a built workspace in the isolated simulator. The fleet launch defaults to flight disabled.
+
+```bash
+ros2 launch drone_bringup fleet_search_simulation.launch.py \
+  sector_plan:=/workspace/src/mission_planner/examples/synthetic/two-sector-native.json \
+  sector_plan_sha256:=ddc77d78ba1f7d318e84efc43b11a3593726dcd7414eb7cd95488a0fe675e3ee
+```
+
+For an explicitly enabled isolated SITL run, use one new private directory per manifest vehicle ID:
+
+```bash
+ground_intent_root="$(mktemp -d)"
+install -d -m 700 "$ground_intent_root/uav_alpha" "$ground_intent_root/uav_bravo"
+
+ros2 launch drone_bringup fleet_search_simulation.launch.py \
+  sector_plan:=/workspace/src/mission_planner/examples/synthetic/two-sector-native.json \
+  sector_plan_sha256:=ddc77d78ba1f7d318e84efc43b11a3593726dcd7414eb7cd95488a0fe675e3ee \
+  ground_intent_root:="$ground_intent_root" enable_simulated_commands:=true
+```
+
+Start both simulated PX4 instances and their agents using the same identity manifest. The example
+expects launch pads at east −25 and +25 meters, north zero, in its shared site frame. Create
+`uav_alpha/takeoff` or `uav_bravo/takeoff` locally to authorize that aircraft's route. Create
+the corresponding `land` file for local recovery. Retain the dispatch files throughout the sortie,
+including across process restarts.
+
 ## Coordination transport requirements
 
 The transport payload for [search coordination](../../docs/implementation/11-leaderless-search-coordination.md)

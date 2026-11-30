@@ -1,0 +1,204 @@
+{
+  "schema_version": 2,
+  "site_id": "vip_windy_synthetic",
+  "plan_id": "two_sector_native_v2",
+  "site_origin": {
+    "latitude_deg": 47.397971057728974,
+    "longitude_deg": 8.546163739800146,
+    "altitude_amsl_m": 0
+  },
+  "assignments": [
+    {
+      "aircraft_id": "uav_alpha",
+      "task_id": "survey_alpha",
+      "volumes": {
+        "departure": {
+          "minimum_enu_m": [
+            -38,
+            -12,
+            -4
+          ],
+          "maximum_enu_m": [
+            -12,
+            12,
+            16
+          ]
+        },
+        "survey": {
+          "minimum_enu_m": [
+            -38,
+            -12,
+            -4
+          ],
+          "maximum_enu_m": [
+            -12,
+            12,
+            16
+          ]
+        },
+        "hold": {
+          "minimum_enu_m": [
+            -38,
+            -12,
+            -4
+          ],
+          "maximum_enu_m": [
+            -12,
+            12,
+            16
+          ]
+        },
+        "return": {
+          "minimum_enu_m": [
+            -38,
+            -12,
+            -4
+          ],
+          "maximum_enu_m": [
+            -12,
+            12,
+            16
+          ]
+        },
+        "landing": {
+          "minimum_enu_m": [
+            -38,
+            -12,
+            -4
+          ],
+          "maximum_enu_m": [
+            -12,
+            12,
+            16
+          ]
+        }
+      },
+      "route": {
+        "takeoff_climb_m": 6,
+        "departure_exit_enu_m": [
+          -25,
+          0,
+          6
+        ],
+        "survey_waypoints_enu_m": [
+          [
+            -20,
+            5,
+            6
+          ],
+          [
+            -30,
+            5,
+            6
+          ]
+        ],
+        "landing_approach_enu_m": [
+          -25,
+          0,
+          6
+        ],
+        "landing_enu_m": [
+          -25,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "aircraft_id": "uav_bravo",
+      "task_id": "survey_bravo",
+      "volumes": {
+        "departure": {
+          "minimum_enu_m": [
+            12,
+            -12,
+            -4
+          ],
+          "maximum_enu_m": [
+            38,
+            12,
+            16
+          ]
+        },
+        "survey": {
+          "minimum_enu_m": [
+            12,
+            -12,
+            -4
+          ],
+          "maximum_enu_m": [
+            38,
+            12,
+            16
+          ]
+        },
+        "hold": {
+          "minimum_enu_m": [
+            12,
+            -12,
+            -4
+          ],
+          "maximum_enu_m": [
+            38,
+            12,
+            16
+          ]
+        },
+        "return": {
+          "minimum_enu_m": [
+            12,
+            -12,
+            -4
+          ],
+          "maximum_enu_m": [
+            38,
+            12,
+            16
+          ]
+        },
+        "landing": {
+          "minimum_enu_m": [
+            12,
+            -12,
+            -4
+          ],
+          "maximum_enu_m": [
+            38,
+            12,
+            16
+          ]
+        }
+      },
+      "route": {
+        "takeoff_climb_m": 6,
+        "departure_exit_enu_m": [
+          25,
+          0,
+          6
+        ],
+        "survey_waypoints_enu_m": [
+          [
+            30,
+            5,
+            6
+          ],
+          [
+            20,
+            5,
+            6
+          ]
+        ],
+        "landing_approach_enu_m": [
+          25,
+          0,
+          6
+        ],
+        "landing_enu_m": [
+          25,
+          0,
+          0
+        ]
+      }
+    }
+  ]
+}

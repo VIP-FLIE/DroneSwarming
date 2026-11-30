@@ -28,7 +28,11 @@ if(BUILD_TESTING)
     NAME fleet_manifest
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_fleet_manifest.py"
   )
-  set_tests_properties(fleet_manifest PROPERTIES TIMEOUT 10)
+  add_test(
+    NAME fleet_search_simulation
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_fleet_search_simulation.py"
+  )
+  set_tests_properties(fleet_manifest fleet_search_simulation PROPERTIES TIMEOUT 10)
 
   unset(RUFF_EXECUTABLE CACHE)
   find_program(RUFF_EXECUTABLE NAMES ruff)

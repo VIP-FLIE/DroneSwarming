@@ -19,12 +19,6 @@ disappears, so airspace reservations remain in force through peer timeout.
   IDs stay retired for the life of the receiver. Plan or task mismatch blocks simulated admission until compatible
   evidence arrives in the current verified session. Partition, completion, and grounding preserve all
   reservations. [Synthetic fixtures and test command](../../src/swarm_coordination/README.md#synthetic-fixed-sectors)
-- Flight admission, transport encoding and session verification, native mission completion, recovery
-  containment, headless multi-PX4 SITL, and Pi workload qualification remain open. Integration depends on
-  [05](05-native-mission-lifecycle.md), [06](06-action-recovery-and-shutdown.md), and
-  [10](10-fleet-identity-and-peer-transport.md). Physical qualification depends on
-  [09](09-pi-deployment-and-recovery.md).
-
 ### Checkpoint evidence
 
 The clean amd64 package build used ROS 2 Jazzy in project image
@@ -41,6 +35,21 @@ ROS nodes or flight commands.
 Colcon records the build and test logs under `log/latest_build/` and `log/latest_test/`. CTest records
 its XML under `build/swarm_coordination/Testing/`. Multi-PX4 flight, single-aircraft SITL regression,
 native arm64 build, and hardware qualification remain unrun for this checkpoint.
+
+## Isolated runtime checkpoint
+
+The version 2 simulation plan pins explicit native routes with the phase reservations. An enabled
+local coordinator reads operator-owned sortie markers and routes admission through the public native
+mission action. Land takes priority locally. Completion requires an observed, same-epoch grounded
+state at the explicit landing target after verified action success. Peer observations carry advisory
+task progress. A peer can rejoin during the same commissioned boot with a newer matching report.
+[Launch and ground-intent example](../../src/swarm_coordination/README.md#isolated-runtime)
+
+The pinned amd64 workspace image built `swarm_interfaces`, `swarm_geometry`, and
+`swarm_coordination` with the host network disabled. Five coordinator package suites passed 24 cases,
+including local command repeat, Land priority, incompatible peer evidence, rejoin, and independent
+touchdown on a synthetic ROS graph. Dual PX4 flight, measured recovery containment, verified boot
+rebind during flight, and Pi workload and hardware qualification remain open.
 
 ## Implementation
 
