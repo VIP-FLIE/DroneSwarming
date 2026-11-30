@@ -118,6 +118,7 @@ class SectorCoordinator(Node):
         self._route = route
         self._origin = self._sector.site_origin
         self._peers = {binding.aircraft_id: binding for binding in peers}
+        self._fresh_peer_ids: set[str] = set()
         bound_at_ns = monotonic_ns()
         for peer in peers:
             if not self._sector.bind_verified_session(
@@ -253,6 +254,19 @@ class SectorCoordinator(Node):
         if self._intent is not None:
             self._apply_ground_intent(self._intent, state)
         self._publish_state(state)
+
+    def _report_peer_freshness(self, now_ns: int) -> None:
+        """Record receiver-local expiry and rejoin transitions in the sortie log."""
+        fresh = {
+            aircraft_id
+            for aircraft_id in self._peers
+            if self._transport.latest(aircraft_id, now_ns) is not None
+        }
+        for aircraft_id in sorted(self._fresh_peer_ids - fresh):
+            self.get_logger().warning(f'Peer observation expired for {aircraft_id}')
+        for aircraft_id in sorted(fresh - self._fresh_peer_ids):
+            self.get_logger().info(f'Peer observation is current for {aircraft_id}')
+        self._fresh_peer_ids = fresh
 
     def _apply_ground_intent(
         self, intent: GroundIntentDirectory, state: _VehicleObservation | None

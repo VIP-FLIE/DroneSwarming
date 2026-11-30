@@ -23,8 +23,8 @@ if [[ "$tier" == packages ]] && (($# > 0)); then
     exit 2
 fi
 if [[ "$tier" == fleet-sitl ]] && (($# > 0)); then
-    if (($# != 2)) || [[ "$1" != --case || "$2" != fixed-sectors ]]; then
-        printf 'Usage: %s fleet-sitl [--case fixed-sectors]\n' "${0##*/}" >&2
+    if (($# != 2)) || [[ "$1" != --case ]] || [[ "$2" != fixed-sectors && "$2" != fixed-sectors-peer-loss ]]; then
+        printf 'Usage: %s fleet-sitl [--case fixed-sectors|fixed-sectors-peer-loss]\n' "${0##*/}" >&2
         exit 2
     fi
 fi

@@ -125,7 +125,14 @@ controllers passively. It checks matching plan digests and waypoint progress on 
 each controller's own command and arming evidence, and disarm after landing. The harness records
 independent Gazebo poses for both aircraft and checks simultaneous flight, containment in each
 owner's reserve, and position at the planned landing. Find the pose trace in
-`run-logs/fleet-sitl-test-*/runs/*/fixed-sectors-gazebo-enu.json`.
+`run-logs/fleet-sitl-test-*/runs/*/fixed-sectors-gazebo-enu.json`. The same run records per-aircraft
+commands and task status in `fixed-sectors-dds.json`.
+
+Run `./scripts/test-workspace fleet-sitl --case fixed-sectors-peer-loss` to pause only the Alpha
+coordinator while both PX4 controllers are airborne. The harness checks that Bravo expires Alpha's
+observation locally while both controllers keep publishing independent DDS status. It resumes Alpha
+and checks same-boot rejoin with a newer report. Both aircraft must still land within their owned
+reserves.
 
 ## Coordination transport requirements
 

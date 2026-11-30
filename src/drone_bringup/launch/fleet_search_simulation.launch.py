@@ -68,6 +68,7 @@ def _include_aircraft(context: LaunchContext) -> list[GroupAction]:
                     Node(
                         package='swarm_coordination',
                         executable='sector_coordinator',
+                        exec_name=f'sector_coordinator_{identity.vehicle_id}',
                         namespace=identity.namespace,
                         parameters=[
                             {

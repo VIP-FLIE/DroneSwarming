@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
+import signal
+from contextlib import suppress
 from copy import deepcopy
 from functools import partial
 from math import dist, isfinite
@@ -29,15 +33,19 @@ from swarm_interfaces.msg import PeerStatus, VehicleState
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-_ROUTING_SCENARIOS = ('crossed-dds', 'crossed-mavlink', 'matched', 'concurrent', 'fixed-sectors')
+_ROUTING_SCENARIOS = ('crossed-dds', 'crossed-mavlink', 'matched', 'concurrent', 'fixed-sectors', 'fixed-sectors-peer-loss')
 _EXPECTED_FLEET_SIZE = 2
 _FIRST_ROUTE_DISTANCE_M = 4.0
 _ROUTE_ALTITUDE_M = 5.0
 _AIRBORNE_HEIGHT_M = 2.0
 _LANDING_TOLERANCE_M = 2.0
 _MINIMUM_SAMPLES = 30
+_PEER_EXPIRY_SEC = 1.0
 _POSE_TOPIC = '/world/vip_windy/dynamic_pose/info'
 _SIMULATED_MODELS = {'uav_alpha': 'vip_x500_1', 'uav_bravo': 'vip_x500_2'}
+_PAUSED_PEER = 'uav_alpha'
+_RECEIVING_PEER = 'uav_bravo'
+_PEER_LOSS_SEC = 2.5
 _SIMULATION_QOS = QoSProfile(
     depth=10,
     reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -78,6 +86,7 @@ class FleetCheck(Node):
         self._states: dict[str, VehicleState] = {}
         self._px4_status: dict[str, VehicleStatus] = {}
         self._peer_reports: dict[str, PeerStatus] = {}
+        self._peer_received_at: dict[str, float] = {}
         self._target_systems: dict[str, list[int]] = {row.vehicle_id: [] for row in manifest}
         self._armed_counts = dict.fromkeys(self._target_systems, 0)
         for identity in manifest:
@@ -114,6 +123,7 @@ class FleetCheck(Node):
     def _record_peer_status(self, vehicle_id: str, status: PeerStatus) -> None:
         """Record the aircraft identity reported by the assigned peer topic."""
         self._peer_reports[vehicle_id] = status
+        self._peer_received_at[vehicle_id] = monotonic()
 
     def _record_px4_status(self, vehicle_id: str, status: VehicleStatus) -> None:
         """Track each actual controller's system number and any observed arming."""
@@ -318,6 +328,11 @@ class _GazeboTruth:
         with self._guard:
             return all(self._samples.values())
 
+    def had_airborne_pair(self) -> bool:
+        """Return whether both models have been measured airborne in the same sample."""
+        with self._guard:
+            return self._was_concurrent
+
     def close(self, output: Path) -> None:
         """Save the independent trajectory trace and stop receiving Gazebo data."""
         self._gazebo.unsubscribe(_POSE_TOPIC)
@@ -378,7 +393,71 @@ class SectorFlightCheck(FleetCheck):
             )
         )
 
-    def prove_sector_flight(self, artifacts: Path) -> None:
+    def _exercise_peer_loss(self, artifacts: Path) -> None:
+        """Pause one isolated coordinator while both actual native missions continue."""
+        self._wait_for(
+            lambda: self._truth.had_airborne_pair() and all(
+                status.arming_state == VehicleStatus.ARMING_STATE_ARMED
+                for status in self._px4_status.values()
+            ),
+            50.0,
+            'both native controllers armed and airborne before peer loss',
+        )
+        application_log = artifacts / 'console/application-fixed-sectors-peer-loss.log'
+        initial_log = application_log.read_text(encoding='utf-8', errors='replace')
+        match = re.search(
+            rf'\[sector_coordinator_{_PAUSED_PEER}-\d+\] process started with pid \[([0-9]+)\]',
+            initial_log,
+        )
+        if match is None:
+            message = 'Could not identify the isolated coordinator process'
+            raise RuntimeError(message)
+        coordinator_pid = int(match[1])
+        arguments = Path(f'/proc/{coordinator_pid}/cmdline').read_bytes().split(b'\0')
+        local_identity = next(row for row in self._manifest if row.vehicle_id == _PAUSED_PEER)
+        if not any(arg.endswith(b'/swarm_coordination/sector_coordinator') for arg in arguments) or (
+            f'__ns:={local_identity.namespace}'.encode() not in arguments
+        ):
+            message = 'Process identity differs from the commissioned paused coordinator'
+            raise RuntimeError(message)
+
+        observed_peer = self._peer_reports[_PAUSED_PEER]
+        observed_receiver = self._peer_reports[_RECEIVING_PEER]
+        previous_controller_time = self._px4_status[_PAUSED_PEER].timestamp
+        os.kill(coordinator_pid, signal.SIGSTOP)
+        try:
+            resume_at = monotonic() + _PEER_LOSS_SEC
+            while monotonic() < resume_at:
+                rclpy.spin_once(self, timeout_sec=0.08)
+            partition_log = application_log.read_text(encoding='utf-8', errors='replace')
+            if (
+                f'Peer observation expired for {_PAUSED_PEER}' not in partition_log[len(initial_log):]
+                or monotonic() - self._peer_received_at[_PAUSED_PEER] < _PEER_EXPIRY_SEC
+                or self._peer_reports[_RECEIVING_PEER].sequence <= observed_receiver.sequence
+                or self._px4_status[_PAUSED_PEER].timestamp <= previous_controller_time
+                or not all(status.arming_state == VehicleStatus.ARMING_STATE_ARMED
+                           for status in self._px4_status.values())
+            ):
+                message = 'Peer loss did not preserve both native flights and independent DDS status'
+                raise RuntimeError(message)
+        finally:
+            with suppress(ProcessLookupError):
+                os.kill(coordinator_pid, signal.SIGCONT)
+        expired_sequence = self._peer_reports[_PAUSED_PEER].sequence
+        self._wait_for(
+            lambda: (
+                self._peer_reports[_PAUSED_PEER].boot_id == observed_peer.boot_id
+                and self._peer_reports[_PAUSED_PEER].sequence > expired_sequence
+                and f'Peer observation is current for {_PAUSED_PEER}' in application_log.read_text(
+                    encoding='utf-8', errors='replace'
+                )[len(partition_log):]
+            ),
+            10.0,
+            'same-boot increasing peer rejoin',
+        )
+        print('Peer observation expired while both controllers flew; same boot rejoined', flush=True)
+
+    def prove_sector_flight(self, artifacts: Path, *, exercise_peer_loss: bool) -> None:
         """Authorize one local route per vehicle and observe both complete autonomously."""
         try:
             self._wait_for(self._has_connected_processors, 60.0, 'independent PX4 and peer graphs')
@@ -399,12 +478,15 @@ class SectorFlightCheck(FleetCheck):
             self._wait_for(
                 lambda: all(
                     (artifacts / 'sector-intent' / vehicle_id / 'takeoff.dispatched').is_file()
+                    and not (artifacts / 'sector-intent' / vehicle_id / 'takeoff').exists()
                     for vehicle_id in self._assignments
                 ),
                 12.0,
                 'two local dispatch claims',
             )
-            print('Both local takeoff authorizations consumed; passive observation only', flush=True)
+            print('Both local takeoff authorizations consumed; no further ground requests', flush=True)
+            if exercise_peer_loss:
+                self._exercise_peer_loss(artifacts)
             self._wait_for(
                 lambda: all(
                     self._has_task_status(vehicle_id, PeerStatus.COMPLETED) and self._is_ready(vehicle_id)
@@ -429,6 +511,26 @@ class SectorFlightCheck(FleetCheck):
             )
         finally:
             self._truth.close(artifacts / 'fixed-sectors-gazebo-enu.json')
+            self._save_evidence(artifacts / 'fixed-sectors-dds.json')
+
+    def _save_evidence(self, output: Path) -> None:
+        """Persist per-controller command, arming, and final peer observations."""
+        evidence = {
+            vehicle_id: {
+                'expected_system_id': identity.px4_system_id,
+                'command_targets': self._target_systems[vehicle_id],
+                'armed_sample_count': self._armed_counts[vehicle_id],
+                'final_arming_state': self._px4_status[vehicle_id].arming_state,
+                'peer_task_status': report.task_status,
+                'peer_plan_sha256': report.flight_plan_id,
+                'peer_sequence': report.sequence,
+                'completed_waypoints': report.completed_waypoints,
+            }
+            for identity in self._manifest
+            if (vehicle_id := identity.vehicle_id) in self._px4_status
+            and (report := self._peer_reports.get(vehicle_id)) is not None
+        }
+        output.write_text(json.dumps(evidence, indent=2) + '\n', encoding='utf-8')
 
 def main() -> None:
     """Select one isolated simulation check and record its result in the runner log."""
@@ -444,7 +546,7 @@ def main() -> None:
         return
     rclpy.init()
     manifest = load_fleet_manifest(arguments.manifest)
-    if arguments.scenario == 'fixed-sectors':
+    if arguments.scenario.startswith('fixed-sectors'):
         if arguments.sector_plan is None or arguments.sector_sha256 is None:
             parser.error('fixed-sectors requires an approved sector plan and digest')
         plan = load_sector_plan(arguments.sector_plan, approved_sha256=arguments.sector_sha256)
@@ -453,7 +555,10 @@ def main() -> None:
         node = FleetCheck(manifest)
     try:
         if isinstance(node, SectorFlightCheck):
-            node.prove_sector_flight(arguments.artifacts)
+            node.prove_sector_flight(
+                arguments.artifacts,
+                exercise_peer_loss=arguments.scenario == 'fixed-sectors-peer-loss',
+            )
         elif arguments.scenario in {'matched', 'concurrent'}:
             node.prove_matched_routing(is_concurrent=arguments.scenario == 'concurrent')
         else:

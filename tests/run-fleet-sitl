@@ -120,8 +120,8 @@ fi
 manifest="$test_workspace/src/drone_bringup/config/simulated_fleet.json"
 python3 "$test_workspace/tests/fleet_sitl_checks.py" generate "$manifest" "$DRONE_RUN_DIR"
 scenarios=(crossed-dds crossed-mavlink matched concurrent fixed-sectors)
-if [[ "${1:-all}" == fixed-sectors ]]; then
-    scenarios=(fixed-sectors)
+if [[ "${1:-all}" == fixed-sectors* ]]; then
+    scenarios=("$1")
 fi
 if ((${#scenarios[@]} == 1)); then
     start gcs-heartbeat python3 "$test_workspace/tests/gcs_heartbeat.py"
@@ -141,7 +141,7 @@ for scenario in "${scenarios[@]}"; do
         start_simulators "-$scenario"
     fi
     check_args=()
-    if [[ "$scenario" == fixed-sectors ]]; then
+    if [[ "$scenario" == fixed-sectors* ]]; then
         sector_plan="$test_workspace/src/mission_planner/examples/synthetic/two-sector-native.json"
         sector_sha256=ddc77d78ba1f7d318e84efc43b11a3593726dcd7414eb7cd95488a0fe675e3ee
         intent_root="$DRONE_RUN_DIR/sector-intent"
