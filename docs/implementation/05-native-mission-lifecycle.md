@@ -155,5 +155,27 @@ ROS 2 Jazzy, and JsonCpp `1.9.5-6build1`. Its image ID is
 
 The controller and executor use the startup-only `require_explicit_landing` parameter for fleet admission.
 The [explicit landing example](../../src/mission_planner/examples/explicit-landing-fleet.json) assigns separate
-WGS84/AMSL recovery locations. Native arm64 and macOS ARM64 build qualification, supervised hardware checks,
-actual DDS or companion-process loss, and real external replacement and restart fault injection remain open.
+WGS84/AMSL recovery locations. The [deployment plan](09-pi-deployment-and-recovery.md#sitl-recovery-evidence) records simulated loss of
+the companion application and XRCE agent, together with independent PX4 recovery.
+
+
+## Stored identity, idle restart, and denied startup
+
+The new cases use the pinned PX4 v1.17.0 Linux amd64 image and its MAVLink 2 XML. The tests use the standard
+mission service on the isolated ground-station endpoint. They retain the independent PX4 progress IDs,
+mode, arming and landed observations, application diagnostics, state bag, and ULog.
+[Runner commands](../testing/README.md#native-mission-identity-and-start-denials) ·
+[PX4 Mission mode](https://docs.px4.io/v1.17/en/flight_modes_mc/mission)
+
+| Check | Observed result and artifacts |
+| --- | --- |
+| External replacement and same-count progress | Clean `67c207d1ce5263278ba10d4cc02a8b7353078499` passed NATIVE-01. PX4 accepted a four-item replacement during airborne Mission, changing ID `1584713058` to `4105811012`. The old ROS route aborted after 0.959 seconds with zero completed waypoints and reported the mismatched ID at item 1 of 4. The ground station independently recorded the new ID and count, confirmed armed Hold with 0.074 m maximum settled drift over three seconds, and verified Land, touchdown, and disarm. See `plan-05/run-logs/sitl-test-20261130T233131Z-OgXcqu/runs/20261130T233716Z/`. |
+| Equal-content re-upload and enabled companion restart | In the same NATIVE-01 run, on-ground re-upload retained ID `4105811012` and the normalized route items. Readback after an idle restart with flight commands enabled returned the same ID and items. Independent PX4 observation covered five seconds after restart with no arming or Mission entry. See `independent-px4.jsonl`, `mission-progress.json`, and `application-restarted.log` in the NATIVE-01 run. |
+| Mission feasibility and arming denials | The initial NATIVE-02 run at `67c207d` passed with `MIS_TKO_LAND_REQ=3` and `COM_ARMABLE=0`. A route that omitted Land failed native verification before arming. A complete route verified its four stored items and PX4 temporarily rejected command 400. Both ROS results were aborted with zero completed waypoints. Independent PX4 telemetry recorded no arming or Mission entry. See `plan-05/run-logs/sitl-test-20261130T233131Z-6Be4cN/runs/20261130T233717Z/`. |
+| Competing upload denied | Clean `7e438b8895fcba0c5e4e323a8ecc7ab180d51301` repeated both NATIVE-02 startup denials and passed the transfer check. PX4 acknowledged the ground station's transfer with an item request, then refused the application's competing upload. The ROS result reported `Mission upload failed: Protocol Error`. Once the ground station canceled its transfer, the stored four items and ID `84938289` matched the prior readback. Independent telemetry recorded the vehicle disarmed and out of Mission. See `plan-05/run-logs/sitl-test-20261130T233442Z-FqnYAm/runs/20261130T234022Z/`. |
+
+The three runs built all eight packages. The [fleet transport plan](10-fleet-identity-and-peer-transport.md)
+records crossed MAVLink endpoint rejection in a separate two-aircraft SITL run.
+
+Native arm64 and macOS ARM64 build qualification, supervised hardware checks, and fault injection during
+an in-flight SDK transfer callback or between arming and Mission entry remain open.

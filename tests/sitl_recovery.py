@@ -157,7 +157,7 @@ class RecoveryRun:
         """Retain the latest application state for readiness and link invalidation."""
         self.latest_state = message
 
-    def event(self, name: str, **fields: str | float | bool | int | None) -> None:
+    def event(self, name: str, **fields: str | float | bool | None) -> None:
         """Write one timestamped observation or stimulus to the evidence stream."""
         self.events.write(
             json.dumps({'time_sec': time.monotonic(), 'event': name, **fields}) + '\n'

@@ -14,14 +14,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 import rclpy
+import sitl_mavlink as mavlink
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import Point
 from pymavlink import mavutil
 from rclpy.action import ActionClient
 from rclpy.action.client import ClientGoalHandle
 from rclpy.node import Node
-
-import sitl_mavlink as mavlink
 from sitl_recovery import (
     APPLICATION_COMMAND,
     MODE_TIMEOUT_SEC,
@@ -32,6 +31,7 @@ from sitl_recovery import (
     start,
     stop,
 )
+
 from swarm_interfaces.action import ExecuteWaypointMission
 
 GCS_SYSTEM_ID = 255
@@ -207,7 +207,7 @@ class MissionStation:
             )
         reply = self.receive(run, 'upload acknowledgment')
         if not isinstance(reply, mavlink.MAVLink_mission_ack_message):
-            raise RuntimeError('expected terminal upload acknowledgment')
+            raise TypeError('expected terminal upload acknowledgment')
         return reply.type, reply.opaque_id
 
 
@@ -354,7 +354,7 @@ def exercise_denials(run: RecoveryRun, station: MissionStation, client: ActionCl
     """Check PX4 mission feasibility and explicit arming restriction without changing either."""
     for name in ('COM_ARMABLE', 'MIS_TKO_LAND_REQ'):
         run.link.mav.param_request_read_send(*TARGET, name.encode(), -1)
-        run.wait(lambda: name in station.effective_parameters, 5.0, f'effective {name}')
+        run.wait(lambda name=name: name in station.effective_parameters, 5.0, f'effective {name}')
     if station.effective_parameters != {'COM_ARMABLE': 0, 'MIS_TKO_LAND_REQ': 3}:
         raise RuntimeError(f'unexpected PX4 denial parameters {station.effective_parameters}')
     for lands, stage in ((False, 'Mission verification'), (True, 'mission arming')):
@@ -434,7 +434,7 @@ def main() -> None:
             else:
                 exercise_denials(run, station, client)
             run.event('verdict', passed=True, maximum_distance_m=run.maximum_distance_m)
-        except (RuntimeError, ValueError, OSError) as error:
+        except (RuntimeError, TypeError, ValueError, OSError) as error:
             run.event('verdict', passed=False, reason=str(error))
             raise
         finally:
