@@ -80,6 +80,12 @@ if [[ "$tier" == packages ]]; then
     colcon --log-base /artifacts/colcon-test test --return-code-on-test-failure \
         --test-result-base /artifacts/test-results 2>&1 | tee /artifacts/test.log
     test_status=("${PIPESTATUS[@]}")
+    set -e
+    # Ament writes detailed C++ results under the build directory.
+    mkdir -p /artifacts/test-results
+    find build -type f -path "*/test_results/*.xml" \
+        -exec cp --parents --target-directory=/artifacts/test-results -- {} +
+    set +e
     colcon test-result --test-result-base /artifacts/test-results --verbose \
         2>&1 | tee /artifacts/test-result.log
     result_status=("${PIPESTATUS[@]}")
