@@ -56,6 +56,16 @@ the original authority has changed.
 | Cancel while moving, cancel during handoff, pilot takeover, failsafe during Orbit, and stopped executor | Verify actual handoff and physical settle independently from ROS results. No command restores an externally selected mode |
 | Optional capabilities disabled | All public and internal requests are rejected without flight side effects. The native waypoint route still passes |
 
+## Orbit progress checkpoint
+
+The simulation profile requires advancing PX4 estimator timestamps for revolution tracking in one
+connection epoch and frame revision. Gaps over 250 ms, missing timestamps, and positions outside the
+orbit band break continuity. In-band steps exceeding the configured speed ceiling times elapsed sample
+time plus 0.10 meters, or exceeding 90 degrees, fail the action before crediting angular travel.
+
+The position allowance is provisional. Measured estimator uncertainty, velocity consistency, pinned
+PX4 SITL ground truth, and trajectory coverage remain open acceptance work.
+
 ## Repository changes
 
 - Update `vehicle_control/src/trajectory.cpp`, `orbit_progress.cpp`, the action implementations and source

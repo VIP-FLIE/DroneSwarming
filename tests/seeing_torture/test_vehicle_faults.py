@@ -7,6 +7,7 @@ import copy
 import math
 import time
 import unittest
+from itertools import pairwise
 
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import Point
@@ -526,13 +527,17 @@ class VehicleFaults(unittest.TestCase):
         self.assertEqual(source.status.nav_state, VehicleStatus.NAVIGATION_STATE_ORBIT)
 
     def test_orbit_subthreshold_teleports_cannot_forge_revolution(self) -> None:
-        """Sub-90-degree estimator jumps cannot prove a physical orbit at zero reported velocity."""
+        """Reject 45-degree jumps before crediting angular travel or issuing a mode change."""
         source = self.harness.vehicle_control()
+        radius_m = 2.0
+        with self.harness.lock:
+            source.local.y = radius_m
+        wait_for(lambda: self.harness.states[-1].position.x == radius_m)
         client = self.harness.client(OrbitPoint, 'vehicle_control/orbit_point')
         goal = OrbitPoint.Goal(
             frame_id='local_enu',
             center_position=Point(z=3.0),
-            radius_m=2.0,
+            radius_m=radius_m,
             tangential_speed_mps=1.0,
             revolutions=1.0,
             timeout_sec=4.0,
@@ -541,14 +546,84 @@ class VehicleFaults(unittest.TestCase):
         self.assertTrue(handle.accepted)
         wait_for(lambda: source.status.nav_state == VehicleStatus.NAVIGATION_STATE_ORBIT)
         time.sleep(0.7)
+        command_count: int = len(self.harness.commands)
         for index in range(10):
             angle_rad: float = index * math.pi / 4.0
             with self.harness.lock:
-                source.local.y = 2.0 * math.cos(angle_rad)
-                source.local.x = 2.0 * math.sin(angle_rad)
+                source.local.y = radius_m * math.cos(angle_rad)
+                source.local.x = radius_m * math.sin(angle_rad)
             time.sleep(0.1)
-        result = self.harness.result(handle, 5.0)
-        self.assertFalse(
-            result.result.success,
-            'OrbitProgress accepted 45-degree teleports with zero measured velocity',
+        outcome = self.harness.result(handle, 8.0)
+        self.assertEqual(outcome.status, GoalStatus.STATUS_ABORTED)
+        self.assertFalse(outcome.result.success)
+        self.assertEqual(outcome.result.completed_revolutions, 0.0)
+        self.assertIn('position samples were discontinuous', outcome.result.message)
+        self.assertEqual(len(self.harness.commands), command_count)
+        self.assertEqual(source.status.nav_state, VehicleStatus.NAVIGATION_STATE_ORBIT)
+
+    def test_orbit_ordered_telemetry_completes_revolution_and_hold(self) -> None:
+        """Measure a full synthetic revolution from observed samples and confirm Offboard hold."""
+        source = self.harness.vehicle_control()
+        radius_m = 1.0
+        angular_speed_radps = 1.2
+        revolutions = 1.0
+        maximum_angle_rad: float = (revolutions + 0.04) * math.tau
+        with self.harness.lock:
+            source.local.y = radius_m
+        wait_for(lambda: self.harness.states[-1].position.x == radius_m)
+        client = self.harness.client(OrbitPoint, 'vehicle_control/orbit_point')
+        goal = OrbitPoint.Goal(
+            frame_id='local_enu',
+            center_position=Point(z=3.0),
+            radius_m=radius_m,
+            tangential_speed_mps=radius_m * angular_speed_radps,
+            revolutions=revolutions,
+            timeout_sec=15.0,
         )
+        handle = self.harness.send(client, goal)
+        self.assertTrue(handle.accepted)
+        wait_for(lambda: source.status.nav_state == VehicleStatus.NAVIGATION_STATE_ORBIT)
+        time.sleep(0.7)
+        state_start: int = len(self.harness.states) - 1
+        motion_start_sec: float = time.monotonic()
+        angle_rad = 0.0
+        while angle_rad < maximum_angle_rad:
+            angle_rad = min(
+                maximum_angle_rad, (time.monotonic() - motion_start_sec) * angular_speed_radps
+            )
+            with self.harness.lock:
+                source.local.y = radius_m * math.cos(angle_rad)
+                source.local.x = radius_m * math.sin(angle_rad)
+                source.local.vy = -radius_m * angular_speed_radps * math.sin(angle_rad)
+                source.local.vx = radius_m * angular_speed_radps * math.cos(angle_rad)
+            time.sleep(0.02)
+        with self.harness.lock:
+            source.local.vx = 0.0
+            source.local.vy = 0.0
+        outcome = self.harness.result(handle, 8.0)
+        self.assertEqual(outcome.status, GoalStatus.STATUS_SUCCEEDED)
+        self.assertTrue(outcome.result.success)
+        self.assertGreaterEqual(outcome.result.completed_revolutions, revolutions)
+        self.assertTrue(self.harness.states[-1].offboard)
+        self.assertTrue(self.harness.states[-1].velocity_valid)
+        self.assertAlmostEqual(self.harness.states[-1].velocity.x, 0.0)
+        self.assertAlmostEqual(self.harness.states[-1].velocity.y, 0.0)
+        self.assertTrue(self.harness.setpoints)
+        hold = self.harness.setpoints[-1]
+        position = self.harness.states[-1].position
+        self.assertLess(math.dist((position.y, position.x, -position.z), hold.position), 0.5)
+        angles_rad: list[float] = [
+            math.atan2(state.position.y, state.position.x)
+            for state in self.harness.states[state_start:]
+            if state.position_valid
+        ]
+        observed_angle_rad: float = sum(
+            math.remainder(next_angle_rad - previous_angle_rad, math.tau)
+            for previous_angle_rad, next_angle_rad in pairwise(angles_rad)
+        )
+        self.harness.record_event(
+            'orbit_trace',
+            measured_revolutions=observed_angle_rad / math.tau,
+            action_revolutions=outcome.result.completed_revolutions,
+        )
+        self.assertGreaterEqual(observed_angle_rad / math.tau, revolutions)

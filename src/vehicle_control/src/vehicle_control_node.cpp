@@ -102,7 +102,6 @@ constexpr double orbit_radial_tolerance_floor_m = 0.5;
 constexpr double orbit_relative_radial_tolerance = 0.1;
 constexpr double orbit_altitude_tolerance_m = 0.5;
 constexpr double orbit_hold_velocity_tolerance_mps = 0.3;
-constexpr double orbit_maximum_sample_angle_rad = 1.57079632679489661923;
 constexpr std::uint8_t orbit_yaw_face_center =
   px4_msgs::msg::VehicleCommand::ORBIT_YAW_BEHAVIOUR_HOLD_FRONT_TO_CIRCLE_CENTER;
 constexpr std::uint8_t orbit_yaw_uncontrolled =
@@ -1861,7 +1860,7 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
     orbit_radial_tolerance_floor_m, radius_m * orbit_relative_radial_tolerance);
   OrbitProgress orbit_progress(
     center_position, radius_m, goal->clockwise, radial_tolerance_m,
-    orbit_altitude_tolerance_m);
+    orbit_altitude_tolerance_m, max_orbit_speed_mps_);
   const std::chrono::steady_clock::time_point goal_deadline = deadline_after(timeout_sec);
   const std::function<bool()> is_cancelled =
     [goal_handle]() {return goal_handle->is_canceling() || !rclcpp::ok();};
@@ -2006,9 +2005,6 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
     approach_feedback->status = feedback_status;
     goal_handle->publish_feedback(approach_feedback);
     std::chrono::steady_clock::time_point last_feedback = std::chrono::steady_clock::now();
-    std::uint64_t last_position_timestamp_us =
-      reference_telemetry.local_observation.sample_timestamp_us.value_or(
-      reference_telemetry.local_observation.source_timestamp_us);
     RCLCPP_INFO(
       get_logger(), "Orbit mode stable; waiting for commanded radius %.2f m and altitude %.2f m",
       radius_m, center_position[2]);
@@ -2028,18 +2024,32 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
       if (!has_same_local_reference(current, reference_telemetry)) {
         throw std::runtime_error("PX4 local position reference or reset counter changed during Orbit");
       }
-      const std::uint64_t position_timestamp_us =
-        current.local_observation.sample_timestamp_us.value_or(
-        current.local_observation.source_timestamp_us);
-      if (position_timestamp_us > last_position_timestamp_us) {
-        const OrbitProgressSample sample = orbit_progress.update(current.position_enu);
-        last_position_timestamp_us = position_timestamp_us;
+      const std::uint64_t sample_timestamp_us =
+        current.local_observation.sample_timestamp_us.value_or(0U);
+      const std::optional<OrbitProgressSample> progress_sample =
+        orbit_progress.update(current.position_enu, sample_timestamp_us);
+      bool can_confirm_completion = false;
+      if (sample_timestamp_us == 0U) {
+        radial_error_m = std::numeric_limits<double>::quiet_NaN();
+        yaw_error_rad = std::numeric_limits<double>::quiet_NaN();
+        yaw_outside_tolerance_since = {};
+        feedback_status = "waiting_for_orbit_sample";
+      } else if (progress_sample) {
+        const OrbitProgressSample & sample = *progress_sample;
         radial_error_m = sample.radial_error_m;
         completed_revolutions = sample.completed_revolutions;
-        feedback_status = sample.in_orbit_band ? "orbiting" : "approaching_circle";
-        if (std::abs(sample.angular_step_rad) > orbit_maximum_sample_angle_rad) {
-          throw std::runtime_error("PX4 position samples were discontinuous during Orbit");
+        if (sample.is_discontinuous) {
+          // Revoke authority before concurrent cancellation can use the rejected position.
+          release_local_control();
+          std::ostringstream diagnostic;
+          diagnostic << "PX4 position samples were discontinuous during Orbit (sample_timestamp="
+                     << sample_timestamp_us << " us, interval=" << sample.elapsed_sec
+                     << " s, displacement=" << sample.displacement_m << " m, allowed="
+                     << sample.maximum_displacement_m << " m)";
+          throw std::runtime_error(diagnostic.str());
         }
+        feedback_status = sample.in_orbit_band ? "orbiting" : "approaching_circle";
+        can_confirm_completion = sample.in_orbit_band;
         if (goal->face_center && sample.in_orbit_band) {
           const std::optional<double> expected_yaw_rad = yaw_toward_position(
             current.position_enu, center_position);
@@ -2081,7 +2091,7 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
         goal_handle->publish_feedback(feedback);
         last_feedback = std::chrono::steady_clock::now();
       }
-      if (completed_revolutions >= static_cast<double>(goal->revolutions) &&
+      if (can_confirm_completion && completed_revolutions >= static_cast<double>(goal->revolutions) &&
         yaw_outside_tolerance_since == std::chrono::steady_clock::time_point{})
       {
         recovery_attempted = true;

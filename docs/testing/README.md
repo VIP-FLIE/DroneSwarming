@@ -101,8 +101,12 @@ deceleration are not pass or fail criteria. The case records horizontal landing 
 starting position. `Land` has no target position, so this offset is diagnostic.
 
 FT-03 records observed radial and heading errors. The orbit action enforces its requested yaw
-tolerance and completes only after the requested orbit progress. FT-05 records climb and descent
-settling durations; the case checks that the commanded altitudes were reached in order.
+tolerance and requires plausible travel between advancing estimator samples followed by settled
+Offboard hold. Separate synthetic cases exercise an ordered revolution and a 45-degree position
+jump with zero reported velocity. [Seeing headless fault scenarios](../../tests/seeing_torture/README.md)
+
+FT-05 records climb and descent settling durations and checks that the commanded altitudes were
+reached in order.
 
 After editing flight control or ROS interfaces, stop the application, rebuild the affected
 packages, source the install, and restart the application before the next case:
