@@ -30,13 +30,11 @@ constexpr std::size_t minimum_trajectory_points = 2;
 constexpr std::size_t maximum_plan_json_bytes = 65536;
 constexpr std::size_t maximum_planned_waypoints = 256;
 constexpr float maximum_planned_position_tolerance_m = 10.0F;
-constexpr float maximum_planned_orbit_speed_mps = 10.0F;
-constexpr double maximum_planned_orbit_acceleration_mps2 = 2.0;
 constexpr float maximum_planned_orbit_timeout_sec = 600.0F;
-constexpr double hard_maximum_plan_altitude_m = 120.0;
-constexpr double hard_maximum_plan_distance_m = 1000.0;
 constexpr double maximum_timeout_sec = 3600.0;
 constexpr float maximum_waypoint_timeout_sec = 600.0F;
+constexpr double maximum_route_result_timeout_sec = maximum_timeout_sec + result_timeout_margin_sec +
+  static_cast<double>(maximum_planned_waypoints + 1U) * static_cast<double>(maximum_waypoint_timeout_sec);
 
 /// Stores synchronization state for one asynchronous child action.
 template<typename ActionT>
@@ -374,8 +372,19 @@ MissionExecutionNode::MissionExecutionNode(const rclcpp::NodeOptions & options)
   action_server_timeout_sec_ = declare_parameter<double>("action_server_timeout_sec", 10.0);
   child_result_timeout_sec_ = declare_parameter<double>("child_result_timeout_sec", 90.0);
   default_waypoint_timeout_sec_ = declare_parameter<double>("default_waypoint_timeout_sec", 30.0);
-  maximum_plan_altitude_m_ = declare_parameter<double>("maximum_plan_altitude_m", 30.0);
-  maximum_plan_distance_m_ = declare_parameter<double>("maximum_plan_distance_m", 100.0);
+  rcl_interfaces::msg::ParameterDescriptor limit_setting;
+  limit_setting.read_only = true;
+  mission_limits_.maximum_altitude_m = declare_parameter<double>(
+    "maximum_plan_altitude_m", mission_limits_.maximum_altitude_m, limit_setting);
+  mission_limits_.maximum_distance_m = declare_parameter<double>(
+    "maximum_plan_distance_m", mission_limits_.maximum_distance_m, limit_setting);
+  mission_limits_.maximum_orbit_radius_m = declare_parameter<double>(
+    "max_orbit_radius_m", mission_limits_.maximum_orbit_radius_m, limit_setting);
+  mission_limits_.maximum_orbit_speed_mps = declare_parameter<double>(
+    "max_orbit_speed_mps", mission_limits_.maximum_orbit_speed_mps, limit_setting);
+  mission_limits_.maximum_orbit_center_distance_m = declare_parameter<double>(
+    "max_orbit_center_distance_m", mission_limits_.maximum_orbit_center_distance_m, limit_setting);
+  validate_mission_limits(mission_limits_);
   const std::string vehicle_namespace(get_namespace());
   local_frame_id_ = vehicle_namespace == "/" ? "local_enu" :
     vehicle_namespace.substr(1) + "/local_enu";
@@ -386,13 +395,6 @@ MissionExecutionNode::MissionExecutionNode(const rclcpp::NodeOptions & options)
   }
   if (!std::regex_match(vehicle_id_, std::regex("[A-Za-z][A-Za-z0-9_-]{0,63}"))) {
     throw std::invalid_argument("vehicle_id must be an ASCII letter followed by up to 63 ID characters");
-  }
-  if (!std::isfinite(maximum_plan_altitude_m_) || maximum_plan_altitude_m_ <= 0.0 ||
-    maximum_plan_altitude_m_ > hard_maximum_plan_altitude_m ||
-    !std::isfinite(maximum_plan_distance_m_) || maximum_plan_distance_m_ <= 0.0 ||
-    maximum_plan_distance_m_ > hard_maximum_plan_distance_m)
-  {
-    throw std::invalid_argument("JSON plan bounds exceed supported altitude or distance limits");
   }
   if (!std::isfinite(telemetry_timeout_sec_) || telemetry_timeout_sec_ <= 0.0 ||
     telemetry_timeout_sec_ > maximum_timeout_sec ||
@@ -910,42 +912,18 @@ void MissionExecutionNode::execute_flight_plan(
     if (!frame_failure.empty()) {
       throw std::runtime_error(frame_failure);
     }
-    const std::function<bool(const swarm_interfaces::msg::GeographicPosition &, double)> is_bounded =
-      [this, initial_state](const swarm_interfaces::msg::GeographicPosition & target, const double radius_m) {
-        const std::optional<swarm_geometry::Position> offset = swarm_geometry::global_to_enu(
-          swarm_geometry::from_message(target),
-          swarm_geometry::from_message(initial_state.geographic_position));
-        return offset && (*offset)[2] > 0.0 && (*offset)[2] <= maximum_plan_altitude_m_ + swarm_geometry::projection_tolerance_m &&
-               std::hypot((*offset)[0], (*offset)[1]) + radius_m <=
-               maximum_plan_distance_m_ + swarm_geometry::projection_tolerance_m;
-      };
-    bool is_valid = std::isfinite(planned->takeoff_altitude_m) &&
-      planned->takeoff_altitude_m > 0.0F &&
-      static_cast<double>(planned->takeoff_altitude_m) <= maximum_plan_altitude_m_ &&
-      std::isfinite(planned->position_tolerance_m) && planned->position_tolerance_m > 0.0F &&
-      planned->position_tolerance_m <= maximum_planned_position_tolerance_m &&
-      planned->waypoint_positions.size() <= maximum_planned_waypoints &&
-      (!planned->waypoint_positions.empty() || planned->orbit_after_waypoints);
-    for (const swarm_interfaces::msg::GeographicPosition & offset : planned->waypoint_positions) {
-      is_valid = is_valid && is_bounded(offset, 0.0);
+    if (!(planned->position_tolerance_m > 0.0F)) {
+      throw std::invalid_argument("Planned waypoint position tolerance (m) must be positive");
     }
-    if (planned->orbit_after_waypoints) {
-      if (!flight_capabilities_.allows(true)) {
-        throw std::runtime_error("Orbit excluded by the flight capability profile");
-      }
-      is_valid = is_valid && std::isfinite(planned->orbit_radius_m) &&
-        planned->orbit_radius_m >= minimum_orbit_radius_m &&
-        is_bounded(planned->orbit_center_geographic, static_cast<double>(planned->orbit_radius_m)) &&
-        std::isfinite(planned->orbit_tangential_speed_mps) &&
-        planned->orbit_tangential_speed_mps > 0.0F &&
-        planned->orbit_tangential_speed_mps <= maximum_planned_orbit_speed_mps &&
-        std::pow(static_cast<double>(planned->orbit_tangential_speed_mps), 2.0) /
-        static_cast<double>(planned->orbit_radius_m) < maximum_planned_orbit_acceleration_mps2 &&
-        planned->orbit_revolutions == 1.0F && std::isfinite(planned->orbit_timeout_sec) &&
-        planned->orbit_timeout_sec > 0.0F && planned->orbit_timeout_sec <= maximum_planned_orbit_timeout_sec;
+    if (planned->waypoint_positions.empty() && !planned->orbit_after_waypoints) {
+      throw std::invalid_argument("Planned route requires waypoints or a circle");
     }
-    if (!is_valid) {
-      throw std::runtime_error("Mission planner returned invalid or out-of-bounds instructions");
+    if (planned->orbit_after_waypoints &&
+      (planned->orbit_revolutions != 1.0F ||
+      !(planned->orbit_timeout_sec > 0.0F &&
+      planned->orbit_timeout_sec <= maximum_planned_orbit_timeout_sec)))
+    {
+      throw std::invalid_argument("Planned orbit requires one revolution and a timeout of at most 600 s");
     }
     std::shared_ptr<Mission::Goal> mission = std::make_shared<Mission::Goal>();
     mission->frame_id = "wgs84";
@@ -1000,20 +978,20 @@ void MissionExecutionNode::execute_mission(
       *captured_state : starting_state(parent_is_canceling);
     const std::shared_ptr<const Mission::Goal> goal =
       std::make_shared<Mission::Goal>(resolve_mission(*input_goal, initial_state));
-    const double waypoint_timeout = goal->waypoint_timeout_sec == 0.0F ?
-      default_waypoint_timeout_sec_ : static_cast<double>(goal->waypoint_timeout_sec);
     swarm_interfaces::action::FlyMission::Goal onboard_goal;
     onboard_goal.starting_position = initial_state.geographic_position;
-    onboard_goal.takeoff_position = initial_state.geographic_position;
-    onboard_goal.takeoff_position.altitude_amsl_m += static_cast<double>(goal->takeoff_altitude_m);
+    onboard_goal.takeoff_position = validate_mission(
+      *goal, initial_state, mission_limits_, flight_capabilities_.allows(true));
+    const MissionBudget budget = mission_budget(
+      goal->waypoint_positions.size(), static_cast<double>(goal->waypoint_timeout_sec),
+      default_waypoint_timeout_sec_, child_result_timeout_sec_ + result_timeout_margin_sec,
+      maximum_route_result_timeout_sec);
     onboard_goal.position_tolerance_m = goal->position_tolerance_m;
-    onboard_goal.waypoint_timeout_sec = static_cast<float>(waypoint_timeout);
+    onboard_goal.waypoint_timeout_sec = budget.waypoint_timeout_sec;
     onboard_goal.look_at_point_of_interest = goal->look_at_point_of_interest;
     onboard_goal.look_at_position = goal->look_at_geographic_position;
     onboard_goal.land_after_waypoints = goal->land_after_waypoints && !goal->orbit_after_waypoints;
     onboard_goal.waypoint_positions = goal->waypoint_positions;
-    const double route_timeout = child_result_timeout_sec_ + result_timeout_margin_sec +
-      (static_cast<double>(goal->waypoint_positions.size()) + 1.0) * waypoint_timeout;
     const std::size_t expected_waypoints = onboard_goal.waypoint_positions.size();
     std::optional<std::uint32_t> reported_waypoints;
     bool is_result_status_consistent = false;
@@ -1021,7 +999,9 @@ void MissionExecutionNode::execute_mission(
     const std::uint64_t connection_epoch = initial_state.connection_epoch;
     const ChildActionOutcome onboard_outcome = run_child_action<swarm_interfaces::action::FlyMission>(
       onboard_client_, child_pending_, onboard_goal,
-      deadline_after(action_server_timeout_sec_), deadline_after(route_timeout), parent_is_canceling,
+      deadline_after(action_server_timeout_sec_), checked_deadline(
+        std::chrono::steady_clock::now(), budget.total_sec, maximum_route_result_timeout_sec),
+      parent_is_canceling,
       [this, connection_epoch]() {
         const std::string state_failure = state_error(true, false, false);
         return state_failure.empty() ? global_state_error(connection_epoch) : state_failure;
@@ -1121,7 +1101,8 @@ void MissionExecutionNode::execute_mission(
       RCLCPP_INFO(get_logger(), "Starting mission OrbitPoint child action");
       publish_feedback(0, completed_waypoints, 0.0F, "Orbiting point of interest");
       swarm_interfaces::action::OrbitPoint::Goal orbit_goal;
-      orbit_goal.center_position = local_position(goal->orbit_center_geographic, handoff_state);
+      orbit_goal.center_position = local_orbit_center(
+        goal->orbit_center_geographic, handoff_state, mission_limits_);
       orbit_goal.frame_id = "local_enu";
       orbit_goal.radius_m = goal->orbit_radius_m;
       orbit_goal.clockwise = goal->orbit_clockwise;

@@ -422,7 +422,9 @@ class PlannerExecutionFlow(unittest.TestCase):
         result = self.start_plan(self.relative_plan()).get_result_async()
         self.wait_future(result)
         self.assertEqual(result.result().status, GoalStatus.STATUS_ABORTED)
-        self.assertIn('out-of-bounds', result.result().result.message)
+        self.assertIn(
+            'Waypoint 1 exceeds the 100.000000 m horizontal limit', result.result().result.message
+        )
         self.assertEqual(self.backends[0].takeoffs, 0)
 
     def test_landing_during_planning_ignores_a_late_translation(self) -> None:

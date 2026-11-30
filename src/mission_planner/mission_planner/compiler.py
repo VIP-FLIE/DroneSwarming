@@ -387,10 +387,7 @@ def compile_plan(
     if start.reference is None:
         raise ValueError('orbit center requires a valid estimator geographic reference')
     center_east_m, center_north_m, _ = geographic_to_enu(center, start.reference)
-    if (
-        math.hypot(center_east_m, center_north_m)
-        > limits.maximum_orbit_center_distance_m + POSITION_COMPARISON_TOLERANCE_M
-    ):
+    if math.hypot(center_east_m, center_north_m) > limits.maximum_orbit_center_distance_m:
         raise ValueError('orbit center exceeds the vehicle-control local-origin distance limit')
     if (
         orbit.speed_m_s**2 / orbit.radius_m >= MAXIMUM_ORBIT_ACCELERATION_MPS2

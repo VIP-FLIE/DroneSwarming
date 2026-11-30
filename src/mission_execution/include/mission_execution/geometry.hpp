@@ -22,6 +22,9 @@ struct MissionLimits
   double maximum_orbit_center_distance_m{100.0};
 };
 
+/// Rejects invalid startup bounds before registering any flight endpoints.
+void validate_mission_limits(const MissionLimits & limits);
+
 /// Effective per-item timeout and upper budget for normal mission stages.
 struct MissionBudget
 {
@@ -54,5 +57,9 @@ std::chrono::steady_clock::time_point checked_deadline(
 geometry_msgs::msg::Point local_position(
   const swarm_interfaces::msg::GeographicPosition & position,
   const swarm_interfaces::msg::VehicleState & state);
+/// Projects and checks an orbit center against the backend's current local-origin limit.
+geometry_msgs::msg::Point local_orbit_center(
+  const swarm_interfaces::msg::GeographicPosition & position,
+  const swarm_interfaces::msg::VehicleState & state, const MissionLimits & limits);
 
 }  // namespace mission_execution

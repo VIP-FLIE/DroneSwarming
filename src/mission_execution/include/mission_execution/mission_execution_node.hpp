@@ -27,6 +27,8 @@
 #include <swarm_interfaces/msg/vehicle_state.hpp>
 #include <swarm_interfaces/srv/plan_flight.hpp>
 
+#include "mission_execution/geometry.hpp"
+
 namespace mission_execution
 {
 
@@ -101,8 +103,7 @@ private:
   double action_server_timeout_sec_{10.0};
   double child_result_timeout_sec_{90.0};
   double default_waypoint_timeout_sec_{30.0};
-  double maximum_plan_altitude_m_{30.0};
-  double maximum_plan_distance_m_{100.0};
+  MissionLimits mission_limits_;
   std::string vehicle_id_;
   std::string local_frame_id_;
   bool command_active_{false};

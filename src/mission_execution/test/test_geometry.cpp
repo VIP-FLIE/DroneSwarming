@@ -175,6 +175,10 @@ TEST(MissionPreflight, RejectsInvalidLaterStageWithValidNativePrefix)
   route.orbit_timeout_sec = 20.0F;
   expect_invalid([&route, &start]() {mission_execution::validate_mission(route, start, {}, true);},
     "nominal revolution duration");
+  Mission::Goal relative = mission_with_orbit();
+  relative.orbit_center_offset.x = 1001.0;
+  expect_invalid([&relative, &start]() {mission_execution::resolve_mission(relative, start);},
+    "Orbit center offset exceeds the 1000 m horizontal");
 }
 
 TEST(MissionPreflight, IdentifiesTheWaypointAndRejectsInvalidRoiOrLanding)

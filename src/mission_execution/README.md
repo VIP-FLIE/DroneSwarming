@@ -51,7 +51,9 @@ Source-aware swarm/operator arbitration and perception-driven flight are unimple
 
 ## Onboard waypoint execution
 
-Waypoint and JSON missions dispatch one internal `vehicle_control/fly_mission` action for native takeoff, waypoints, and optional landing. The route requires a valid global reference, a MAVLink connection, and a landed/disarmed start. Native upload supports at most 256 waypoints, 120 meters vertically and 1,000 meters horizontally at vehicle control; JSON defaults remain 30 and 100 meters.
+Waypoint and JSON missions dispatch one internal `vehicle_control/fly_mission` action for native takeoff, waypoints, and optional landing. The route requires a valid global reference, a MAVLink connection, and a landed/disarmed start. The executor validates the complete resolved route before dispatch. It checks the takeoff climb, every waypoint, requested ROI, and orbit capability, sweep, and timing. The startup route limits default to 30 meters vertically and 100 meters horizontally from the captured start. Vehicle control independently limits native upload to 256 waypoints, 120 meters vertically, and 1,000 meters horizontally.
+
+Launch applies `max_orbit_radius_m`, `max_orbit_speed_mps`, and `max_orbit_center_distance_m` to the planner, executor, and controller. Their defaults are 20 meters, 3 meters per second, and 100 meters from the estimator origin. The executor checks that last bound again in the current estimator frame at the orbit handoff. A mission preflight error identifies the failing stage and bound.
 
 Cancellation ends the ROS mission after vehicle control confirms native Hold, or disarming if still landed. It does not preserve a resumable ROS action. Explicit landing waits for this child result before dispatching Land. A failed hold confirmation aborts the parent. PX4 failsafes and externally selected flight modes retain control.
 

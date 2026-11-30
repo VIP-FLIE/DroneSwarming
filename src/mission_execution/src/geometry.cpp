@@ -6,6 +6,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <swarm_geometry/geography.hpp>
 
 namespace mission_execution
@@ -95,40 +96,28 @@ void validate_orbit(
   validate_route_offset(
     route_offset(goal.orbit_center_geographic, launch, "Orbit center"), limits,
     "Orbit sweep", true, radius_m);
-  if (!start.global_reference_valid) {
-    throw std::invalid_argument("Orbit center requires a valid estimator geographic reference");
-  }
-  const swarm_geometry::GlobalPosition reference{
-    start.reference_latitude_deg, start.reference_longitude_deg, start.reference_altitude_amsl_m};
-  const swarm_geometry::Position center = route_offset(
-    goal.orbit_center_geographic, reference, "Orbit center in the estimator frame");
-  if (std::hypot(center[0], center[1]) >
-    limits.maximum_orbit_center_distance_m + swarm_geometry::projection_tolerance_m)
-  {
-    throw std::invalid_argument(
-      "Orbit center exceeds the " + std::to_string(limits.maximum_orbit_center_distance_m) +
-      " m local-origin limit");
-  }
+  local_orbit_center(goal.orbit_center_geographic, start, limits);
 }
 
 /// Resolves one relative offset using the same command-start anchor for every point.
 swarm_interfaces::msg::GeographicPosition resolve_offset(
   const geometry_msgs::msg::Point & point, const std::string & frame,
-  const swarm_interfaces::msg::VehicleState & start)
+  const swarm_interfaces::msg::VehicleState & start, const std::string_view stage)
 {
   if (!start.global_position_valid) {
-    throw std::invalid_argument("Relative commands require valid geographic position");
+    throw std::invalid_argument(std::string(stage) + " requires valid geographic position");
   }
   swarm_geometry::Position offset{point.x, point.y, point.z};
   if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z) ||
     std::hypot(point.x, point.y) > hard_maximum_distance_m ||
     std::abs(point.z) > hard_maximum_altitude_m)
   {
-    throw std::invalid_argument("Relative command exceeds the 1000 m horizontal or 120 m vertical bound");
+    throw std::invalid_argument(
+      std::string(stage) + " exceeds the 1000 m horizontal or 120 m vertical bound");
   }
   if (frame == "relative_body") {
     if (!start.yaw_valid || !std::isfinite(start.yaw_rad)) {
-      throw std::invalid_argument("relative_body requires valid command-start yaw");
+      throw std::invalid_argument(std::string(stage) + " requires valid command-start yaw in relative_body");
     }
     offset = swarm_geometry::body_to_enu(offset, static_cast<double>(start.yaw_rad));
   } else if (!frame.empty() && frame != "relative_enu") {
@@ -138,7 +127,7 @@ swarm_interfaces::msg::GeographicPosition resolve_offset(
     offset, start.geographic_position.latitude_deg, start.geographic_position.longitude_deg,
     start.geographic_position.altitude_amsl_m);
   if (!global) {
-    throw std::invalid_argument("Relative destination or geographic anchor is invalid");
+    throw std::invalid_argument(std::string(stage) + " has an invalid destination or geographic anchor");
   }
   return swarm_geometry::to_message(*global);
 }
@@ -153,9 +142,11 @@ swarm_interfaces::action::NavigateTo::Goal resolve_navigation(
   }
   swarm_interfaces::action::NavigateTo::Goal resolved = goal;
   if (goal.frame_id == "relative_enu" || goal.frame_id == "relative_body") {
-    resolved.geographic_target = resolve_offset(goal.target_position, goal.frame_id, start);
+    resolved.geographic_target = resolve_offset(
+      goal.target_position, goal.frame_id, start, "Relative navigation target");
     if (goal.look_at_target) {
-      resolved.look_at_geographic_position = resolve_offset(goal.look_at_position, goal.frame_id, start);
+      resolved.look_at_geographic_position = resolve_offset(
+        goal.look_at_position, goal.frame_id, start, "Relative navigation look-at target");
     }
     resolved.frame_id = "wgs84";
     resolved.target_position = geometry_msgs::msg::Point();
@@ -190,13 +181,15 @@ swarm_interfaces::action::ExecuteWaypointMission::Goal resolve_mission(
     throw std::invalid_argument("Unsupported mission coordinate frame");
   }
   for (const geometry_msgs::msg::Point & point : goal.waypoint_offsets) {
-    resolved.waypoint_positions.push_back(resolve_offset(point, goal.frame_id, start));
+    resolved.waypoint_positions.push_back(resolve_offset(point, goal.frame_id, start, "Waypoint offset"));
   }
   if (goal.look_at_point_of_interest) {
-    resolved.look_at_geographic_position = resolve_offset(goal.look_at_offset, goal.frame_id, start);
+    resolved.look_at_geographic_position = resolve_offset(
+      goal.look_at_offset, goal.frame_id, start, "Point of interest offset");
   }
   if (goal.orbit_after_waypoints) {
-    resolved.orbit_center_geographic = resolve_offset(goal.orbit_center_offset, goal.frame_id, start);
+    resolved.orbit_center_geographic = resolve_offset(
+      goal.orbit_center_offset, goal.frame_id, start, "Orbit center offset");
   }
   resolved.frame_id = "wgs84";
   resolved.waypoint_offsets.clear();
@@ -205,11 +198,7 @@ swarm_interfaces::action::ExecuteWaypointMission::Goal resolve_mission(
   return resolved;
 }
 
-swarm_interfaces::msg::GeographicPosition validate_mission(
-  const swarm_interfaces::action::ExecuteWaypointMission::Goal & goal,
-  const swarm_interfaces::msg::VehicleState & start, const MissionLimits & limits,
-  const bool orbit_enabled,
-  const std::optional<swarm_interfaces::msg::GeographicPosition> & landing_position)
+void validate_mission_limits(const MissionLimits & limits)
 {
   validate_limit(limits.maximum_altitude_m, hard_maximum_altitude_m, "Mission altitude limit (m)");
   validate_limit(limits.maximum_distance_m, hard_maximum_distance_m, "Mission horizontal limit (m)");
@@ -217,16 +206,23 @@ swarm_interfaces::msg::GeographicPosition validate_mission(
   validate_limit(limits.maximum_orbit_speed_mps, hard_maximum_orbit_speed_mps, "Orbit speed limit (m/s)");
   validate_limit(
     limits.maximum_orbit_center_distance_m, hard_maximum_distance_m, "Orbit local-origin limit (m)");
+}
+
+swarm_interfaces::msg::GeographicPosition validate_mission(
+  const swarm_interfaces::action::ExecuteWaypointMission::Goal & goal,
+  const swarm_interfaces::msg::VehicleState & start, const MissionLimits & limits,
+  const bool orbit_enabled,
+  const std::optional<swarm_interfaces::msg::GeographicPosition> & landing_position)
+{
+  validate_mission_limits(limits);
   const swarm_geometry::GlobalPosition launch = swarm_geometry::from_message(start.geographic_position);
   if (!start.global_position_valid || !swarm_geometry::is_valid(launch) ||
     goal.frame_id != "wgs84" || !goal.waypoint_offsets.empty())
   {
     throw std::invalid_argument("Preflight requires a captured geographic start and a resolved WGS84 route");
   }
-  if (goal.waypoint_positions.size() > maximum_waypoints ||
-    (goal.waypoint_positions.empty() && !goal.orbit_after_waypoints))
-  {
-    throw std::invalid_argument("Mission requires 1 to 256 waypoints, or a takeoff-only orbit prefix");
+  if (goal.waypoint_positions.size() > maximum_waypoints) {
+    throw std::invalid_argument("Mission exceeds the limit of 256 waypoints");
   }
   const double climb_m = static_cast<double>(goal.takeoff_altitude_m);
   validate_limit(climb_m, limits.maximum_altitude_m, "Takeoff climb (m)");
@@ -335,6 +331,22 @@ geometry_msgs::msg::Point local_position(
   point.y = (*local)[1];
   point.z = (*local)[2];
   return point;
+}
+
+geometry_msgs::msg::Point local_orbit_center(
+  const swarm_interfaces::msg::GeographicPosition & position,
+  const swarm_interfaces::msg::VehicleState & state, const MissionLimits & limits)
+{
+  if (!state.global_reference_valid) {
+    throw std::invalid_argument("Orbit center requires a valid estimator geographic reference");
+  }
+  const geometry_msgs::msg::Point center = local_position(position, state);
+  if (std::hypot(center.x, center.y) > limits.maximum_orbit_center_distance_m) {
+    throw std::invalid_argument(
+      "Orbit center exceeds the " + std::to_string(limits.maximum_orbit_center_distance_m) +
+      " m local-origin limit");
+  }
+  return center;
 }
 
 }  // namespace mission_execution
