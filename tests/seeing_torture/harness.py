@@ -31,7 +31,6 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rosidl_runtime_py.convert import message_to_ordereddict
-
 from swarm_interfaces.action import (
     ExecuteFlightPlan,
     ExecuteWaypointMission,
@@ -43,6 +42,8 @@ from swarm_interfaces.action import (
     Takeoff,
 )
 from swarm_interfaces.msg import GeographicPosition, TrajectoryPoint, VehicleState
+from torture_provenance import sha256_file
+from torture_runner import verify_isolation
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -109,17 +110,6 @@ class ActionOutcome:
 
     status: int
     result: Result
-
-
-def verify_isolation() -> None:
-    """Refuse synthetic flight-enabled tests outside a networkless Docker container."""
-    interfaces: set[str] = {path.name for path in Path('/sys/class/net').iterdir()}
-    if not Path('/.dockerenv').exists() or interfaces != {'lo'}:
-        message = 'Run scripts/test-seeing-torture; tests require Docker --network none'
-        raise RuntimeError(message)
-    if os.environ.get('ROS_DOMAIN_ID') != '83' or os.environ.get('ROS_LOCALHOST_ONLY') != '1':
-        message = 'Seeing torture requires ROS_DOMAIN_ID=83 and ROS_LOCALHOST_ONLY=1'
-        raise RuntimeError(message)
 
 
 def wait_for(predicate: Callable[[], bool], timeout_sec: float = 3.0) -> None:
@@ -203,7 +193,7 @@ class Harness:
 
     def __init__(self) -> None:
         """Create an executor and retain evidence until all real-node processes exit."""
-        verify_isolation()
+        verify_isolation('83')
         rclpy.init()
         self.node = Node('seeing_fault_injector', namespace=NAMESPACE)
         self.group = ReentrantCallbackGroup()
@@ -233,13 +223,17 @@ class Harness:
 
     def record(self, kind: str, message: EventMessage) -> None:
         """Persist timestamped wire evidence before a case process can terminate."""
+        self.record_event(kind, message=message_to_ordereddict(message))
+
+    def record_event(self, kind: str, **fields: object) -> None:
+        """Record a process or wire event against the case clock."""
         with self.lock:
             self.events.write(
                 json.dumps(
                     {
                         'monotonic_sec': time.monotonic(),
                         'kind': kind,
-                        'message': message_to_ordereddict(message),
+                        **fields,
                     }
                 )
                 + '\n'
@@ -255,7 +249,11 @@ class Harness:
             arguments.extend(['-p', f'{name}:={value}'])
         log = (self.directory / f'{package}-{len(self.processes)}.log').open('wb')
         self.logs.append(log)
-        self.processes.append(subprocess.Popen(arguments, stdout=log, stderr=subprocess.STDOUT))
+        process = subprocess.Popen(arguments, stdout=log, stderr=subprocess.STDOUT)
+        self.processes.append(process)
+        self.record_event(
+            'launch', command=arguments, pid=process.pid, executable_sha256=sha256_file(path)
+        )
 
     def mission_execution(self, *, airborne: bool = False) -> StateSource:
         """Launch the executor with injectable application telemetry and short response limits."""
@@ -334,15 +332,27 @@ class Harness:
     def close(self) -> None:
         """Terminate real nodes before stopping their peers, including faulted actions."""
         self.stopping.set()
+        shutdown_signals: dict[int, signal.Signals] = {}
+        failed_shutdowns: dict[int, int | None] = {}
         for process in self.processes:
             if process.poll() is None:
                 process.send_signal(signal.SIGINT)
+                shutdown_signals[process.pid] = signal.SIGINT
         for process in self.processes:
             try:
                 process.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=2.0)
+                shutdown_signals[process.pid] = signal.SIGKILL
+            self.record_event(
+                'process_exit',
+                pid=process.pid,
+                exit_code=process.returncode,
+                shutdown_signal=shutdown_signals.get(process.pid),
+            )
+            if process.returncode != 0:
+                failed_shutdowns[process.pid] = process.returncode
         self.executor.shutdown(timeout_sec=2.0)
         self.spin_thread.join(timeout=2.0)
         for client in self.clients:
@@ -354,6 +364,12 @@ class Harness:
         self.events.close()
         for log in self.logs:
             log.close()
+        if failed_shutdowns or self.spin_thread.is_alive():
+            message = (
+                f'Node shutdown errors by PID: {failed_shutdowns}; '
+                f'executor still running: {self.spin_thread.is_alive()}'
+            )
+            raise RuntimeError(message)
 
 
 class StateSource:

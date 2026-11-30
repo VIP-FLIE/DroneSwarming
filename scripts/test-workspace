@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+if (($# < 1)); then
+    printf 'Usage: %s {packages|blind|seeing} [runner arguments]\n' "${0##*/}" >&2
+    exit 2
+fi
+tier="$1"
+shift
+case "$tier" in
+    packages) domain=0 ;;
+    blind) domain=213 ;;
+    seeing) domain=83 ;;
+    *)
+        printf 'Unknown test tier: %s\n' "$tier" >&2
+        exit 2
+        ;;
+esac
+if [[ "$tier" == packages ]] && (($# > 0)); then
+    printf 'The packages tier takes no arguments.\n' >&2
+    exit 2
+fi
+
+repository_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+log_root="$repository_root/run-logs"
+mkdir -p -- "$log_root"
+artifact_directory="$(mktemp -d "$log_root/$tier-test-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")"
+chmod 0755 "$artifact_directory"
+printf 'Test artifacts: %s\n' "$artifact_directory"
+
+revision="$(git -C "$repository_root" rev-parse HEAD)"
+status="$(git -C "$repository_root" status --porcelain)"
+dirty=false
+if [[ -n "$status" ]]; then
+    dirty=true
+fi
+image="${DRONE_TEST_IMAGE:-${SEEING_TORTURE_IMAGE:-drone-swarming:px4-v1.17.0}}"
+{
+    printf 'revision=%s\nworktree_dirty=%s\nimage_reference=%s\n' "$revision" "$dirty" "$image"
+    printf 'host_command='
+    printf '%q ' "$0" "$tier" "$@"
+    printf '\ncreated_at_utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+} > "$artifact_directory/run-info.txt"
+printf '%s\n' "$status" > "$artifact_directory/worktree-status.txt"
+image_id="$(docker image inspect --format '{{.Id}}' "$image")"
+printf 'image_id=%s\n' "$image_id" >> "$artifact_directory/run-info.txt"
+
+exec docker run --rm --init --network none --ipc private --cpus 2 --memory 3g --pids-limit 256 \
+    --pull never \
+    --mount "type=bind,src=$repository_root,dst=/source,readonly" \
+    --mount "type=bind,src=$artifact_directory,dst=/artifacts" \
+    --env "DRONE_TEST_REVISION=$revision" --env "DRONE_TEST_DIRTY=$dirty" \
+    --env "DRONE_TEST_IMAGE_ID=$image_id" --env DRONE_TEST_SOURCE_ROOT=/test-workspace/src \
+    --env "ROS_DOMAIN_ID=$domain" --env ROS_LOCALHOST_ONLY=1 \
+    --env ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST --env ROS_STATIC_PEERS= \
+    --env RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+    --env ROS_LOG_DIR=/artifacts/ros --env RCUTILS_COLORIZED_OUTPUT=0 \
+    --entrypoint bash "$image_id" -c '
+set -Ee -o pipefail
+source /opt/ros/jazzy/setup.bash
+source /opt/px4_ros2/install/setup.bash
+tier="$1"
+shift
+mkdir /test-workspace
+cd /test-workspace
+cp -a /source/src /source/tests .
+find src tests -type f ! -path "*/__pycache__/*" -print0 |
+    sort -z | xargs -0 sha256sum > /artifacts/snapshot.sha256
+requires_build=true
+for argument in "$@"; do
+    if [[ "$argument" == --list || "$argument" == --control || "$argument" == --control=* ]]; then
+        requires_build=false
+    fi
+done
+if [[ "$tier" == packages ]]; then
+    colcon --log-base /artifacts/colcon-build build --symlink-install --parallel-workers 2 \
+        2>&1 | tee /artifacts/build.log
+    source install/setup.bash
+    set +e
+    colcon --log-base /artifacts/colcon-test test --return-code-on-test-failure \
+        --test-result-base /artifacts/test-results 2>&1 | tee /artifacts/test.log
+    test_status=("${PIPESTATUS[@]}")
+    colcon test-result --test-result-base /artifacts/test-results --verbose \
+        2>&1 | tee /artifacts/test-result.log
+    result_status=("${PIPESTATUS[@]}")
+    for status in "${test_status[@]}" "${result_status[@]}"; do
+        if ((status != 0)); then
+            exit "$status"
+        fi
+    done
+elif [[ "$requires_build" == true ]]; then
+    colcon --log-base /artifacts/colcon-build build --symlink-install --parallel-workers 2 \
+        --packages-up-to vehicle_control mission_execution mission_planner \
+        2>&1 | tee /artifacts/build.log
+    source install/setup.bash
+fi
+case "$tier" in
+    blind) exec python3 tests/blind_torture/run.py --artifact-dir /artifacts/cases "$@" ;;
+    seeing) exec python3 tests/seeing_torture/run.py --output /artifacts/cases "$@" ;;
+esac
+' test-workspace "$tier" "$@"

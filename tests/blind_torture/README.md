@@ -8,34 +8,29 @@ This suite invokes installed nodes through ROS 2 messages, services, and actions
 
 ## Execution
 
-Use a dedicated project container with networking disabled and a private IPC namespace. The project image contains ROS 2 Jazzy and the PX4 message overlay. Build the current checkout before testing. From the host repository root:
+Build the project image with `docker compose build development`. Run the blind tier from the checkout:
 
 ```bash
-docker run --rm --init --network none --ipc private \
-  --mount "type=bind,src=$PWD,dst=/workspace" \
-  --entrypoint bash drone-swarming:px4-v1.17.0 -lc '
-    source /opt/ros/jazzy/setup.bash
-    source /opt/px4_ros2/install/setup.bash
-    cd /workspace
-    colcon build --symlink-install --packages-up-to mission_execution &&
-    source install/setup.bash &&
-    python3 tests/blind_torture/run.py
-  '
+./scripts/test-workspace blind --list
+./scripts/test-workspace blind --seed 42 --fuzz-count 512
+./scripts/test-workspace blind \
+  --case test_executor.PlannerPeerTorture.test_real_planner_executor_handoff --seed 42
 ```
 
-The container requires no Gazebo, PX4 executable, DDS agent, display, GPU, or vehicle. Synthetic PX4 messages use `/blind_px4/fmu`. Enabled vehicle-control scenarios use a loopback-only MAVLink listener. Flight-control outputs have no connected autopilot.
+`--case` accepts an exact listed name and can repeat. Replay uses the recorded case, seed, and fuzz
+count. DDS scheduling can vary between replays. The launcher builds a source snapshot in a Docker
+container with networking disabled, private IPC, and Fast DDS domain 213. Synthetic PX4 messages
+use `/blind_px4/fmu`. Enabled vehicle-control scenarios use a loopback-only MAVLink listener.
+The container requires no Gazebo, PX4 executable, DDS agent, display, GPU, or vehicle.
 
-Inside a sourced, isolated project container:
+The controls can run without a ROS overlay:
 
 ```bash
-python3 tests/blind_torture/run.py --list
-python3 tests/blind_torture/run.py --seed 42 --fuzz-count 512
-python3 tests/blind_torture/run.py \
-  --case test_executor.ExecutorTorture.test_landing_preemption_drains_child_and_rejects_duplicates \
-  --seed 42 --artifact-dir /workspace/run-logs/blind-replay-42
+python3 tests/blind_torture/run.py --control healthy
+python3 tests/blind_torture/run.py --control assertion
 ```
 
-`--case` accepts an exact listed name and can repeat. The artifact directory must not exist. Replay uses the recorded case, seed, and fuzz count. DDS scheduling can vary between replays. Domain 213 and namespace `/blind` are reserved for each sequential worker. Run independent invocations in separate containers.
+The healthy control exits 0. The assertion control exits 1. Harness faults exit 2.
 
 ## Assertions
 
@@ -54,7 +49,9 @@ Every scenario runs in a fresh process group with a fresh node process. The defa
 
 ## Artifacts and limits
 
-Each case records wire requests, responses, child dispatch events, PX4 outputs, worker output, node logs, duration, peak sampled memory, and peak sampled thread count. The run records a manifest with harness file hashes, cumulative JSON results, and JUnit XML. Non-finite floating values appear as `NaN` or `Infinity` in JSONL wire traces using Python's JSON extension. Python can read these traces. Run artifacts default to the ignored `run-logs/` directory.
+Each case records wire requests, responses, child dispatch events, PX4 outputs, worker output, node logs, duration, peak sampled memory, and peak sampled thread count. The run records source and harness hashes, resolved ROS packages, executable hashes, cumulative JSON
+results, and JUnit XML. The per-case result retains independent assertions, setup, teardown, process
+exit, watchdog and collection outcomes. Non-finite floating values appear as `NaN` or `Infinity` in JSONL wire traces using Python's JSON extension. Python can read these traces. Run artifacts default to the ignored `run-logs/` directory.
 
 Typed DDS messages cannot carry arbitrary field types or invalid serialized bytes through generated ROS clients. The suite tests malformed values representable by those clients. It does not fuzz the DDS wire protocol, simulate vehicle dynamics, verify physical flight, or replace SITL validation. The synthetic child does not establish real PX4 hold. Cancellation tests verify executor ordering and reported child outcomes. Node defects remain failures; the suite does not modify application behavior or weaken assertions to accept observed failures.
 
