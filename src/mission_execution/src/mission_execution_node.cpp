@@ -27,7 +27,6 @@ constexpr std::chrono::seconds cancellation_grace_period(15);
 constexpr std::chrono::milliseconds shutdown_grace_period(750);
 constexpr double result_timeout_margin_sec = 30.0;
 constexpr double minimum_look_at_distance_m = 0.1;
-constexpr float minimum_orbit_radius_m = 1.0F;
 constexpr std::size_t minimum_trajectory_points = 2;
 constexpr std::size_t maximum_plan_json_bytes = 65536;
 constexpr std::size_t maximum_planned_waypoints = 256;
@@ -395,13 +394,13 @@ bool is_finite_point(const geometry_msgs::msg::Point & point)
 }
 
 /// Validates public operation fields; vehicle control applies its execution limits again.
-bool is_valid_goal(const swarm_interfaces::action::Takeoff::Goal & goal)
+bool is_valid_goal(const swarm_interfaces::action::Takeoff::Goal & goal, const MissionLimits &)
 {
-  return std::isfinite(goal.altitude_m) && goal.altitude_m > 0.0F;
+  return is_standalone_takeoff_climb_valid(goal.altitude_m);
 }
 
 /// Validates the absolute navigation contract and optional look-at position.
-bool is_valid_goal(const swarm_interfaces::action::NavigateTo::Goal & goal)
+bool is_valid_goal(const swarm_interfaces::action::NavigateTo::Goal & goal, const MissionLimits &)
 {
   const bool is_geographic = goal.frame_id == "wgs84";
   const bool is_frame_valid = is_geographic || goal.frame_id == "local_enu" ||
@@ -420,7 +419,8 @@ bool is_valid_goal(const swarm_interfaces::action::NavigateTo::Goal & goal)
 }
 
 /// Validates trajectory time order, positions, and requested heading fields.
-bool is_valid_goal(const swarm_interfaces::action::FollowTrajectory::Goal & goal)
+bool is_valid_goal(
+  const swarm_interfaces::action::FollowTrajectory::Goal & goal, const MissionLimits &)
 {
   if (goal.points.size() < minimum_trajectory_points || goal.points.front().time_from_start_sec != 0.0F ||
     !is_valid_timeout(goal.timeout_sec) || !is_valid_timeout(goal.position_tolerance_m) ||
@@ -443,19 +443,18 @@ bool is_valid_goal(const swarm_interfaces::action::FollowTrajectory::Goal & goal
 }
 
 /// Validates an orbit's application frame, geometry, and positive duration.
-bool is_valid_goal(const swarm_interfaces::action::OrbitPoint::Goal & goal)
+bool is_valid_goal(
+  const swarm_interfaces::action::OrbitPoint::Goal & goal, const MissionLimits & limits)
 {
   return goal.frame_id == "local_enu" && is_finite_point(goal.center_position) &&
-         std::isfinite(goal.radius_m) && goal.radius_m >= minimum_orbit_radius_m &&
-         std::isfinite(goal.tangential_speed_mps) && goal.tangential_speed_mps > 0.0F &&
+         are_standalone_orbit_bounds_valid(goal, limits) &&
          std::isfinite(goal.revolutions) && goal.revolutions > 0.0F &&
          is_valid_timeout(goal.yaw_tolerance_rad) &&
-         (goal.face_center || goal.yaw_tolerance_rad == 0.0F) &&
-         std::isfinite(goal.timeout_sec) && goal.timeout_sec > 0.0F;
+         (goal.face_center || goal.yaw_tolerance_rad == 0.0F);
 }
 
 /// Rejects invalid landing requests before they can interrupt ordinary flight.
-bool is_valid_goal(const swarm_interfaces::action::Land::Goal & goal)
+bool is_valid_goal(const swarm_interfaces::action::Land::Goal & goal, const MissionLimits &)
 {
   return is_valid_timeout(goal.timeout_sec);
 }
@@ -801,7 +800,7 @@ typename rclcpp_action::Server<ActionT>::SharedPtr MissionExecutionNode::create_
     this, name,
     [this, is_landing](const rclcpp_action::GoalUUID &,
     std::shared_ptr<const typename ActionT::Goal> goal) {
-      return reserve_command(is_valid_goal(*goal), is_landing, !is_landing) ?
+      return reserve_command(is_valid_goal(*goal, mission_limits_), is_landing, !is_landing) ?
         rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE : rclcpp_action::GoalResponse::REJECT;
     },
     [is_landing](const std::shared_ptr<Handle>) {
