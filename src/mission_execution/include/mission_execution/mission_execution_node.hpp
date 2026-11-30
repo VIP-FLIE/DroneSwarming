@@ -18,6 +18,7 @@
 #include <swarm_interfaces/action/execute_waypoint_mission.hpp>
 #include <swarm_interfaces/action/execute_flight_plan.hpp>
 #include <swarm_interfaces/action/fly_mission.hpp>
+#include <swarm_interfaces/flight_capabilities.hpp>
 #include <swarm_interfaces/action/follow_trajectory.hpp>
 #include <swarm_interfaces/action/land.hpp>
 #include <swarm_interfaces/action/navigate_to.hpp>
@@ -46,7 +47,8 @@ private:
   using PlanFlight = swarm_interfaces::srv::PlanFlight;
 
   /// Reserves one command or schedules landing ahead of the interrupted command.
-  bool reserve_command(bool is_goal_valid, bool is_landing = false);
+  bool reserve_command(
+    bool is_goal_valid, bool is_landing = false, bool requires_simulation_profile = false);
   /// Reports shutdown or a pending landing that interrupts ordinary flight work.
   bool command_is_interrupted();
   /// Checks transport freshness and frame identity with the state mutex held.
@@ -84,6 +86,7 @@ private:
     const std::shared_ptr<const Mission::Goal> & goal,
     const std::optional<swarm_interfaces::msg::VehicleState> & captured_state = std::nullopt);
 
+  swarm_interfaces::FlightCapabilities flight_capabilities_;
   double telemetry_timeout_sec_{1.0};
   double starting_position_timeout_sec_{10.0};
   double action_server_timeout_sec_{10.0};

@@ -8,7 +8,7 @@ ROS 2 writes node log files to `ROS_LOG_DIR` when the environment variable is se
 
 The build-time `DRONE_LOG_MIN_SEVERITY` setting compiles out lower severity C++ macros. `DEBUG` includes all severities. `NONE` compiles out all `RCLCPP_*` log macros. Change this value in `.env` and rebuild the simulation image to apply a different minimum. A runtime `log_level` cannot restore messages removed during compilation. Set the option directly for a workspace build with `colcon build --symlink-install --cmake-args -DDRONE_LOG_MIN_SEVERITY=NONE`.
 
-Flight actions are disabled by default. Set `enable_flight_commands:=true` only for an explicitly controlled simulation or hardware session after confirming PX4 telemetry, the system ID, and the operator's recovery path.
+Both flight action nodes receive the startup-only `enable_flight_commands` and `flight_capability_profile` settings. Flight actions default to disabled. The default profile, `native`, allows uploaded missions and native Land when enabled. `offboard_simulation` adds experimental standalone takeoff, navigation, trajectory, and orbit for controlled simulation. Set `enable_flight_commands:=true` only for an explicitly controlled simulation or hardware session after confirming PX4 telemetry, the system ID, and the operator's recovery path.
 
 The orbit action limits can be configured with the `max_orbit_radius_m`, `max_orbit_speed_mps`, and `max_orbit_center_distance_m` launch arguments. Their defaults are 20 m, 3 m/s, and 100 m.
 

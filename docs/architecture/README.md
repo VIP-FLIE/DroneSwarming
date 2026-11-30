@@ -39,6 +39,8 @@ Long-running operations execute on worker threads. ROS callbacks continue to pro
 
 ## Flight modes and execution
 
+The public and internal flight action servers default to disabled. Their startup-only `native` capability profile allows uploaded PX4 missions and native Land when enabled. The `offboard_simulation` profile adds experimental standalone takeoff, navigation, trajectory, and orbit for controlled simulation.
+
 | Operation | Flight-controller behavior | Application work during execution |
 | --- | --- | --- |
 | Waypoint or JSON route | Stored PX4 mission with Takeoff, waypoints, and ordinary Land | Monitor progress and state; handle cancellation |
@@ -47,7 +49,7 @@ Long-running operations execute on worker threads. ROS callbacks continue to pro
 | OrbitPoint | Native PX4 `DO_ORBIT` | Count measured revolutions, check requested heading, and restore Offboard hold |
 | Standalone Land | Native PX4 Auto Land | Confirm touchdown, disarming, and Auto Loiter |
 
-An uploaded route needs no application Offboard stream. Standalone Offboard operations require the continuing stream; the default rate is 20 Hz. Native mission cancellation confirms Hold. Standalone navigation and orbit cancellation retain Offboard hold. [Onboard missions](PX4-ONBOARD-MISSIONS.md) documents the changed acceptance and interruption contracts.
+Native missions and landing use no application Offboard stream. Local operations require admitted authority, fresh phase-specific telemetry, an intact connection epoch and frame, and a valid target. The stream defaults to 20 Hz. Native mission cancellation confirms Hold. Confirmed local cancellation can retain up to 2 seconds of Offboard hold pending local supervisor renewal. [Onboard missions](PX4-ONBOARD-MISSIONS.md) documents the changed acceptance and interruption contracts.
 
 ## Coordinates and vehicle identity
 
@@ -65,6 +67,8 @@ All relative mission waypoints use one captured starting position. Earlier waypo
 | `vehicle_id` | Select a JSON fleet assignment | `uav_1`, or the namespace with slashes replaced by underscores |
 | `px4_topic_prefix` | Select PX4 DDS topics | `/fmu` |
 | `px4_system_id` | Address the flight controller and match MAVLink discovery | `1` |
+| `enable_flight_commands` | Enable public and internal flight admission | `false` |
+| `flight_capability_profile` | Select available flight operations | `native` |
 | `mission_connection_url` | Connect the mission protocol client | `udpin://0.0.0.0:14540` |
 
 These settings are independent. A ROS namespace configures neither the PX4 DDS namespace nor a MAVLink destination. Multiple vehicles require matching identities and separate mission endpoints. The [JSON flow](JSON-FLIGHT-PLANS.md) explains relative, shared-origin, and geographic assignments.

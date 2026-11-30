@@ -119,10 +119,12 @@ struct Px4Adapter::Implementation
   : timeout(configured_timeout), slow_timeout(std::max(timeout, Timeout(slow_stream_timeout))),
     system_id(configured_system_id)
   {
+    // A reconnecting PX4 reader must never receive a retained control target.
+    const rclcpp::QoS setpoint_qos = rclcpp::QoS(rclcpp::KeepLast(1)).best_effort().durability_volatile();
     offboard_mode_publisher = node.create_publisher<px4_msgs::msg::OffboardControlMode>(
-      prefix + "/in/offboard_control_mode", px4_stream_qos());
+      prefix + "/in/offboard_control_mode", setpoint_qos);
     setpoint_publisher = node.create_publisher<px4_msgs::msg::TrajectorySetpoint>(
-      prefix + "/in/trajectory_setpoint", px4_stream_qos());
+      prefix + "/in/trajectory_setpoint", setpoint_qos);
     command_publisher = node.create_publisher<px4_msgs::msg::VehicleCommand>(
       prefix + "/in/vehicle_command", px4_command_qos());
 

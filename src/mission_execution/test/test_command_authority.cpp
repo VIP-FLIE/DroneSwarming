@@ -115,6 +115,8 @@ protected:
     rclcpp::NodeOptions options;
     options.arguments({"--ros-args", "-r", "__ns:=" + test_namespace});
     options.parameter_overrides({
+      rclcpp::Parameter("enable_flight_commands", true),
+      rclcpp::Parameter("flight_capability_profile", "offboard_simulation"),
       rclcpp::Parameter("telemetry_timeout_sec", 0.3),
       rclcpp::Parameter("starting_position_timeout_sec", 0.5),
       rclcpp::Parameter("action_server_timeout_sec", 0.5)});

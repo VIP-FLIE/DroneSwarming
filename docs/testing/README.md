@@ -10,7 +10,7 @@ command runs one case and records its telemetry, action results, and assertions.
 simulation session runs Gazebo, PX4, the XRCE-DDS Agent, and the application. QGroundControl runs
 on the host.
 
-FT-01 executes an uploaded PX4 mission and requires the MAVLink link on UDP 14540 and a valid global reference. Other cases retain standalone Offboard operations. See [onboard missions](../architecture/PX4-ONBOARD-MISSIONS.md) for setup and cancellation behavior.
+FT-01 executes an uploaded PX4 mission and requires the MAVLink link on UDP 14540 and a valid global reference. Other cases use experimental standalone Offboard operations under the opt-in `offboard_simulation` profile. The prototype retained hold expires after 2 seconds. Cases requiring longer post-action holds need local supervisor renewal. See [onboard missions](../architecture/PX4-ONBOARD-MISSIONS.md) for setup and cancellation behavior.
 
 ## Start the simulation
 
@@ -39,17 +39,17 @@ In pane 1, start PX4 SITL with Gazebo:
 Confirm that Gazebo shows the X500 and QGroundControl shows the vehicle with updating telemetry and passing PX4 preflight checks. In the application pane, launch the flight-enabled application:
 
 ```bash
-ros2 launch drone_bringup single_vehicle.launch.py enable_flight_commands:=true
+ros2 launch drone_bringup single_vehicle.launch.py enable_flight_commands:=true flight_capability_profile:=native
 ```
 
-The `vehicle_control` node must report that flight actions are enabled before a case starts.
+Use the native example for FT-01. For experimental standalone cases in isolated SITL, select `flight_capability_profile:=offboard_simulation`. Check the `vehicle_control` startup diagnostics for the effective profile and master switch.
 
 ## Run one flight
 
 From the sourced container shell in pane 3, run one case:
 
 ```bash
-./scripts/test-flights --case FT-00
+./scripts/test-flights --case FT-01
 ```
 
 The script uses `DRONE_RUN_ID` from the container shell. If `flight_test` is absent from the
@@ -60,11 +60,11 @@ and QGroundControl running after the flight.
 The full workspace build installs `flight_test`. The ROS command also runs one case:
 
 ```bash
-ros2 run flight_test flight_test_case --case FT-00
+ros2 run flight_test flight_test_case --case FT-01
 ```
 
 Both commands use `DRONE_RUN_DIR` supplied by `scripts/sim-shell` and create a new
-`flight-tests/FT-00-<UTC timestamp>-<suffix>/` directory for every invocation.
+`flight-tests/FT-01-<UTC timestamp>-<suffix>/` directory for every invocation.
 
 | Case | Flight sequence |
 | --- | --- |

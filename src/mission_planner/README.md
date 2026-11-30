@@ -1,6 +1,6 @@
 # mission_planner
 
-`mission_planner` compiles high-level JSON flight intent into bounded geographic destinations for one vehicle. It creates no flight-action clients. `mission_execution` accepts JSON through `mission_execution/execute_flight_plan`, captures fresh vehicle state, calls `mission_planner/plan_flight`, validates the response, and dispatches an uploaded takeoff/waypoint/landing route through `vehicle_control`. Circle plans retain a finite-orbit child after uploaded takeoff.
+`mission_planner` compiles high-level JSON flight intent into bounded geographic destinations for one vehicle. It creates no flight-action clients. `mission_execution` accepts JSON through `mission_execution/execute_flight_plan`, captures fresh vehicle state, calls `mission_planner/plan_flight`, validates the response, and dispatches an uploaded takeoff/waypoint/landing route through `vehicle_control`. Circle plans retain a finite-orbit child after uploaded takeoff and require the experimental `offboard_simulation` flight capability profile in controlled simulation.
 
 ## Submit a file
 

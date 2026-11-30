@@ -19,6 +19,7 @@ from ament_index_python.packages import get_package_prefix
 from geometry_msgs.msg import Point
 from px4_msgs.msg import (
     BatteryStatus,
+    OffboardControlMode,
     TrajectorySetpoint,
     VehicleCommand,
     VehicleCommandAck,
@@ -96,7 +97,7 @@ type FeedbackMessage = (
     | Takeoff.Impl.FeedbackMessage
 )
 type EventMessage = (
-    VehicleState | TrajectorySetpoint | VehicleCommand | Goal | Result | FeedbackMessage
+    VehicleState | OffboardControlMode | TrajectorySetpoint | VehicleCommand | Goal | Result | FeedbackMessage
 )
 type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
 POLL_INTERVAL_SEC = 0.01
@@ -179,7 +180,7 @@ def navigation_goal(east_m: float = 3.0, up_m: float = 3.0) -> NavigateTo.Goal:
     return NavigateTo.Goal(
         frame_id='local_enu',
         target_position=Point(x=east_m, y=0.0, z=up_m),
-        timeout_sec=1.5,
+        timeout_sec=4.0,
         position_tolerance_m=0.2,
     )
 
@@ -214,6 +215,7 @@ class Harness:
         self.clients: list[ActionClient] = []
         self.servers: list[ControlledAction] = []
         self.states: list[VehicleState] = []
+        self.heartbeats: list[OffboardControlMode] = []
         self.setpoints: list[TrajectorySetpoint] = []
         self.commands: list[VehicleCommand] = []
         self.stopping = threading.Event()
@@ -269,6 +271,8 @@ class Harness:
             'mission_execution',
             {
                 'vehicle_id': 'uav_1',
+                'enable_flight_commands': 'true',
+                'flight_capability_profile': 'offboard_simulation',
                 'telemetry_timeout_sec': '0.3',
                 'starting_position_timeout_sec': '0.5',
                 'action_server_timeout_sec': '0.5',
@@ -280,14 +284,20 @@ class Harness:
         return source
 
     def vehicle_control(
-        self, *, enabled: bool = True, use_sim_time: bool = False
+        self,
+        *,
+        enabled: bool = True,
+        use_sim_time: bool = False,
+        starts_in_offboard: bool = False,
+        capability_profile: str = 'offboard_simulation',
     ) -> Px4Source:
         """Enable commands only against synthetic PX4 inside the networkless container."""
-        source = Px4Source(self)
+        source = Px4Source(self, starts_in_offboard=starts_in_offboard)
         self.launch(
             'vehicle_control',
             {
                 'enable_flight_commands': str(enabled).lower(),
+                'flight_capability_profile': capability_profile if enabled else 'native',
                 'use_sim_time': str(use_sim_time).lower(),
                 'px4_topic_prefix': PX4_PREFIX,
                 'mission_connection_url': 'udpin://127.0.0.1:14683',
@@ -413,7 +423,7 @@ class StateSource:
 class Px4Source:
     """Inject PX4 topics and observe commands without PX4, Gazebo, or MAVLink peers."""
 
-    def __init__(self, harness: Harness) -> None:
+    def __init__(self, harness: Harness, *, starts_in_offboard: bool) -> None:
         """Create synthetic telemetry publishers and actual PX4-command observers."""
         self.harness = harness
         self.local = VehicleLocalPosition(
@@ -434,7 +444,11 @@ class Px4Source:
         )
         self.status = VehicleStatus(
             arming_state=VehicleStatus.ARMING_STATE_ARMED,
-            nav_state=VehicleStatus.NAVIGATION_STATE_OFFBOARD,
+            nav_state=(
+                VehicleStatus.NAVIGATION_STATE_OFFBOARD
+                if starts_in_offboard
+                else VehicleStatus.NAVIGATION_STATE_AUTO_LOITER
+            ),
             vehicle_type=VehicleStatus.VEHICLE_TYPE_ROTARY_WING,
         )
         self.land = VehicleLandDetected(landed=False)
@@ -449,6 +463,7 @@ class Px4Source:
         self.publish_global = True
         self.publish_battery = True
         self.acknowledge_commands = True
+        self.acknowledge_orbit = True
         self.acknowledgement_target = 255
         self.advance_timestamps = True
         qos = QoSProfile(
@@ -475,11 +490,23 @@ class Px4Source:
         self.acknowledgement_publisher = harness.node.create_publisher(
             VehicleCommandAck, f'{PX4_PREFIX}/out/vehicle_command_ack', qos
         )
+        setpoint_qos = QoSProfile(
+            depth=10,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        self.heartbeat_subscription = harness.node.create_subscription(
+            OffboardControlMode,
+            f'{PX4_PREFIX}/in/offboard_control_mode',
+            self.heartbeat,
+            setpoint_qos,
+            callback_group=harness.group,
+        )
         self.setpoint_subscription = harness.node.create_subscription(
             TrajectorySetpoint,
             f'{PX4_PREFIX}/in/trajectory_setpoint',
             self.setpoint,
-            qos,
+            setpoint_qos,
             callback_group=harness.group,
         )
         self.command_subscription = harness.node.create_subscription(
@@ -527,6 +554,12 @@ class Px4Source:
             if self.publish_battery:
                 self.battery_publisher.publish(self.battery)
 
+    def heartbeat(self, message: OffboardControlMode) -> None:
+        """Record actual heartbeat delivery independently of the position target."""
+        with self.harness.lock:
+            self.harness.heartbeats.append(copy.deepcopy(message))
+            self.harness.record('px4_heartbeat', message)
+
     def setpoint(self, message: TrajectorySetpoint) -> None:
         """Retain the actual float32 command emitted at the PX4 boundary."""
         with self.harness.lock:
@@ -544,7 +577,9 @@ class Px4Source:
         with self.harness.lock:
             self.harness.commands.append(copy.deepcopy(message))
             self.harness.record('px4_command', message)
-            if not self.acknowledge_commands:
+            if not self.acknowledge_commands or (
+                message.command == VehicleCommand.VEHICLE_CMD_DO_ORBIT and not self.acknowledge_orbit
+            ):
                 return
             self.acknowledgement_publisher.publish(
                 VehicleCommandAck(
@@ -566,6 +601,9 @@ class Px4Source:
                     if message.param1 == 1.0
                     else VehicleStatus.ARMING_STATE_DISARMED
                 )
+            elif message.command == VehicleCommand.VEHICLE_CMD_NAV_LAND:
+                self.status.nav_state = VehicleStatus.NAVIGATION_STATE_AUTO_LAND
+                self.land.landed = True
             elif message.command == VehicleCommand.VEHICLE_CMD_DO_ORBIT:
                 self.status.nav_state = VehicleStatus.NAVIGATION_STATE_ORBIT
 

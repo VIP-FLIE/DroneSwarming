@@ -336,6 +336,21 @@ std::chrono::steady_clock::time_point deadline_after(const double duration_sec)
 MissionExecutionNode::MissionExecutionNode(const rclcpp::NodeOptions & options)
 : Node("mission_execution", options)
 {
+  rcl_interfaces::msg::ParameterDescriptor startup_setting;
+  startup_setting.read_only = true;
+  startup_setting.description = "Master switch for public flight commands";
+  const bool enable_flight_commands =
+    declare_parameter<bool>("enable_flight_commands", false, startup_setting);
+  startup_setting.description = "Flight operations available when the master switch is enabled";
+  startup_setting.additional_constraints = "native or offboard_simulation";
+  const std::string capability_profile = declare_parameter<std::string>(
+    "flight_capability_profile", swarm_interfaces::native_flight_profile, startup_setting);
+  flight_capabilities_ = swarm_interfaces::FlightCapabilities::from_profile(
+    enable_flight_commands, capability_profile);
+  RCLCPP_INFO(
+    get_logger(), "Flight commands %s with profile %s",
+    flight_capabilities_.enabled ? "enabled" : "disabled", capability_profile.c_str());
+
   telemetry_timeout_sec_ = declare_parameter<double>("telemetry_timeout_sec", 1.0);
   starting_position_timeout_sec_ = declare_parameter<double>("starting_position_timeout_sec", 10.0);
   action_server_timeout_sec_ = declare_parameter<double>("action_server_timeout_sec", 10.0);
@@ -452,7 +467,7 @@ MissionExecutionNode::MissionExecutionNode(const rclcpp::NodeOptions & options)
         is_valid = is_valid && swarm_geometry::is_valid(
           swarm_geometry::from_message(goal->orbit_center_geographic));
       }
-      return reserve_command(is_valid) ?
+      return reserve_command(is_valid, false, goal->orbit_after_waypoints) ?
         rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE : rclcpp_action::GoalResponse::REJECT;
     },
     [](const std::shared_ptr<MissionHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
@@ -489,8 +504,16 @@ MissionExecutionNode::~MissionExecutionNode()
   }
 }
 
-bool MissionExecutionNode::reserve_command(const bool is_goal_valid, const bool is_landing)
+bool MissionExecutionNode::reserve_command(
+  const bool is_goal_valid, const bool is_landing, const bool requires_simulation_profile)
 {
+  if (!flight_capabilities_.allows(requires_simulation_profile)) {
+    RCLCPP_WARN(
+      get_logger(), "Rejecting command: %s",
+      flight_capabilities_.enabled ? "operation excluded by the flight capability profile" :
+      "flight commands are disabled");
+    return false;
+  }
   if (!is_goal_valid) {
     RCLCPP_WARN(get_logger(), "Rejecting command: goal fields are invalid");
     return false;
@@ -560,7 +583,7 @@ typename rclcpp_action::Server<ActionT>::SharedPtr MissionExecutionNode::create_
     this, name,
     [this, is_landing](const rclcpp_action::GoalUUID &,
     std::shared_ptr<const typename ActionT::Goal> goal) {
-      return reserve_command(is_valid_goal(*goal), is_landing) ?
+      return reserve_command(is_valid_goal(*goal), is_landing, !is_landing) ?
         rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE : rclcpp_action::GoalResponse::REJECT;
     },
     [is_landing](const std::shared_ptr<Handle>) {
@@ -808,6 +831,9 @@ void MissionExecutionNode::execute_flight_plan(
       is_valid = is_valid && is_bounded(offset, 0.0);
     }
     if (planned->orbit_after_waypoints) {
+      if (!flight_capabilities_.allows(true)) {
+        throw std::runtime_error("Orbit excluded by the flight capability profile");
+      }
       is_valid = is_valid && std::isfinite(planned->orbit_radius_m) &&
         planned->orbit_radius_m >= minimum_orbit_radius_m &&
         is_bounded(planned->orbit_center_geographic, static_cast<double>(planned->orbit_radius_m)) &&

@@ -193,6 +193,8 @@ class PlannerExecutionFlow(unittest.TestCase):
                         f'vehicle_id:=uav_{index}',
                         '-p',
                         'action_server_timeout_sec:=0.5',
+                        '-p',
+                        'enable_flight_commands:=true',
                     ],
                     stdout=self.logs,
                     stderr=subprocess.STDOUT,

@@ -35,7 +35,13 @@ class ExecutorFixture(WireCase):
         self.state = starting_state(airborne=airborne)
         if with_peer:
             self.peer = VehiclePeer(self)
-        self.launch('mission_execution', vehicle_id='uav_1', action_server_timeout_sec=1.0)
+        self.launch(
+            'mission_execution',
+            vehicle_id='uav_1',
+            action_server_timeout_sec=1.0,
+            enable_flight_commands=True,
+            flight_capability_profile='offboard_simulation',
+        )
         self.until(lambda: self.state_publisher.get_subscription_count() > 0, 12.0)
         self.pause()
 
