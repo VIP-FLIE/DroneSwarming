@@ -22,9 +22,25 @@ Vehicle lifecycle, goal rejection, and PX4 transition events use ROS logging. Re
 
 The PX4 topic prefix is the full path through `fmu` and is independent of the ROS namespace. For example, application namespace `/uav_1` with PX4 prefix `/uav_1/fmu` resolves app actions under `/uav_1` and PX4 topics under `/uav_1/fmu/in/...` and `/uav_1/fmu/out/...`.
 
-## Geographic planning telemetry
+## Telemetry streams and epochs
 
-`VehicleState` publishes the validity-gated latitude, longitude, and AMSL altitude of the local ENU origin. `local_frame_revision` changes when PX4's reference timestamp, reference values, global-reference validity flags, or XY/Z reset counters change. Position samples without a frame change retain the same revision. `VehicleState.global_position_valid` gates the current geographic estimate, derived from fresh local position and a valid geographic reference. Compiled mission destinations do not use the estimator origin; PX4-specific telemetry remains inside this package. Geographic destinations and distance feedback remain fixed across local revisions. Local navigation aborts into current-position hold on a frame reset. An orbit tail projects its geographic center at handoff and checks subsequent reference changes.
+The adapter subscribes with best-effort, transient-local QoS and receive depth 1. Each snapshot uses one steady-clock time to evaluate age. The controller's `telemetry_timeout_sec` defaults to 1 second.
+
+| PX4 topic under `px4_topic_prefix` | Validity | Receive expiry |
+| --- | --- | --- |
+| `out/vehicle_status_v1` | Arm, mode, failsafe, and vehicle type | `telemetry_timeout_sec` |
+| `out/vehicle_local_position_v1` | ENU position, ENU velocity, yaw, and geographic reference, evaluated separately | `telemetry_timeout_sec` |
+| `out/vehicle_global_position` | Fused WGS84/AMSL position and uncertainty | `telemetry_timeout_sec` |
+| `out/vehicle_land_detected` | Touchdown | Greater of 2 seconds and `telemetry_timeout_sec` |
+| `out/battery_status_v1` | Connected battery with finite remaining fraction | Greater of 2 seconds and `telemetry_timeout_sec` |
+
+The land detector republishes unchanged state once per second. Geographic admission requires PX4 latitude/longitude and AMSL validity, finite in-range coordinates, and finite nonnegative horizontal and vertical uncertainties. PX4 dead-reckoning status invalidates the geographic estimate. Site-specific uncertainty cutoffs require qualified measurements. The geographic origin used to project local commands has its own validity.
+
+The adapter rejects duplicate or older source and estimator sample times. The DDS source timestamp and time-synchronized PX4 publications are checked against local system time to reject expired data. The adapter checks differences in source time against local steady elapsed time. ROS time is used for the state publication stamp. Local expiry and application waits use steady time.
+
+A stream begins after two fresh advancing observations from one publisher, received at least 5 milliseconds apart. After startup, a status publisher change, a status clock discontinuity, or expiry of status, local position, and geographic streams together requires a new status baseline. A lone old status packet cannot advance the epoch. During re-baselining the streams are unknown. Confirming the replacement status baseline increments the process-local epoch, clears dependent observations, and requires advancing samples from each stream again.
+
+The first local observation in each epoch advances both local and heading revisions. Within an epoch the local revision advances when PX4's reference timestamp, reference values, global-reference flags, or XY/Z reset counters change. A heading reset increments its own revision. Navigation and trajectories monitor the captured epoch and local revision. Operations that command yaw also check its revision. Native missions monitor fresh status and the fused geographic estimate in the upload epoch. A local-frame change leaves uploaded WGS84/AMSL destinations fixed. Touchdown confirmation uses the independent land detector.
 
 ## Uploaded missions
 
@@ -39,5 +55,3 @@ Native Hold requires global position and follows PX4's configured Hold altitude 
 See the [onboard mission guide](../../docs/architecture/PX4-ONBOARD-MISSIONS.md) for native waypoint acceptance, retained code, operating constraints, and validation evidence.
 
 `NavigateTo` accepts internal `wgs84` or `local_enu` goals. Public relative commands resolve in mission execution. Geographic navigation projects at this package boundary and is limited to 1,000 horizontal meters and 120 meters of height change from the current position. See the [coordinate guide](../../docs/architecture/COORDINATES.md).
-
-Land detection freshness uses at least 2 seconds to cover PX4's once-per-second unchanged-state publication. Position and status freshness retain the configured `telemetry_timeout_sec`, default 1 second. A stale land detector still prevents touchdown confirmation.
