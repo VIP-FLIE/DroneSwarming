@@ -43,8 +43,9 @@ Run the native square mission with real PX4 and Gazebo in a private, networkless
 ```
 
 The headless tier uses 4 CPUs, up to 5 GiB of memory, Gazebo software rendering, and a loopback
-MAVLink ground-station heartbeat. It enables the `native` flight capability profile inside the
-simulator. PX4 uses its normal arming checks and failsafes. The tier captures application and
+MAVLink ground-station heartbeat. The default FT-01 case uses the `native` flight capability profile.
+Select an experimental case with `./scripts/test-workspace sitl --case FT-00`. Cases FT-00 and FT-02
+through FT-07 use `offboard_simulation`. PX4 uses its normal arming checks and failsafes. The tier captures application and
 simulator logs, a targeted `/vehicle_state` rosbag2 recording, action results, and PX4 ULogs under
 `run-logs/sitl-test-<timestamp>-<suffix>/`. The package, synthetic, and headless tiers use separate
 containers. Hardware qualification requires the evidence in the [readiness review](SINGLE-DRONE-READINESS.md).

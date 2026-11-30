@@ -9,6 +9,20 @@ if [[ ! -d /artifacts || "${ROS_DOMAIN_ID:-}" != 41 ]]; then
     printf 'Headless flight tests require the isolated test mount and ROS domain 41.\n' >&2
     exit 2
 fi
+case_id="${1:-FT-01}"
+if (($# > 1)) || [[ ! "$case_id" =~ ^FT-0[0-7]$ ]]; then
+    printf 'Expected one case from FT-00 through FT-07.\n' >&2
+    exit 2
+fi
+profile=offboard_simulation
+if [[ "$case_id" == FT-01 ]]; then
+    profile=native
+fi
+application_arguments=(enable_flight_commands:=true "flight_capability_profile:=$profile")
+if [[ "$profile" == offboard_simulation ]]; then
+    supervisor_directory="$(mktemp -d /tmp/drone-headless-supervisor.XXXXXX)"
+    application_arguments+=("local_supervisor_socket:=$supervisor_directory/lease.sock")
+fi
 
 test_workspace="$(pwd)"
 px4_root=/opt/PX4-Autopilot
@@ -91,10 +105,9 @@ trap 'exit 143' TERM
 start agent "$test_workspace/scripts/xrce-agent"
 start gcs-heartbeat python3 "$test_workspace/tests/gcs_heartbeat.py"
 start px4 "$test_workspace/scripts/px4-sitl" --daemon
-start application ros2 launch drone_bringup single_vehicle.launch.py \
-    enable_flight_commands:=true flight_capability_profile:=native
+start application ros2 launch drone_bringup single_vehicle.launch.py "${application_arguments[@]}"
 start telemetry ros2 bag record -o "$DRONE_RUN_DIR/vehicle-state-bag" --topics /vehicle_state
 
-printf 'Headless FT-01 run: %s\n' "$DRONE_RUN_ID"
-timeout --signal=TERM --kill-after=10s 270s "$test_workspace/scripts/test-flights" --case FT-01 \
+printf 'Headless %s run: %s\n' "$case_id" "$DRONE_RUN_ID"
+timeout --signal=TERM --kill-after=10s 270s "$test_workspace/scripts/test-flights" --case "$case_id" \
     2>&1 | tee "$DRONE_RUN_DIR/console/mission.log"
