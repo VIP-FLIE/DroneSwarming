@@ -91,7 +91,10 @@ container with only the loopback interface.
 | --- | --- |
 | RECOVERY-01, `20261130T231414Z` | PX4 stayed in Mission after the application stopped. Independent Hold settled with 0.258 m maximum horizontal drift over 3 s. After DDS discovery removed the killed process, startup with flight commands disabled rejected a fresh ROS Land goal and preserved Hold. Independent MAVLink Land ended in disarm. Maximum distance from the start was 14.202 m. |
 | RECOVERY-02, `20261130T231209Z` | Terminating the XRCE agent invalidated application PX4 status after 0.670 s. PX4 stayed in Mission until independent Hold. Maximum Hold drift was 0.178 m over 3 s. MAVLink Land ended in disarm. Maximum distance from the start was 17.032 m. |
-| RECOVERY-03, `20261130T231310Z` | Terminating the application and withdrawing ground-station heartbeats activated the data-link failsafe. PX4 entered Hold before Land. MAVLink reported armed Land with the failsafe active after 13.029 s and ground detection and disarm after 26.064 s. The ULog confirmed ground-station loss and failsafe activation. Maximum distance from the start was 36.090 m. |
+| RECOVERY-03, `20261130T231310Z` | Terminating the application and withdrawing ground-station heartbeats activated the data-link failsafe. PX4 entered Hold before Land. MAVLink reported armed Land with the failsafe active after 13.029 s and ground detection and disarm after 26.064 s. The ULog confirmed ground-station loss and failsafe activation. Maximum distance from the start was 36.090 m. A repeat, `20261130T232054Z`, passed the automated ULog assertion. |
+| RECOVERY-04, `20261130T231840Z` | The accelerated battery reached the critical warning in armed Mission. The ULog recorded armed failsafe Land 5.016 PX4 seconds after the warning. Independent telemetry confirmed ground detection and disarm. Maximum distance from the start was 43.511 m. |
+| RECOVERY-05, `20261130T231950Z` | PX4 accepted and read back the 22 m horizontal fence in airborne Mission. The ULog recorded a fence breach, then armed failsafe Land 5.016 PX4 seconds later. Independent telemetry confirmed ground detection and disarm. Maximum distance from the start was 31.352 m. |
+| RECOVERY-06, `20261130T232109Z` | PX4 detected loss of the simulated MAVLink manual control input while ground-station heartbeats continued. The ULog recorded armed failsafe Land 5.016 PX4 seconds after manual-control loss. Independent telemetry confirmed ground detection and disarm. Maximum distance from the start was 4.244 m. |
 
 RECOVERY-03 read back `COM_DL_LOSS_T=5`, `NAV_DLL_ACT=3`, `COM_FAIL_ACT_T=5`, and
 `COM_DISARM_LAND=2`. Those values and the 75 m test containment radius apply to isolated
@@ -99,9 +102,9 @@ simulation. The timed observations use the harness monotonic clock. The evidence
 restart attempt that timed out while the old DDS endpoint was still discoverable.
 
 Run commands and simulation limits are in [PX4 recovery scenarios](../testing/README.md#px4-recovery-scenarios).
-Raw evidence is under `run-logs/qualification/plan-09-recovery-87db385/`. Actual RC and position
-loss, battery and fence interactions, commissioned link behavior, and physical recovery areas require
-separate evidence. The local Docker cache did not contain the pinned ARM64 base. The host is amd64
+Raw evidence is under `run-logs/qualification/plan-09-recovery-87db385/`. Open checks include
+Gazebo position-loss injection, simultaneous failsafes, physical RC, commissioned link behavior,
+and verification of the physical recovery areas. The local Docker cache did not contain the pinned ARM64 base. The host is amd64
 with QEMU AArch64 8.2.2 available.
 
 ## Acceptance tests

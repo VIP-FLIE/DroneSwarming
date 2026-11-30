@@ -76,8 +76,16 @@ filesystem and log directory. These are gaps in real PX4 isolation coverage.
   topic prefixes in ROS domain 80. The container used `--network none`, private IPC, Fast DDS and
   `ROS_LOCALHOST_ONLY=1`. The image ID, source hashes, and raw logs are in the campaign artifact
   directory `artifacts-plan-10/`.
-- Real controller identity checks, multi-instance SITL, operator and peer permissions, independent
-  session rebind verification, and Linux, Mac and Pi network qualification remain open.
+- The commissioned profile requires fresh DDS status from the expected system and component and a
+  single live MAVSDK autopilot with the same system ID. It rejects flight requests at both admission
+  boundaries when the identity is unavailable. A competing DDS status publisher latches a conflict.
+- The networkless amd64 package run in `artifacts-plan-10-identity/` reported 132 tests with zero
+  errors, failures, or skips across the five selected packages. The dual PX4 run
+  `runs/20261130T231836Z` passed duplicate instance lock rejection, crossed DDS and MAVLink
+  rejection, each individual route, and concurrent routes after a fresh simulator start. It
+  recorded independent arming and command targets and four nonempty ULogs.
+- Physical controller binding, deployed agent permissions, independent peer rebind, asymmetric
+  reachability and reconnect on the intended network, Pi workload, and Mac parity remain open.
 
 ## Acceptance tests
 

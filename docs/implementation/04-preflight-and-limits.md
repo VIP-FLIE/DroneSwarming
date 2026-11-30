@@ -98,3 +98,18 @@ before publishing a paired Offboard heartbeat and position setpoint. Omitted yaw
 field sentinel. A supplied non-finite yaw rejects the setpoint. Native Orbit checks the geographic
 center, float32 AMSL representation, radius and speed before encoding. Radius rounding to zero
 rejects the command.
+
+## Normal mission deadline
+
+The startup-only `maximum_mission_duration_sec` accepts positive finite limits up to 3600 seconds,
+the simulation default. Native route time includes the effective waypoint timeout and native stage
+overhead. The executor validates the sum with preparation, optional orbit and landing, and physical
+handoffs before sending a native child. It carries a single steady-clock deadline from preparation
+through the final handoff and also applies each stage's shorter limit. Cancellation and shutdown
+retain separate bounded budgets. A flight profile uses a site allowance supported by the measured
+launch, flight, landing and reserve in 09.
+
+At clean `9978f39`, the scoped package verdict and all five focused synthetic cases passed.
+The composed-duration case rejected a valid native prefix and valid orbit and landing tail before
+any child at both public entry points. Actual native FT-01 passed, including all four waypoint
+visits and disarm. Evidence is under `run-logs/qualification/mission-deadlines-9978f39/`.

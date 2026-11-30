@@ -11,7 +11,7 @@ if [[ ! -d /artifacts || "${ROS_DOMAIN_ID:-}" != 41 ]]; then
 fi
 case_id="${1:-FT-01}"
 command_transport="${2:-topic}"
-if (($# > 2)) || [[ ! "$case_id" =~ ^(FT-0[0-7]|RECOVERY-0[1-3])$ ||
+if (($# > 2)) || [[ ! "$case_id" =~ ^(FT-0[0-7]|RECOVERY-0[1-6])$ ||
     ! "$command_transport" =~ ^(topic|service)$ ||
     ( "$case_id" == RECOVERY-* && "$command_transport" != topic ) ]]; then
     printf 'Expected one flight or recovery case and an optional PX4 command transport.\n' >&2
@@ -100,6 +100,11 @@ stop() {
             result=2
         fi
     fi
+    if ((result == 0)) && [[ "$case_id" =~ ^RECOVERY-0[3-6]$ ]] &&
+        ! python3 "$test_workspace/tests/sitl_recovery_ulog.py" "$case_id" "$DRONE_RUN_DIR/px4/log" \
+            > "$DRONE_RUN_DIR/console/firmware-failsafe.json" 2> "$DRONE_RUN_DIR/console/firmware-failsafe.stderr"; then
+        result=2
+    fi
     printf '%s\n' "$result" > "$DRONE_RUN_DIR/qualification.status"
     exit "$result"
 }
@@ -109,9 +114,12 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if [[ "$case_id" == RECOVERY-* ]]; then
-    if [[ "$case_id" == RECOVERY-03 ]]; then
-        export PX4_PARAM_COM_DL_LOSS_T=5 PX4_PARAM_NAV_DLL_ACT=3
-    fi
+    case "$case_id" in
+        RECOVERY-03) export PX4_PARAM_COM_DL_LOSS_T=5 PX4_PARAM_NAV_DLL_ACT=3 ;;
+        RECOVERY-04) export PX4_PARAM_SIM_BAT_DRAIN=34 PX4_PARAM_SIM_BAT_MIN_PCT=0 PX4_PARAM_COM_LOW_BAT_ACT=2 ;;
+        RECOVERY-05) export PX4_PARAM_GF_ACTION=5 PX4_PARAM_GF_MAX_HOR_DIST=0 ;;
+        RECOVERY-06) export PX4_PARAM_COM_RC_IN_MODE=1 PX4_PARAM_COM_RCL_EXCEPT=0 PX4_PARAM_NAV_RCL_ACT=3 ;;
+    esac
     start px4 "$test_workspace/scripts/px4-sitl" --daemon
     start telemetry ros2 bag record -o "$DRONE_RUN_DIR/vehicle-state-bag" --topics /vehicle_state
     printf 'Headless %s run: %s\n' "$case_id" "$DRONE_RUN_ID"

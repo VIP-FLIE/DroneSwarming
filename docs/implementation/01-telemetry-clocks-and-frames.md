@@ -173,9 +173,17 @@ position could not establish readiness. Five runs passed on the pinned Fast DDS 
 source `85ab05d`. An advancing local stream restored readiness in each run.
 Evidence is under `run-logs/qualification/queued-position-85ab05d/`.
 
+### Retained hold reset evidence
+
+At `c9cd3a2`, a simulated look-at action produced finite PX4 yaw targets during motion and
+released yaw on entering the retained position-only hold. A heading reset advanced the heading
+revision while position hold continued with yaw unset. A later combined XY/Z reset advanced
+the frame revision, withdrew position targets and Offboard heartbeats, and emitted no recovery
+mode command. The same isolated run passed the active frame-reset, lease expiry, delayed position
+and native geographic route regressions.
+Evidence is under `run-logs/qualification/frame-and-orbit-c9cd3a2/`.
+
 ### Outstanding checks
 
-- Qualify withdrawal of retained local position and yaw targets with Plan 02 and verify coordinated
-  active-child recovery with Plan 06.
 - Run the native Mac simulation, Pi arm64 validation, and supervised props-off link and estimator checks
   before selecting deployed uncertainty limits. [Flight-enabled Linux SITL](05-native-mission-lifecycle.md#flight-enabled-sitl-baseline)

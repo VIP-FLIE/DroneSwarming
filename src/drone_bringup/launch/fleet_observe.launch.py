@@ -23,6 +23,13 @@ from drone_bringup.fleet_manifest import load_fleet_manifest
 def _include_aircraft(context: LaunchContext) -> list[GroupAction]:
     """Validate every aircraft before including any of the child launches."""
     manifest = load_fleet_manifest(Path(LaunchConfiguration('manifest').perform(context)))
+    enable_sitl_flight = LaunchConfiguration('enable_sitl_flight_commands').perform(context)
+    if enable_sitl_flight == 'true' and (
+        not Path('/.dockerenv').is_file()
+        or {interface.name for interface in Path('/sys/class/net').iterdir()} != {'lo'}
+    ):
+        message = 'fleet flight commands require the networkless Docker SITL harness'
+        raise RuntimeError(message)
     child_launch = str(Path(__file__).with_name('single_vehicle.launch.py'))
     boot_ids = {identity.vehicle_id: uuid4().hex for identity in manifest}
     return [
@@ -30,7 +37,9 @@ def _include_aircraft(context: LaunchContext) -> list[GroupAction]:
             [
                 IncludeLaunchDescription(
                     PythonLaunchDescriptionSource(child_launch),
-                    launch_arguments=identity.launch_arguments().items(),
+                    launch_arguments=identity.launch_arguments(
+                        enable_flight_commands=enable_sitl_flight == 'true'
+                    ).items(),
                 ),
                 Node(
                     package='swarm_coordination',
@@ -68,6 +77,12 @@ def generate_launch_description() -> LaunchDescription:
         [
             DeclareLaunchArgument(
                 'manifest', default_value=str(example_path), description='Version 1 fleet JSON'
+            ),
+            DeclareLaunchArgument(
+                'enable_sitl_flight_commands',
+                default_value='false',
+                choices=['false', 'true'],
+                description='Enable native flight commands in the networkless Docker SITL harness',
             ),
             SetEnvironmentVariable('ROS_AUTOMATIC_DISCOVERY_RANGE', 'LOCALHOST'),
             SetEnvironmentVariable('ROS_STATIC_PEERS', ''),

@@ -49,6 +49,21 @@ PARAMETERS = (
 )
 
 
+FENCE_RADIUS_M = 22.0
+MANUAL_CONTROL_PERIOD_SEC = 0.1
+MANUAL_CONTROL_NEUTRAL_THROTTLE = 500
+SIMULATED_PARAMETERS = {
+    'RECOVERY-03': {'COM_DL_LOSS_T': 5, 'NAV_DLL_ACT': 3},
+    'RECOVERY-04': {
+        'SIM_BAT_DRAIN': 34.0,
+        'SIM_BAT_MIN_PCT': 0.0,
+        'COM_LOW_BAT_ACT': 2,
+    },
+    'RECOVERY-05': {'GF_ACTION': 5, 'GF_MAX_HOR_DIST': 0.0},
+    'RECOVERY-06': {'COM_RC_IN_MODE': 1, 'COM_RCL_EXCEPT': 0, 'NAV_RCL_ACT': 3},
+}
+
+
 @dataclass(frozen=True)
 class Position:
     """PX4 local position and horizontal speed."""
@@ -102,12 +117,19 @@ class RecoveryRun:
     """Own scenario stimuli and capture the independent PX4 observations."""
 
     def __init__(
-        self, node: Node, link: mavutil.mavfile, events: TextIO, directory: Path
+        self,
+        node: Node,
+        link: mavutil.mavfile,
+        events: TextIO,
+        directory: Path,
+        case_id: str,
     ) -> None:
         self.node = node
         self.link = link
         self.events = events
         self.directory = directory
+        self.simulated_parameters = SIMULATED_PARAMETERS.get(case_id, {})
+        self.parameter_names = (*PARAMETERS, *self.simulated_parameters)
         self.latest_state: VehicleState | None = None
         self.node.create_subscription(
             VehicleState, '/vehicle_state', self.receive_state, 10
@@ -125,6 +147,8 @@ class RecoveryRun:
         self.maximum_distance_m = 0.0
         self.send_ground_heartbeat = True
         self.next_heartbeat_sec = 0.0
+        self.send_manual_control = case_id == 'RECOVERY-06'
+        self.next_manual_control_sec = 0.0
 
     def receive_state(self, message: VehicleState) -> None:
         """Retain the latest application state for readiness and link invalidation."""
@@ -149,6 +173,11 @@ class RecoveryRun:
                 mavutil.mavlink.MAV_STATE_ACTIVE,
             )
             self.next_heartbeat_sec = now_sec + 0.25
+        if self.send_manual_control and now_sec >= self.next_manual_control_sec:
+            self.link.mav.manual_control_send(
+                PX4_SYSTEM_ID, 0, 0, MANUAL_CONTROL_NEUTRAL_THROTTLE, 0, 0
+            )
+            self.next_manual_control_sec = now_sec + MANUAL_CONTROL_PERIOD_SEC
         while (message := self.link.recv_match(blocking=False)) is not None:
             if (message.get_srcSystem(), message.get_srcComponent()) != (
                 PX4_SYSTEM_ID,
@@ -201,7 +230,7 @@ class RecoveryRun:
                         horizontal_speed_mps=self.position.speed_mps,
                     )
                 case 'PARAM_VALUE':
-                    if message.param_id in PARAMETERS:
+                    if message.param_id in self.parameter_names:
                         self.parameters[message.param_id] = decode_px4_parameter(
                             message.param_value, message.param_type
                         )
@@ -241,7 +270,7 @@ class RecoveryRun:
 
     def capture_parameters(self) -> None:
         """Read the effective value of each relevant firmware parameter."""
-        for name in PARAMETERS:
+        for name in self.parameter_names:
             deadline_sec = time.monotonic() + 5.0
             while name not in self.parameters and time.monotonic() < deadline_sec:
                 self.link.mav.param_request_read_send(
@@ -253,9 +282,28 @@ class RecoveryRun:
             if name not in self.parameters:
                 raise RuntimeError(f'PX4 did not return parameter {name}')
         (self.directory / 'px4-parameters.json').write_text(
-            json.dumps({name: self.parameters[name] for name in PARAMETERS}, indent=2)
+            json.dumps(
+                {name: self.parameters[name] for name in self.parameter_names}, indent=2
+            )
             + '\n'
         )
+
+    def set_fence(self) -> None:
+        """Introduce the simulated horizontal fence after PX4 accepts the original route."""
+        self.parameters.pop('GF_MAX_HOR_DIST')
+        self.link.mav.param_set_send(
+            PX4_SYSTEM_ID,
+            PX4_COMPONENT_ID,
+            b'GF_MAX_HOR_DIST',
+            FENCE_RADIUS_M,
+            mavutil.mavlink.MAV_PARAM_TYPE_REAL32,
+        )
+        self.wait(
+            lambda: self.parameters.get('GF_MAX_HOR_DIST') == FENCE_RADIUS_M,
+            5.0,
+            'PX4 readback of the simulated horizontal fence',
+        )
+        self.event('fence-configured', radius_m=FENCE_RADIUS_M)
 
     def activate_mission(self) -> None:
         """Admit a stored route and confirm the actual aircraft is armed and airborne."""
@@ -420,13 +468,11 @@ class RecoveryRun:
                 raise RuntimeError(
                     'effective MAVLink system ID disagrees with the simulated aircraft'
                 )
-            if case_id == 'RECOVERY-03' and (
-                self.parameters['NAV_DLL_ACT'] != 3
-                or self.parameters['COM_DL_LOSS_T'] != 5
-            ):
-                raise RuntimeError(
-                    'incorrect effective simulated data-link loss parameters'
-                )
+            for name, expected in self.simulated_parameters.items():
+                if self.parameters[name] != expected:
+                    raise RuntimeError(
+                        f'effective {name} is {self.parameters[name]}, expected {expected}'
+                    )
             self.activate_mission()
             fault_time_sec = time.monotonic()
             self.event('injected-fault', case=case_id)
@@ -444,11 +490,23 @@ class RecoveryRun:
                     10.0,
                     'application invalidates PX4 status after ROS transport loss',
                 )
-            else:
+            elif case_id == 'RECOVERY-03':
                 if stop(application, signal.SIGKILL) != -signal.SIGKILL:
                     raise RuntimeError('application exited before the fault')
                 self.send_ground_heartbeat = False
                 self.event('ground-station-heartbeat-disabled')
+                self.verify_landing(fault_time_sec, require_failsafe=True)
+                return
+            elif case_id == 'RECOVERY-04':
+                self.verify_landing(fault_time_sec, require_failsafe=True)
+                return
+            elif case_id == 'RECOVERY-05':
+                self.set_fence()
+                self.verify_landing(fault_time_sec, require_failsafe=True)
+                return
+            elif case_id == 'RECOVERY-06':
+                self.send_manual_control = False
+                self.event('manual-control-disabled')
                 self.verify_landing(fault_time_sec, require_failsafe=True)
                 return
 
@@ -500,7 +558,7 @@ def main() -> None:
     """Run a case only inside the isolated headless PX4 harness."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        'case_id', choices=('RECOVERY-01', 'RECOVERY-02', 'RECOVERY-03')
+        'case_id', choices=('RECOVERY-01', 'RECOVERY-02', *SIMULATED_PARAMETERS)
     )
     parser.add_argument('directory', type=Path)
     arguments = parser.parse_args()
@@ -520,7 +578,9 @@ def main() -> None:
     node = Node('sitl_recovery_observer')
     try:
         with (arguments.directory / 'independent-px4.jsonl').open('w') as events:
-            run = RecoveryRun(node, link, events, arguments.directory)
+            run = RecoveryRun(
+                node, link, events, arguments.directory, arguments.case_id
+            )
             try:
                 run.exercise(
                     arguments.case_id, (str(Path.cwd() / 'scripts/xrce-agent'),)

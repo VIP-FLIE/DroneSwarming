@@ -26,6 +26,9 @@ def generate_launch_description() -> LaunchDescription:
         'require_explicit_landing': ParameterValue(
             LaunchConfiguration('require_explicit_landing'), value_type=bool
         ),
+        'require_verified_px4_identity': ParameterValue(
+            LaunchConfiguration('require_verified_px4_identity'), value_type=bool
+        ),
         'local_supervisor_socket': ParameterValue(
             LaunchConfiguration('local_supervisor_socket'), value_type=str
         ),
@@ -84,6 +87,11 @@ def generate_launch_description() -> LaunchDescription:
             description='Require a fixed recovery position for stored waypoint missions',
         ),
         DeclareLaunchArgument(
+            'require_verified_px4_identity',
+            default_value='false',
+            description='Require matching PX4 DDS and MAVLink controller identities',
+        ),
+        DeclareLaunchArgument(
             'local_supervisor_socket',
             default_value='',
             description='Private local socket required by the enabled Offboard simulation profile',
@@ -108,6 +116,7 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument('action_server_timeout_sec', default_value='10.0'),
         DeclareLaunchArgument('child_result_timeout_sec', default_value='90.0'),
         DeclareLaunchArgument('default_waypoint_timeout_sec', default_value='30.0'),
+        DeclareLaunchArgument('maximum_mission_duration_sec', default_value='3600.0'),
     ]
 
     vehicle_control = Node(
@@ -206,6 +215,9 @@ def generate_launch_description() -> LaunchDescription:
                 ),
                 'default_waypoint_timeout_sec': ParameterValue(
                     LaunchConfiguration('default_waypoint_timeout_sec'), value_type=float
+                ),
+                'maximum_mission_duration_sec': ParameterValue(
+                    LaunchConfiguration('maximum_mission_duration_sec'), value_type=float
                 ),
             }
         ],

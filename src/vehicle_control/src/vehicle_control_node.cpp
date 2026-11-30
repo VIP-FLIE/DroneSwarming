@@ -264,6 +264,14 @@ VehicleControlNode::VehicleControlNode()
   startup_setting.additional_constraints.clear();
   startup_setting.description = "Require a fixed WGS84 and AMSL recovery destination on stored routes";
   require_explicit_landing_ = declare_parameter<bool>("require_explicit_landing", false, startup_setting);
+  startup_setting.description = "Require commissioned PX4 identity on both controller links";
+  startup_setting.additional_constraints = "Native flight capability profile only";
+  require_verified_px4_identity_ = declare_parameter<bool>(
+    "require_verified_px4_identity", false, startup_setting);
+  if (require_verified_px4_identity_ && flight_capabilities_.allows(true)) {
+    throw std::invalid_argument("Verified fleet identity requires native flight capabilities");
+  }
+  startup_setting.additional_constraints.clear();
   rcl_interfaces::msg::ParameterDescriptor fixed_setting;
   fixed_setting.read_only = true;
   const std::string topic_prefix =
@@ -337,14 +345,17 @@ VehicleControlNode::VehicleControlNode()
             "vehicle-control timeouts and default tolerance must be positive and finite");
   }
 
+  startup_setting.description = "Commissioned MAVLink mission endpoint";
   const std::string mission_connection_url = declare_parameter<std::string>(
-    "mission_connection_url", "udpin://0.0.0.0:14540", fixed_setting);
+    "mission_connection_url", "udpin://0.0.0.0:14540", startup_setting);
   if (flight_capabilities_.enabled) {
-    onboard_mission_ = std::make_unique<OnboardMission>(mission_connection_url, px4_system_id_);
+    onboard_mission_ = std::make_unique<OnboardMission>(
+      mission_connection_url, px4_system_id_, require_verified_px4_identity_);
   }
 
   px4_adapter_ = std::make_shared<Px4Adapter>(
     *this, topic_prefix, px4_system_id_, std::chrono::duration<double>(telemetry_timeout_sec_),
+    require_verified_px4_identity_,
     command_transport == "service" ? Px4CommandTransport::Service : Px4CommandTransport::Topic);
   state_publisher_ = create_publisher<swarm_interfaces::msg::VehicleState>("vehicle_state", 10);
   control_timer_ = create_wall_timer(
@@ -764,7 +775,14 @@ bool VehicleControlNode::has_fresh_control_telemetry(
   const VehicleTelemetry & telemetry, const bool require_land_state) const
 {
   return telemetry.position_valid && telemetry.status_valid &&
-         (!require_land_state || telemetry.land_state_valid);
+         (!require_land_state || telemetry.land_state_valid) &&
+         (!require_verified_px4_identity_ || has_verified_px4_identity(telemetry));
+}
+
+bool VehicleControlNode::has_verified_px4_identity(const VehicleTelemetry & telemetry) const
+{
+  return require_verified_px4_identity_ && telemetry.status_valid && onboard_mission_ &&
+         onboard_mission_->has_verified_mavlink_identity();
 }
 
 bool VehicleControlNode::has_fresh_position(const VehicleTelemetry & telemetry) const
@@ -1174,6 +1192,7 @@ void VehicleControlNode::publish_state()
     state.vertical_position_uncertainty_m = telemetry.vertical_position_uncertainty_m;
   }
   state.status_valid = telemetry.status_valid;
+  state.px4_identity_verified = has_verified_px4_identity(telemetry);
   state.armed = telemetry.armed;
   state.offboard = telemetry.offboard;
   state.holding = state.status_valid && telemetry.navigation_state ==

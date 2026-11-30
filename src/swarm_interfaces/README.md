@@ -1,5 +1,8 @@
 # swarm_interfaces
 
+`VehicleState.px4_identity_verified` reports fresh DDS and MAVLink controller identity evidence for
+the native fleet profile. A zero value represents unavailable evidence.
+
 ## Peer status
 
 `PeerStatus` carries the source aircraft and boot IDs, session sequence, verified observations,

@@ -1,6 +1,8 @@
 // Copyright 2026 DroneSwarming maintainers.
 #include "vehicle_control/onboard_mission.hpp"
 
+#include "vehicle_control/controller_identity.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -310,8 +312,10 @@ struct OnboardMission::RouteObservation
   bool has_started{false};
 };
 
-OnboardMission::OnboardMission(const std::string & connection_url, const std::uint8_t system_id)
-: system_id_(system_id)
+OnboardMission::OnboardMission(
+  const std::string & connection_url, const std::uint8_t system_id,
+  const bool require_unique_autopilot)
+: system_id_(system_id), require_unique_autopilot_(require_unique_autopilot)
 {
   sdk_.set_timeout_s(command_timeout_sec);
   if (sdk_.add_any_connection(connection_url) != mavsdk::ConnectionResult::Success) {
@@ -328,6 +332,9 @@ void OnboardMission::discover(const std::function<bool()> & is_cancelled)
 {
   const Clock::time_point deadline = Clock::now() + protocol_deadline;
   while (!is_cancelled() && Clock::now() < deadline) {
+    if (require_unique_autopilot_ && !has_verified_mavlink_identity()) {
+      throw std::runtime_error("Commissioned MAVLink connection lost its expected sole autopilot");
+    }
     if (system_ && system_->is_connected()) {
       return;
     }
@@ -357,6 +364,17 @@ float OnboardMission::read_takeoff_height(const std::function<bool()> & is_cance
     throw std::runtime_error("Cannot verify live PX4 MIS_TAKEOFF_ALT");
   }
   return height.second;
+}
+
+bool OnboardMission::has_verified_mavlink_identity() const
+{
+  std::vector<std::uint32_t> connected_system_ids;
+  for (const std::shared_ptr<mavsdk::System> & candidate : sdk_.systems()) {
+    if (candidate->has_autopilot() && candidate->is_connected()) {
+      connected_system_ids.push_back(candidate->get_system_id());
+    }
+  }
+  return has_expected_mavlink_autopilot(system_id_, connected_system_ids);
 }
 
 std::uint32_t OnboardMission::upload(const OnboardPlan & plan, const std::function<bool()> & is_cancelled)

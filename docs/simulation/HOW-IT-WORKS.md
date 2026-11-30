@@ -40,6 +40,30 @@ PX4 SITL starts ULog recording at boot through `SDLOG_MODE=2`. Hardware logs rem
 
 SITL runs the autopilot against simulated physics. It does not flash flight-controller firmware or reproduce Raspberry Pi resource limits, physical sensor errors, air-to-ground radio links, or real network delay and loss.
 
+## Fleet SITL
+
+Run the qualification from the repository root using the pinned project image on Linux.
+
+```bash
+scripts/test-workspace fleet-sitl
+```
+
+The runner uses a Docker container with networking disabled, private IPC, and ROS domain 42.
+Gazebo uses one `vip_windy` world with separate spawn points 50 m apart. PX4 sets the MAVLink
+system ID and XRCE key to the instance number plus one.
+
+| Aircraft | PX4 instance | DDS prefix | XRCE port | MAVLink mission port |
+| --- | --- | --- | --- | --- |
+| `/fleet_sim/alpha` | 1 | `/fleet_sim_px4/alpha/fmu` | 8888 | 14541 |
+| `/fleet_sim/bravo` | 2 | `/fleet_sim_px4/bravo/fmu` | 8889 | 14542 |
+
+`scripts/px4-sitl --daemon --instance N` selects the per-instance PX4 working directory and
+lock. `PX4_XRCE_AGENT_PORT` selects the agent port and defaults to 8888. Logs are under
+`run-logs/fleet-sitl-test-*/runs/<run-id>/`. The `console` directory contains per-scenario
+action and PX4 observations. `px4/instance-N/log` contains each controller's ULogs.
+The fleet runner verifies crossed-link rejection, separately commanded aircraft, and concurrent
+requests after a fresh controller start.
+
 The application provides no obstacle detection, collision avoidance, peer discovery, automatic search allocation, or peer-failure reassignment. The default world provides no building-contact or obstacle-clearance validation.
 
 Passing SITL does not establish hardware readiness. The [testing guide](../testing/README.md#coordinate-migration-validation) records completed checks and remaining limits. Land and confirm disarming before stopping the application; a stored PX4 mission can continue after ROS exits.

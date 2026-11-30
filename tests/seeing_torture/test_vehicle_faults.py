@@ -377,6 +377,43 @@ class VehicleFaults(unittest.TestCase):
         supervisor.renewal_paused.clear()
         self.assert_stream_stopped()
 
+    def test_retained_hold_releases_goal_yaw_and_revokes_reset_position(self) -> None:
+        """Keep only current-frame position under a previously verified Offboard hold."""
+        source = self.harness.vehicle_control()
+        client = self.harness.client(NavigateTo, 'vehicle_control/navigate_to')
+        goal = navigation_goal(east_m=0.0)
+        goal.look_at_target = True
+        goal.look_at_position = Point(y=1.0, z=3.0)
+        handle = self.harness.send(client, goal)
+        self.assertTrue(handle.accepted)
+        self.assertTrue(self.harness.result(handle).result.success)
+        self.assertTrue(any(math.isfinite(point.yaw) for point in self.harness.setpoints))
+
+        old_state = self.harness.states[-1]
+        with self.harness.lock:
+            source.local.heading += 0.3
+            source.local.heading_reset_counter += 1
+        wait_for(lambda: self.harness.states[-1].heading_revision > old_state.heading_revision)
+        first_new_setpoint = len(self.harness.setpoints)
+        minimum_retained_setpoints = 3
+        wait_for(lambda: len(self.harness.setpoints) >= first_new_setpoint + minimum_retained_setpoints)
+        retained = self.harness.states[-1]
+        self.assertEqual(retained.local_frame_revision, old_state.local_frame_revision)
+        self.assertTrue(retained.offboard)
+        self.assertTrue(
+            all(math.isnan(point.yaw) for point in self.harness.setpoints[first_new_setpoint:])
+        )
+
+        sent_before_reset = len(self.harness.commands)
+        with self.harness.lock:
+            source.local.y += 2.0
+            source.local.z -= 1.0
+            source.local.xy_reset_counter += 1
+            source.local.z_reset_counter += 1
+        wait_for(lambda: self.harness.states[-1].local_frame_revision > retained.local_frame_revision)
+        self.assert_stream_stopped()
+        self.assertEqual(len(self.harness.commands), sent_before_reset)
+
     def test_unclaimed_internal_goal_produces_no_output(self) -> None:
         """An unrelated ROS client cannot authorize a pending goal through actuation topics."""
         self.harness.vehicle_control()

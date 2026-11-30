@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-if (($# > 1)) || { (($# == 1)) && [[ "$1" != --daemon ]]; }; then
-    printf 'Usage: %s [--daemon]\n' "${0##*/}" >&2
+if (($# == 0)); then
+    mode=''
+    instance=''
+elif (($# == 1)) && [[ "$1" == --daemon ]]; then
+    mode="$1"
+    instance=''
+elif (($# == 3)) && [[ "$1" == --daemon && "$2" == --instance && "$3" =~ ^[1-9]$ ]]; then
+    mode="$1"
+    instance="$3"
+else
+    printf 'Usage: %s [--daemon [--instance 1..9]]\n' "${0##*/}" >&2
     exit 2
 fi
-mode="${1:-}"
 
 repository_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ ! -f /.dockerenv && ! -f /run/.containerenv && -z "${REMOTE_CONTAINERS:-}" ]]; then
@@ -25,15 +33,24 @@ fi
 
 px4_build_dir=/opt/PX4-Autopilot/build/px4_sitl_default
 px4_rootfs="$px4_build_dir/rootfs"
+if [[ -n "$instance" ]]; then
+    px4_rootfs="$px4_build_dir/instance_$instance"
+    mkdir -p -- "$px4_rootfs"
+fi
 lock_file="$px4_rootfs/.drone-sitl.lock"
 exec flock -n -E 75 "$lock_file" bash -c '
 set -Eeuo pipefail
 run_id="$1"
 px4_rootfs="$2"
 mode="$3"
+instance="$4"
 px4_build_dir="$(dirname -- "$px4_rootfs")"
 run_directory="/workspace/run-logs/$run_id"
-run_log_directory="$run_directory/px4/log"
+px4_artifact_directory="$run_directory/px4"
+if [[ -n "$instance" ]]; then
+    px4_artifact_directory="$px4_artifact_directory/instance-$instance"
+fi
+run_log_directory="$px4_artifact_directory/log"
 # PX4 SITL uses rootfs/log; fs/microsd/log is the SD-card path used by other builds.
 px4_log_directories=(
     "$px4_rootfs/log"
@@ -41,12 +58,13 @@ px4_log_directories=(
 )
 
 mkdir -p -- "$run_log_directory"
+managed_log_root="$(readlink -f -- /workspace/run-logs)"
 for px4_log_directory in "${px4_log_directories[@]}"; do
     mkdir -p -- "$(dirname -- "$px4_log_directory")"
     if [[ -L "$px4_log_directory" ]]; then
         existing_target="$(readlink -f -- "$px4_log_directory" 2>/dev/null || true)"
         case "$existing_target" in
-            /workspace/run-logs/*)
+            "$managed_log_root"/*)
                 rm -f -- "$px4_log_directory"
                 ;;
             *)
@@ -70,11 +88,11 @@ for px4_log_directory in "${px4_log_directories[@]}"; do
                     archive_name='preexisting-fs-microsd-log'
                     ;;
             esac
-            archive_directory="$run_directory/px4/$archive_name"
+            archive_directory="$px4_artifact_directory/$archive_name"
             collision_suffix=0
             while [[ -e "$archive_directory" || -L "$archive_directory" ]]; do
                 collision_suffix=$((collision_suffix + 1))
-                archive_directory="$run_directory/px4/$archive_name-$collision_suffix"
+                archive_directory="$px4_artifact_directory/$archive_name-$collision_suffix"
             done
             if ! mv -- "$px4_log_directory" "$archive_directory"; then
                 printf "Could not archive existing PX4 logs from %s\n" \
@@ -102,7 +120,7 @@ if [[ -f "$project_world" ]]; then
             exit 1
         fi
     else
-        ln -s -- "$project_world" "$px4_world"
+        ln -s -- "$project_world" "$px4_world" || [[ "$px4_world" -ef "$project_world" ]]
     fi
 elif [[ ! -f "$px4_world" ]]; then
     printf "Gazebo world not found: %s\n" "$selected_world" >&2
@@ -137,7 +155,10 @@ export PX4_GZ_WORLD="$selected_world" PX4_GZ_MODELS="$px4_models"
 if [[ "$mode" == --daemon ]]; then
     cd "$px4_build_dir/src/modules/simulation/gz_bridge"
     export PX4_SIM_MODEL="gz_$px4_model" GZ_IP=127.0.0.1
+    if [[ -n "$instance" ]]; then
+        exec "$px4_build_dir/bin/px4" -d -i "$instance" -w "$px4_rootfs" "$px4_build_dir/etc"
+    fi
     exec "$px4_build_dir/bin/px4" -d
 fi
 exec make -C /opt/PX4-Autopilot px4_sitl "gz_$px4_model"
-' px4-sitl "$run_id" "$px4_rootfs" "$mode"
+' px4-sitl "$run_id" "$px4_rootfs" "$mode" "$instance"

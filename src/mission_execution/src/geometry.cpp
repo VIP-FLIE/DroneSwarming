@@ -313,6 +313,22 @@ MissionBudget mission_budget(
   return {effective_timeout_sec, total_sec};
 }
 
+double checked_mission_duration(
+  const std::initializer_list<double> stages_sec, const double maximum_sec)
+{
+  if (!std::isfinite(maximum_sec) || maximum_sec <= 0.0) {
+    throw std::invalid_argument("Maximum mission duration (s) must be finite and positive");
+  }
+  long double total_sec = 0.0L;
+  for (const double stage_sec : stages_sec) {
+    if (!(stage_sec >= 0.0 && stage_sec <= maximum_sec - total_sec)) {
+      throw std::invalid_argument("Normal mission stages exceed the maximum mission duration (s)");
+    }
+    total_sec += stage_sec;
+  }
+  return static_cast<double>(total_sec);
+}
+
 std::chrono::steady_clock::time_point checked_deadline(
   const std::chrono::steady_clock::time_point now, const double duration_sec,
   const double maximum_duration_sec)

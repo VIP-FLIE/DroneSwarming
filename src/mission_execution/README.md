@@ -1,5 +1,9 @@
 # mission_execution
 
+The native fleet profile sets `require_verified_px4_identity`. Public flight admission requires a
+fresh `VehicleState` with `px4_identity_verified=true`. Stored routes in the fleet profile also
+require a [fixed landing destination](../../docs/architecture/JSON-FLIGHT-PLANS.md).
+
 `mission_execution` is the sole application command authority for `vehicle_control`. Mission callers and the flight-test runner submit flight intent here. The node selects operations using fresh `VehicleState` and owns all application clients for vehicle-control actions. PX4 messages, DDS topics, and frame conversion remain inside `vehicle_control`.
 
 | Public endpoint | Action type | Behavior |
@@ -64,6 +68,12 @@ The startup-only `require_explicit_landing` parameter defaults to `false`. A fle
 Waypoint and JSON missions dispatch one internal `vehicle_control/fly_mission` action for native takeoff, waypoints, and optional landing. The route requires a valid global reference, a MAVLink connection, and a landed/disarmed start. The executor validates the complete resolved route before dispatch. It checks the takeoff climb, every waypoint, requested ROI, and orbit capability, sweep, and timing. The startup route limits default to 30 meters vertically and 100 meters horizontally from the captured start. Vehicle control independently limits native upload to 256 waypoints, 120 meters vertically, and 1,000 meters horizontally.
 
 Launch applies `max_orbit_radius_m`, `max_orbit_speed_mps`, and `max_orbit_center_distance_m` to the planner, executor, and controller. Their defaults are 20 meters, 3 meters per second, and 100 meters from the estimator origin. The executor checks that last bound again in the current estimator frame at the orbit handoff. A mission preflight error identifies the failing stage and bound.
+
+`maximum_mission_duration_sec` is a startup cap on normal mission stages. Its simulation default and
+hard ceiling are 3600 seconds. The executor sums preparation, native route, requested orbit and
+landing, and handoff allowances before native dispatch. One steady-clock deadline bounds preparation,
+planning, child dispatch, results and normal handoff observations. Cancellation and shutdown use
+their separately bounded recovery paths.
 
 Cancellation ends the ROS mission after vehicle control confirms native Hold, or disarming if still landed. It does not preserve a resumable ROS action. Explicit landing waits for this child result before dispatching Land. A failed hold confirmation aborts the parent. PX4 failsafes and externally selected flight modes retain control.
 

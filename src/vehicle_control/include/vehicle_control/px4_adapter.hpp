@@ -140,6 +140,7 @@ public:
   Px4Adapter(
     rclcpp::Node & node, std::string topic_prefix, std::uint8_t system_id,
     std::chrono::duration<double> telemetry_timeout = std::chrono::seconds(1),
+    bool require_verified_identity = false,
     Px4CommandTransport command_transport = Px4CommandTransport::Topic);
 
   /// Returns one synchronized snapshot with validity evaluated at a common monotonic instant.
