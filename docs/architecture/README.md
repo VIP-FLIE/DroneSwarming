@@ -46,12 +46,13 @@ Long-running operations execute on worker threads. ROS callbacks continue to pro
 
 ## Flight modes and execution
 
-The public and internal flight action servers default to disabled. Their startup-only `native` capability profile allows uploaded PX4 missions and native Land when enabled. The `offboard_simulation` profile adds experimental standalone takeoff, navigation, trajectory, and orbit for controlled simulation.
+The public and internal flight action servers default to disabled. Their startup-only `native` capability profile allows uploaded PX4 missions and native Land when enabled. A commissioned, nonzero `native_takeoff_altitude_m` adds standalone PX4 Takeoff with a terminal native Hold check. The `offboard_simulation` profile adds experimental standalone takeoff, navigation, trajectory, and orbit for controlled simulation.
 
 | Operation | Flight-controller behavior | Application work during execution |
 | --- | --- | --- |
 | Waypoint or JSON route | Stored PX4 mission with Takeoff, waypoints, and ordinary Land | Monitor progress and state; handle cancellation |
-| Standalone Takeoff or NavigateTo | Offboard position control | Publish setpoints and monitor completion |
+| Standalone Takeoff | Native PX4 Takeoff and Hold when commissioned, or Offboard in the simulation profile | Verify the configured relative height and terminal authority |
+| NavigateTo | Offboard position control in the simulation profile | Publish setpoints and monitor completion |
 | FollowTrajectory | Offboard timed position and optional yaw setpoints | Interpolate the requested schedule and check the final target |
 | OrbitPoint | Native PX4 `DO_ORBIT` | Count measured revolutions, check requested heading, and restore Offboard hold |
 | Standalone Land | Native PX4 Auto Land | Confirm touchdown, disarming, and Auto Loiter |
@@ -77,6 +78,7 @@ All relative mission waypoints use one captured starting position. Earlier waypo
 | `enable_flight_commands` | Enable public and internal flight admission | `false` |
 | `flight_capability_profile` | Select available flight operations | `native` |
 | `local_supervisor_socket` | Authenticate opt-in Offboard operation claims | Empty |
+| `native_takeoff_altitude_m` | Commission one native standalone takeoff height | `0.0`, disabled |
 | `mission_connection_url` | Connect the mission protocol client | `udpin://0.0.0.0:14540` |
 
 These settings are independent. A ROS namespace configures neither the PX4 DDS namespace nor a MAVLink destination. Multiple vehicles require matching identities and separate mission endpoints. The [JSON flow](JSON-FLIGHT-PLANS.md) explains relative, shared-origin, and geographic assignments.
@@ -87,7 +89,7 @@ The [fleet observation launch](../../src/drone_bringup/README.md#fleet-observati
 
 Single-vehicle waypoint execution and individual flight operations are implemented. JSON version 2 supports explicit per-vehicle assignments. Two-namespace ROS tests cover assignment selection with simulated action backends.
 
-[`swarm_coordination`](../../src/swarm_coordination/README.md) provides a receiver-local peer observation window tested with synthetic samples. Peer discovery and flight coordination require transport and runtime integration. Automatic allocation, collision avoidance, perception-driven flight, urgent-intent arbitration, ROS mission resume, and airborne route replacement are unimplemented. Multi-vehicle PX4 flight and physical hardware remain outside the completed validation.
+[`swarm_coordination`](../../src/swarm_coordination/README.md) validates synthetic fixed-sector reservations and applies receiver-local peer expiry. All phase volumes remain reserved across partition, session changes, and reported completion. Peer discovery and flight admission require transport and runtime integration. Automatic allocation, collision avoidance, perception-driven flight, urgent-intent arbitration, ROS mission resume, and airborne route replacement are unimplemented. Multi-vehicle PX4 flight and physical hardware remain outside the completed validation.
 
 ## Architecture diagram
 

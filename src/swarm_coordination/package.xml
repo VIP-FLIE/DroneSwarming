@@ -2,11 +2,12 @@
 <package format="3">
   <name>swarm_coordination</name>
   <version>0.1.0</version>
-  <description>Peer observation ordering and freshness for future distributed coordination.</description>
+  <description>Peer observation ordering and synthetic fixed-sector reservation checks.</description>
   <maintainer email="maintainer@example.com">DroneSwarming maintainers</maintainer>
   <license>BSD-3-Clause</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
   <buildtool_depend>ament_cmake_python</buildtool_depend>
+  <depend>swarm_geometry</depend>
   <depend>swarm_interfaces</depend>
   <export>
     <build_type>ament_cmake</build_type>

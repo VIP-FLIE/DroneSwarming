@@ -90,3 +90,11 @@ of at most 3600 seconds. These checks run before the executor reserves command a
 The pinned Linux amd64 build passed 37 executor package checks. The blind malformed-goal case passed,
 covering the previously admitted 121 m climb and the oversized orbit radius, speed, and timeout.
 Test artifacts are under `/tmp/droneswarming-public-bounds.fi4GlM/`.
+
+## PX4 numeric boundary
+
+The PX4 adapter checks signed timestamps, finite ENU coordinates and float32 position range
+before publishing a paired Offboard heartbeat and position setpoint. Omitted yaw uses PX4's unused
+field sentinel. A supplied non-finite yaw rejects the setpoint. Native Orbit checks the geographic
+center, float32 AMSL representation, radius and speed before encoding. Radius rounding to zero
+rejects the command.

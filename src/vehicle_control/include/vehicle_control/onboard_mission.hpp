@@ -56,7 +56,7 @@ bool matches_stored_mission(
 /// Reduces an ordered, sender-verified observation for one selected plan.
 MissionProgress advance_mission_progress(
   MissionProgress previous, const MissionCurrent & current,
-  std::uint32_t plan_id, std::uint16_t item_count);
+  std::uint32_t plan_id, std::uint16_t item_count, std::uint16_t final_position_index);
 
 /// Owns the MAVLink mission protocol; flight-mode commands remain in the PX4 adapter.
 class OnboardMission
@@ -66,6 +66,8 @@ public:
   OnboardMission(const std::string & connection_url, std::uint8_t system_id);
   /// Stops callbacks before destroying the SDK connection.
   ~OnboardMission();
+  /// Reads the current configured PX4 native takeoff height through MAVLink.
+  float read_takeoff_height(const std::function<bool()> & is_cancelled);
   /// Verifies targeted acceptance, readback, and first-item selection before arming.
   std::uint32_t upload(const OnboardPlan & plan, const std::function<bool()> & is_cancelled);
   /// Confirms that the verified plan still has item zero selected on the bound link.

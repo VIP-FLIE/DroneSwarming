@@ -148,6 +148,8 @@ private:
   void worker_loop();
   /// Runs takeoff through Offboard entry, arming, and reaching the target altitude.
   void execute_takeoff(const std::shared_ptr<TakeoffHandle> & goal_handle);
+  /// Selects native Takeoff and verifies the requested altitude at the native Hold handoff.
+  void execute_native_takeoff(const std::shared_ptr<TakeoffHandle> & goal_handle);
   /// Tracks navigation progress and holds position when navigation ends.
   void execute_navigation(const std::shared_ptr<NavigateHandle> & goal_handle);
   /// Interpolates timed ENU position and yaw setpoints while monitoring telemetry.
@@ -186,6 +188,7 @@ private:
   double takeoff_timeout_sec_{30.0};
   std::uint8_t px4_system_id_{1};
   Position reserved_start_position_{};
+  std::optional<GlobalPosition> reserved_native_takeoff_start_;
   GoalKind active_goal_{GoalKind::None};
   std::uint64_t active_operation_{0};
   std::uint64_t active_connection_epoch_{0};

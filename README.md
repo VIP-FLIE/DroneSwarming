@@ -16,12 +16,12 @@ Read [Contributing](CONTRIBUTING.md) for branch rules, coding standards, LLM use
 | [vehicle_control](src/vehicle_control/README.md) | PX4 adapter, state publication, frame conversion, and execution of internal vehicle operations. |
 | [mission_execution](src/mission_execution/README.md) | Sole application command authority. Admits intent, checks state, serializes operations, preempts for landing, and executes waypoint missions. |
 | [flight_test](src/flight_test/README.md) | Sends all flight-test intent through mission execution and records read-only vehicle telemetry. |
-| [swarm_coordination](src/swarm_coordination/README.md) | Empty scaffold for future peer health and task coordination. |
+| [swarm_coordination](src/swarm_coordination/README.md) | Synthetic fixed-sector reservation checks and receiver-local peer observations. |
 | [drone_bringup](src/drone_bringup/README.md) | Launches the application nodes with separate application namespace and PX4 topic-prefix settings. |
 
 PX4 retains low-level flight control, preflight checks, and failsafes. `vehicle_control` uploads waypoint routes through MAVLink and monitors PX4 Mission mode. Standalone takeoff, navigation, timed trajectories, and finite-orbit handoffs retain Offboard control. `mission_execution` uses ROS 2 actions and does not depend on PX4 messages.
 
-Callers use `/execute_waypoint_mission` or `/mission_execution/{takeoff,navigate_to,follow_trajectory,orbit_point,land}`. Only mission execution calls `/vehicle_control/<operation>`. An explicit `/mission_execution/land` request interrupts an active route and waits for child termination before landing. JSON file callers use `/mission_execution/execute_flight_plan`. The executor calls the planning-only service and executes its translated instructions. The [JSON schema guide](src/mission_planner/README.md) documents fleet assignments, relative coordinates, GPS/AMSL coordinates, and file submission. Swarm coordination and operator arbitration remain unimplemented. The supported drones use GPS/GNSS without vision or obstacle sensing.
+Callers use `/execute_waypoint_mission` or `/mission_execution/{takeoff,navigate_to,follow_trajectory,orbit_point,land}`. Only mission execution calls `/vehicle_control/<operation>`. An explicit `/mission_execution/land` request interrupts an active route and waits for child termination before landing. JSON file callers use `/mission_execution/execute_flight_plan`. The executor calls the planning-only service and executes its translated instructions. The [JSON schema guide](src/mission_planner/README.md) documents fleet assignments, relative coordinates, GPS/AMSL coordinates, and file submission. Swarm flight coordination and operator arbitration remain open. The supported drones use GPS/GNSS without vision or obstacle sensing.
 
 Position actions leave yaw uncontrolled unless the caller requests `NavigateTo.look_at_target`, `FollowTrajectory.control_yaw`, or `OrbitPoint.face_center`. `vehicle_control` checks yaw telemetry and target error for requested yaw control. PX4 receives an unspecified yaw setpoint for ordinary Offboard position commands.
 
@@ -149,7 +149,12 @@ Run `./scripts/xrce-agent`, `./scripts/px4-sitl`, and `./scripts/sim-shell` with
 
 ## Scope and verification
 
-`swarm_coordination` defines no peer discovery, allocation, failure detection, or flight behavior. Perception, collision avoidance, automatic fleet allocation, and payload operations are unimplemented. The [testing guide](docs/testing/README.md#coordinate-migration-validation) records current validation limits and unresolved SITL failures.
+The synthetic coordination checks validate preassigned reservations and preserve them through peer loss
+and rejoin. Peer discovery and flight admission require runtime integration.
+[Synthetic coordination](src/swarm_coordination/README.md#synthetic-fixed-sectors)
+
+Perception, collision avoidance, automatic fleet allocation, and payload operations are unimplemented.
+[Coordinate migration validation](docs/testing/README.md#coordinate-migration-validation)
 
 The v1.17 Offboard topic and timestamp behavior follows the [PX4 v1.17 ROS 2 Offboard example](https://docs.px4.io/v1.17/en/ros2/offboard_control). The PX4 DDS configuration is pinned to [PX4-Autopilot v1.17.0](https://github.com/PX4/PX4-Autopilot/blob/v1.17.0/src/modules/uxrce_dds_client/dds_topics.yaml). In the running v1.17 SITL graph, PX4 exposes versioned position, status, and battery topics with a `_v1` suffix. ROS package and action APIs target [ROS 2 Jazzy](https://docs.ros.org/en/jazzy/).
 

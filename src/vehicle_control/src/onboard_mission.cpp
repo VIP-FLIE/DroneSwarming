@@ -10,9 +10,11 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 #include <json/json.h>
 #include <mavsdk/mavlink_include.hpp>
+#include <mavsdk/plugins/param/param.hpp>
 
 namespace vehicle_control
 {
@@ -249,10 +251,12 @@ bool matches_stored_mission(
 
 MissionProgress advance_mission_progress(
   MissionProgress previous, const MissionCurrent & current,
-  const std::uint32_t plan_id, const std::uint16_t item_count)
+  const std::uint32_t plan_id, const std::uint16_t item_count,
+  const std::uint16_t final_position_index)
 {
   if (previous.phase == MissionProgressPhase::Uncertain || plan_id == 0U || item_count == 0U ||
-    current.plan_id != plan_id || current.total != item_count || current.sequence >= item_count ||
+    final_position_index >= item_count || current.plan_id != plan_id || current.total != item_count ||
+    current.sequence >= item_count ||
     current.sequence < previous.selected_item)
   {
     previous.phase = MissionProgressPhase::Uncertain;
@@ -267,7 +271,9 @@ MissionProgress advance_mission_progress(
     }
     return previous;
   }
-  if (current.state == MISSION_STATE_COMPLETE && current.sequence == item_count - 1U) {
+  if (current.state == MISSION_STATE_COMPLETE && current.sequence == item_count - 1U &&
+    previous.selected_item >= final_position_index)
+  {
     return {MissionProgressPhase::Complete, current.sequence};
   }
   if (previous.phase == MissionProgressPhase::Active && current.state == MISSION_STATE_ACTIVE) {
@@ -280,7 +286,8 @@ MissionProgress advance_mission_progress(
 /// Owns observations for one upload and its subsequent execution window.
 struct OnboardMission::RouteObservation
 {
-  explicit RouteObservation(const std::uint16_t count) : item_count(count) {}
+  RouteObservation(const std::uint16_t count, const std::uint16_t final_position)
+  : item_count(count), final_position_index(final_position) {}
 
   /// Requires current item zero and a fresh observation of the verified stored identity.
   bool is_ready(const Clock::time_point now) const
@@ -293,6 +300,7 @@ struct OnboardMission::RouteObservation
 
   std::mutex mutex;
   const std::uint16_t item_count;
+  const std::uint16_t final_position_index;
   std::uint32_t acknowledged_plan_id{0};
   std::uint32_t plan_id{0};
   std::optional<MissionCurrent> current;
@@ -338,6 +346,19 @@ void OnboardMission::discover(const std::function<bool()> & is_cancelled)
   throw std::runtime_error("Mission MAVLink discovery interrupted or timed out for configured system ID");
 }
 
+float OnboardMission::read_takeoff_height(const std::function<bool()> & is_cancelled)
+{
+  discover(is_cancelled);
+  const mavsdk::Param parameters(system_);
+  const std::pair<mavsdk::Param::Result, float> height = parameters.get_param_float("MIS_TAKEOFF_ALT");
+  if (is_cancelled() || !system_->is_connected() || height.first != mavsdk::Param::Result::Success ||
+    !std::isfinite(height.second) || height.second <= 0.0F)
+  {
+    throw std::runtime_error("Cannot verify live PX4 MIS_TAKEOFF_ALT");
+  }
+  return height.second;
+}
+
 std::uint32_t OnboardMission::upload(const OnboardPlan & plan, const std::function<bool()> & is_cancelled)
 {
   if (has_pending_transfer_ && has_pending_transfer_()) {
@@ -346,9 +367,16 @@ std::uint32_t OnboardMission::upload(const OnboardPlan & plan, const std::functi
   if (plan.items.empty() || plan.items.size() > std::numeric_limits<std::uint16_t>::max()) {
     throw std::invalid_argument("Mission transfer requires a nonempty bounded item list");
   }
+  const std::uint16_t item_count = static_cast<std::uint16_t>(plan.items.size());
+  const std::int32_t final_waypoint = plan.waypoint_indexes.empty() ? 0 : plan.waypoint_indexes.back();
+  if (final_waypoint < 0 || final_waypoint >= item_count) {
+    throw std::invalid_argument("Invalid final geographic waypoint index for mission upload");
+  }
+  const std::uint16_t final_position_index = plan.items.back().command == MAV_CMD_NAV_LAND ?
+    static_cast<std::uint16_t>(item_count - 1U) : static_cast<std::uint16_t>(final_waypoint);
   end_execution();
   discover(is_cancelled);
-  route_ = std::make_shared<RouteObservation>(static_cast<std::uint16_t>(plan.items.size()));
+  route_ = std::make_shared<RouteObservation>(item_count, final_position_index);
   const std::shared_ptr<RouteObservation> route = route_;
   connection_handle_ = system_->subscribe_is_connected([route](const bool is_connected) {
     if (!is_connected) {
@@ -401,7 +429,8 @@ std::uint32_t OnboardMission::upload(const OnboardPlan & plan, const std::functi
         route->is_uncertain = true;
       }
       if (route->has_started) {
-        route->progress = advance_mission_progress(route->progress, *current, route->plan_id, route->item_count);
+        route->progress = advance_mission_progress(
+          route->progress, *current, route->plan_id, route->item_count, route->final_position_index);
       }
     });
 
@@ -494,10 +523,18 @@ std::int32_t OnboardMission::current_item() const
   }
   std::lock_guard<std::mutex> lock(route_->mutex);
   const MissionProgress & progress = route_->progress;
-  if (route_->is_uncertain || progress.phase == MissionProgressPhase::Uncertain ||
-    Clock::now() - route_->received_at > current_message_timeout)
-  {
-    throw std::runtime_error("PX4 mission monitoring lost fresh ordered progress for the stored plan ID");
+  if (route_->is_uncertain || progress.phase == MissionProgressPhase::Uncertain) {
+    std::ostringstream diagnostic;
+    diagnostic << "PX4 mission progress is inconsistent with stored plan " << route_->plan_id;
+    if (route_->current) {
+      diagnostic << ", received plan " << route_->current->plan_id << " with item " <<
+        route_->current->sequence << '/' << route_->current->total << " and state " <<
+        static_cast<unsigned int>(route_->current->state);
+    }
+    throw std::runtime_error(diagnostic.str());
+  }
+  if (Clock::now() - route_->received_at > current_message_timeout) {
+    throw std::runtime_error("PX4 mission progress expired for stored plan " + std::to_string(route_->plan_id));
   }
   return progress.phase == MissionProgressPhase::Complete ? route_->item_count : progress.selected_item;
 }

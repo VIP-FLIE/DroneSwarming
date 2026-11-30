@@ -159,17 +159,23 @@ protected:
   static void SetUpTestSuite() {rclcpp::init(0, nullptr);}
   static void TearDownTestSuite() {rclcpp::shutdown();}
 
+  virtual double native_takeoff_height_m() const {return 0.0;}
+
   void SetUp() override
   {
     static unsigned int test_number = 0;
     const std::string test_namespace = "/command_test_" + std::to_string(++test_number);
-    supervisor_ = std::make_unique<testing::SyntheticSupervisor>(1U);
+    const double native_height_m = native_takeoff_height_m();
+    if (native_height_m == 0.0) {
+      supervisor_ = std::make_unique<testing::SyntheticSupervisor>(1U);
+    }
     rclcpp::NodeOptions options;
     options.arguments({"--ros-args", "-r", "__ns:=" + test_namespace});
     options.parameter_overrides({
       rclcpp::Parameter("enable_flight_commands", true),
-      rclcpp::Parameter("flight_capability_profile", "offboard_simulation"),
-      rclcpp::Parameter("local_supervisor_socket", supervisor_->path),
+      rclcpp::Parameter("flight_capability_profile", supervisor_ ? "offboard_simulation" : "native"),
+      rclcpp::Parameter("local_supervisor_socket", supervisor_ ? supervisor_->path : ""),
+      rclcpp::Parameter("native_takeoff_altitude_m", native_height_m),
       rclcpp::Parameter("telemetry_timeout_sec", 0.3),
       rclcpp::Parameter("starting_position_timeout_sec", 0.5),
       rclcpp::Parameter("action_server_timeout_sec", 0.5)});
@@ -315,6 +321,37 @@ protected:
   std::mutex state_mutex_;
   swarm_interfaces::msg::VehicleState state_;
 };
+
+class NativeTakeoffAuthority : public CommandAuthority
+{
+protected:
+  double native_takeoff_height_m() const override {return 3.0;}
+};
+
+TEST_F(NativeTakeoffAuthority, OnlyTheCommissionedHeightReachesNativeHoldWithoutASocket)
+{
+  const rclcpp_action::Client<Takeoff>::SharedPtr action_client = client<Takeoff>("takeoff");
+  Takeoff::Goal goal;
+  goal.altitude_m = 2.5F;
+  EXPECT_EQ(send<Takeoff>(action_client, goal), nullptr);
+  EXPECT_EQ(takeoff_->count(), 0U);
+  goal.altitude_m = 3.0F;
+  const rclcpp_action::ClientGoalHandle<Takeoff>::SharedPtr handle = send<Takeoff>(action_client, goal);
+  ASSERT_NE(handle, nullptr);
+  ASSERT_TRUE(wait_until([this]() {return takeoff_->count() == 1U;}));
+  takeoff_->succeed();
+  const std::shared_future<rclcpp_action::ClientGoalHandle<Takeoff>::WrappedResult> terminal = action_client->async_get_result(handle);
+  EXPECT_EQ(terminal.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    state_.armed = true;
+    state_.landed = false;
+    state_.holding = true;
+    state_.position.z = 3.0;
+  }
+  ASSERT_EQ(terminal.wait_for(test_timeout), std::future_status::ready);
+  EXPECT_EQ(terminal.get().code, rclcpp_action::ResultCode::SUCCEEDED);
+}
 
 TEST_F(CommandAuthority, TakeoffAndLandingUseInternalActions)
 {
