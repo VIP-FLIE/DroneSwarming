@@ -132,15 +132,18 @@ if [[ "$case_id" == NATIVE-* ]]; then
     if [[ "$case_id" == NATIVE-02 ]]; then
         export PX4_PARAM_COM_ARMABLE=0 PX4_PARAM_MIS_TKO_LAND_REQ=3
     fi
+    dialect_directory="$DRONE_RUN_DIR/mavlink"
+    mkdir -p -- "$dialect_directory"
     mavgen.py --lang=Python3 --wire-protocol=2.0 --no-validate \
-        --output "$test_workspace/tests/sitl_mavlink.py" \
+        --output "$dialect_directory/sitl_mavlink.py" \
         "$px4_root/src/modules/mavlink/mavlink/message_definitions/v1.0/common.xml" \
         > "$DRONE_RUN_DIR/console/mavgen.log" 2>&1
     start agent "$test_workspace/scripts/xrce-agent"
     start px4 "$test_workspace/scripts/px4-sitl" --daemon
     start telemetry ros2 bag record -o "$DRONE_RUN_DIR/vehicle-state-bag" --topics /vehicle_state
     printf 'Headless %s run: %s\n' "$case_id" "$DRONE_RUN_ID"
-    MAVLINK20=1 timeout --signal=TERM --kill-after=10s 240s \
+    MAVLINK20=1 PYTHONPATH="$dialect_directory${PYTHONPATH:+:$PYTHONPATH}" \
+        timeout --signal=TERM --kill-after=10s 240s \
         python3 "$test_workspace/tests/sitl_native_mission.py" "$case_id" "$DRONE_RUN_DIR" \
         2>&1 | tee "$DRONE_RUN_DIR/console/native-mission.log"
     exit
