@@ -78,6 +78,32 @@ testing-enabled counterpart. The tests used `colcon test` and `colcon test-resul
 The build transcripts, source patch, image versions, linker output, CMake traces, and test-result XML
 are recorded under `run-logs/qualification/plan-09-20261130/`.
 
+## SITL recovery evidence
+
+The [recovery runner](../../tests/sitl_recovery.py) observed PX4 over a loopback MAVLink link
+separate from the application and the Micro XRCE-DDS Agent. The November 30, 2026 runs built
+the application at `87db3856f3f763dcdd3fa66d3f54f8bfa58011db` with `BUILD_TESTING=OFF` in
+the pinned Linux amd64 image. PX4 and `px4_msgs` were v1.17.0. The simulator used `vip_x500`
+in `vip_windy`. The headless tier kept preflight checks enabled and ran each case in a fresh
+container with only the loopback interface.
+
+| Case | Observed recovery |
+| --- | --- |
+| RECOVERY-01, `20261130T231414Z` | PX4 stayed in Mission after the application stopped. Independent Hold settled with 0.258 m maximum horizontal drift over 3 s. After DDS discovery removed the killed process, startup with flight commands disabled rejected a fresh ROS Land goal and preserved Hold. Independent MAVLink Land ended in disarm. Maximum distance from the start was 14.202 m. |
+| RECOVERY-02, `20261130T231209Z` | Terminating the XRCE agent invalidated application PX4 status after 0.670 s. PX4 stayed in Mission until independent Hold. Maximum Hold drift was 0.178 m over 3 s. MAVLink Land ended in disarm. Maximum distance from the start was 17.032 m. |
+| RECOVERY-03, `20261130T231310Z` | Terminating the application and withdrawing ground-station heartbeats activated the data-link failsafe. PX4 entered Hold before Land. MAVLink reported armed Land with the failsafe active after 13.029 s and ground detection and disarm after 26.064 s. The ULog confirmed ground-station loss and failsafe activation. Maximum distance from the start was 36.090 m. |
+
+RECOVERY-03 read back `COM_DL_LOSS_T=5`, `NAV_DLL_ACT=3`, `COM_FAIL_ACT_T=5`, and
+`COM_DISARM_LAND=2`. Those values and the 75 m test containment radius apply to isolated
+simulation. The timed observations use the harness monotonic clock. The evidence includes a
+restart attempt that timed out while the old DDS endpoint was still discoverable.
+
+Run commands and simulation limits are in [PX4 recovery scenarios](../testing/README.md#px4-recovery-scenarios).
+Raw evidence is under `run-logs/qualification/plan-09-recovery-87db385/`. Actual RC and position
+loss, battery and fence interactions, commissioned link behavior, and physical recovery areas require
+separate evidence. The local Docker cache did not contain the pinned ARM64 base. The host is amd64
+with QEMU AArch64 8.2.2 available.
+
 ## Acceptance tests
 
 | Test | Required assertion |
