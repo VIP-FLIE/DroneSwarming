@@ -137,3 +137,19 @@ typed worker teardown, restart reconciliation, SITL recovery, and Mac and Pi shu
   endpoint missing. The remaining cases covered SIGTERM drain, duplicate cancellation, late acceptance,
   an uncooperative child, and explicit landing preemption. See `run-logs/plan-06-supervised-executor-final/`
   for the source hashes and exact commands.
+
+## Physical handoff qualification
+
+- The standalone handoff checkpoint passed the affected packages, four seeing cases, and three
+  blind cases. A synthetic takeoff child success with landed telemetry returned aborted. A synthetic
+  native cancellation without native Hold or landed/disarmed telemetry also returned aborted.
+  `run-logs/plan-06-physical-handoff-6913fc6/` contains the exact source hashes and commands.
+- Paired revision `94725d44059959b5215b987e69cec6cc9d500b51` passed a networkless PX4 v1.17.0
+  takeoff, retained hold, and explicit landing on November 30, 2026. Both nodes reported enabled
+  `offboard_simulation` and the same private socket. The probe required passing raw PX4 preflight
+  checks before sending the takeoff. The vehicle remained armed and airborne in Offboard through
+  three seconds of retained hold with 62 additional setpoint publications. The public landing
+  reported queued, sent, and descent feedback followed by `LAND_LANDED_DISARMED`. Raw PX4
+  subscriptions independently observed Auto Land, touchdown, disarm, and Auto Loiter.
+  `run-logs/plan-06-sitl-qualification/94725d4-offboard/runs/20261130T224639Z/` contains the
+  verdict, commands, vehicle-state bag, and simulator logs.

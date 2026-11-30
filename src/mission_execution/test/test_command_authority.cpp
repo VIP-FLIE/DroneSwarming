@@ -325,6 +325,7 @@ TEST_F(CommandAuthority, TakeoffAndLandingUseInternalActions)
   ASSERT_NE(handle, nullptr);
   ASSERT_TRUE(wait_until([this]() {return takeoff_->count() == 1U;}));
   EXPECT_FLOAT_EQ(takeoff_->goal()->get_goal()->altitude_m, 3.0F);
+  set_airborne();
   takeoff_->succeed();
   EXPECT_EQ(takeoff_client->async_get_result(handle).get().code, rclcpp_action::ResultCode::SUCCEEDED);
   const rclcpp_action::Client<Land>::SharedPtr land_client = client<Land>("land");
@@ -335,6 +336,7 @@ TEST_F(CommandAuthority, TakeoffAndLandingUseInternalActions)
   std::shared_ptr<Land::Result> landed = std::make_shared<Land::Result>();
   landed->success = true;
   landed->landed = true;
+  set_landed();
   land_->goal()->succeed(landed);
   EXPECT_TRUE(land_client->async_get_result(landing).get().result->landed);
 }
@@ -670,12 +672,37 @@ TEST_F(CommandAuthority, MissionCancellationWaitsForNavigationTerminalResult)
   std::shared_future<rclcpp_action::ClientGoalHandle<Mission>::WrappedResult> outcome =
     action_client->async_get_result(handle);
   EXPECT_EQ(outcome.wait_for(std::chrono::milliseconds(150)), std::future_status::timeout);
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    state_.offboard = false;
+    state_.holding = true;
+  }
   onboard_->finish_canceled();
   ASSERT_EQ(outcome.wait_for(test_timeout), std::future_status::ready);
   EXPECT_EQ(outcome.get().code, rclcpp_action::ResultCode::CANCELED);
   EXPECT_EQ(outcome.get().result->completed_waypoints, 0U);
   EXPECT_EQ(onboard_->count(), 1U);
   EXPECT_EQ(land_->count(), 0U);
+}
+
+TEST_F(CommandAuthority, NativeCancellationRequiresIndependentHandoff)
+{
+  const rclcpp_action::Client<Mission>::SharedPtr action_client = client<Mission>("execute_waypoint_mission");
+  const rclcpp_action::ClientGoalHandle<Mission>::SharedPtr handle =
+    send<Mission>(action_client, mission_goal());
+  ASSERT_NE(handle, nullptr);
+  ASSERT_TRUE(wait_until([this]() {return onboard_->count() == 1U;}));
+  set_airborne();
+  const std::shared_future<rclcpp_action::ClientGoalHandle<Mission>::WrappedResult> outcome =
+    action_client->async_get_result(handle);
+  ASSERT_EQ(action_client->async_cancel_goal(handle).wait_for(test_timeout), std::future_status::ready);
+  ASSERT_TRUE(wait_until([this]() {return onboard_->cancellations.load() == 1U;}));
+  onboard_->finish_canceled();
+  ASSERT_EQ(outcome.wait_for(test_timeout), std::future_status::ready);
+  EXPECT_EQ(outcome.get().code, rclcpp_action::ResultCode::ABORTED);
+  ASSERT_NE(outcome.get().result, nullptr);
+  EXPECT_NE(outcome.get().result->message.find("did not confirm the native cancellation handoff"),
+    std::string::npos);
 }
 
 TEST_F(CommandAuthority, MissionOrbitFailurePreservesWaypointCountAndSkipsLanding)
