@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -67,6 +68,11 @@ bool matches_stored_mission(
 MissionProgress advance_mission_progress(
   MissionProgress previous, const MissionCurrent & current,
   std::uint32_t plan_id, std::uint16_t item_count, std::uint16_t final_position_index);
+
+/// Produces the native mode request only for an uninterrupted, consistent arming transition.
+std::optional<CommandRequest> onboard_mission_start_request(
+  const VehicleTelemetry & before_arming, const VehicleTelemetry & after_arming,
+  bool is_interrupted);
 
 /// Owns the MAVLink mission protocol; flight-mode commands remain in the PX4 adapter.
 class OnboardMission

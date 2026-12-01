@@ -1,6 +1,8 @@
 // Copyright 2026 DroneSwarming maintainers.
 #include "vehicle_control/vehicle_control_node.hpp"
 
+#include "vehicle_control/onboard_mission.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -20,6 +22,21 @@ constexpr float mission_submode = 4.0F;
 constexpr float hold_submode = 3.0F;
 constexpr double landing_timeout_sec = 90.0;
 constexpr double start_position_tolerance_m = 1.0;
+}
+
+std::optional<CommandRequest> onboard_mission_start_request(
+  const VehicleTelemetry & before_arming, const VehicleTelemetry & after_arming,
+  const bool is_interrupted)
+{
+  if (is_interrupted || !after_arming.status_valid || !after_arming.land_state_valid ||
+    after_arming.failsafe || after_arming.connection_epoch != before_arming.connection_epoch ||
+    !after_arming.armed || !after_arming.landed ||
+    after_arming.navigation_state != before_arming.navigation_state)
+  {
+    return std::nullopt;
+  }
+  return CommandRequest{px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE,
+    custom_mode_enabled, auto_mode, mission_submode};
 }
 
 bool VehicleControlNode::stop_onboard_mission(
@@ -116,21 +133,18 @@ void VehicleControlNode::execute_onboard_mission(
     if (!arming.succeeded()) {
       throw std::runtime_error(failure_message);
     }
-    if (is_cancelled()) {
-      throw std::runtime_error("Onboard mission canceled after arming confirmation");
-    }
+    const bool interrupted_after_arming = is_cancelled();
     const VehicleTelemetry after_arming = px4_adapter_->telemetry();
-    if (!after_arming.status_valid || !after_arming.land_state_valid || after_arming.failsafe ||
-      after_arming.connection_epoch != reference.connection_epoch ||
-      !after_arming.armed || !after_arming.landed ||
-      after_arming.navigation_state != after_upload.navigation_state)
-    {
-      throw std::runtime_error("PX4 state changed before Auto Mission entry");
+    const std::optional<CommandRequest> start_request = onboard_mission_start_request(
+      after_upload, after_arming, interrupted_after_arming);
+    if (!start_request) {
+      throw std::runtime_error(interrupted_after_arming ?
+              "Onboard mission canceled after arming confirmation" :
+              "PX4 state changed before Auto Mission entry");
     }
     onboard_mission_->begin_execution();
     const CommandOutcome start = request_transition(
-      "Auto Mission", {px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE,
-        custom_mode_enabled, auto_mode, mission_submode},
+      "Auto Mission", *start_request,
       [](const VehicleTelemetry & current) {
         return current.navigation_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_MISSION;
       }, is_cancelled, failure_message, std::nullopt, std::chrono::steady_clock::time_point::max(),

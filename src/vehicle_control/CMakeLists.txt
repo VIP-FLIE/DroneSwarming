@@ -69,6 +69,7 @@ if(BUILD_TESTING)
   target_link_libraries(test_native_takeoff vehicle_control_core)
 
   ament_add_gtest(test_onboard_mission test/test_onboard_mission.cpp)
+  target_include_directories(test_onboard_mission PRIVATE src)
   target_compile_features(test_onboard_mission PRIVATE cxx_std_17)
   enable_project_cpp_diagnostics(test_onboard_mission)
   target_link_libraries(test_onboard_mission vehicle_control_core)

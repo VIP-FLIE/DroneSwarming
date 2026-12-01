@@ -1,12 +1,12 @@
 // Copyright 2026 DroneSwarming maintainers.
 #include "vehicle_control/onboard_mission.hpp"
 
+#include "onboard_mission_transfer.hpp"
 #include "vehicle_control/controller_identity.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <future>
 #include <limits>
 #include <mutex>
 #include <sstream>
@@ -31,9 +31,6 @@ constexpr float waypoint_dwell_sec = 0.5F;
 constexpr double command_timeout_sec = 1.0;
 constexpr float maximum_waypoint_timeout_sec = 600.0F;
 constexpr double coordinate_scale = 1.0e7;
-constexpr std::chrono::milliseconds protocol_poll_interval(50);
-constexpr std::chrono::seconds protocol_deadline(10);
-constexpr std::chrono::seconds transfer_drain_deadline(3);
 constexpr std::chrono::seconds current_message_timeout(4);
 
 using RawResult = mavsdk::MissionRaw::Result;
@@ -70,37 +67,6 @@ std::optional<MissionCurrent> mission_current(const Json::Value & fields)
     static_cast<std::uint16_t>(fields["seq"].asUInt()),
     static_cast<std::uint16_t>(fields["total"].asUInt()),
     static_cast<std::uint8_t>(fields["mission_state"].asUInt())};
-}
-
-/// Waits for exactly one SDK transaction and blocks replacement until late completion.
-template<typename Result>
-Result wait_for_transfer(
-  const std::shared_future<Result> & response, const std::function<bool()> & is_cancelled,
-  const std::function<RawResult()> & cancel_transfer, std::function<bool()> & has_pending_transfer,
-  const std::string & operation)
-{
-  has_pending_transfer = [response]() {
-      return response.wait_for(std::chrono::seconds::zero()) != std::future_status::ready;
-    };
-  const Clock::time_point deadline = Clock::now() + protocol_deadline;
-  while (has_pending_transfer() && !is_cancelled() && Clock::now() < deadline) {
-    response.wait_for(protocol_poll_interval);
-  }
-  if (has_pending_transfer() || is_cancelled()) {
-    std::ostringstream diagnostic;
-    diagnostic << operation << " interrupted or timed out";
-    if (has_pending_transfer() && cancel_transfer) {
-      diagnostic << ", cancellation result " << cancel_transfer();
-    }
-    if (response.wait_for(transfer_drain_deadline) == std::future_status::ready) {
-      has_pending_transfer = {};
-    } else {
-      diagnostic << ", transfer outcome unconfirmed";
-    }
-    throw std::runtime_error(diagnostic.str());
-  }
-  has_pending_transfer = {};
-  return response.get();
 }
 
 /// Surfaces SDK failure with its protocol operation name.
@@ -344,7 +310,7 @@ OnboardMission::~OnboardMission()
 
 void OnboardMission::discover(const std::function<bool()> & is_cancelled)
 {
-  const Clock::time_point deadline = Clock::now() + protocol_deadline;
+  const Clock::time_point deadline = Clock::now() + mission_protocol_timeout;
   while (!is_cancelled() && Clock::now() < deadline) {
     if (require_unique_autopilot_ && !has_verified_mavlink_identity()) {
       throw std::runtime_error("Commissioned MAVLink connection lost its expected sole autopilot");
@@ -362,7 +328,7 @@ void OnboardMission::discover(const std::function<bool()> & is_cancelled)
         return;
       }
     }
-    std::this_thread::sleep_for(protocol_poll_interval);
+    std::this_thread::sleep_for(mission_protocol_poll_interval);
   }
   throw std::runtime_error("Mission MAVLink discovery interrupted or timed out for configured system ID");
 }
@@ -469,24 +435,20 @@ std::uint32_t OnboardMission::upload(const OnboardPlan & plan, const std::functi
   if (is_cancelled()) {
     throw std::runtime_error("Mission upload canceled before transfer");
   }
-  const std::shared_ptr<std::promise<RawResult>> upload_result = std::make_shared<std::promise<RawResult>>();
-  const std::shared_future<RawResult> uploaded = upload_result->get_future().share();
-  mission_->upload_mission_async(plan.items, [upload_result](const RawResult outcome) {
-    upload_result->set_value(outcome);
-  });
-  require_protocol_success(wait_for_transfer(uploaded, is_cancelled,
+  const MissionTransfer<RawResult> upload = make_mission_transfer<RawResult>();
+  mission_->upload_mission_async(plan.items, upload.complete);
+  require_protocol_success(wait_for_transfer(upload.response, is_cancelled,
     [this]() {return mission_->cancel_mission_upload();}, has_pending_transfer_, "Mission upload"),
     "Mission upload");
 
   if (is_cancelled()) {
     throw std::runtime_error("Mission canceled before readback");
   }
-  const std::shared_ptr<std::promise<Readback>> readback_result = std::make_shared<std::promise<Readback>>();
-  const std::shared_future<Readback> read = readback_result->get_future().share();
-  mission_->download_mission_async([readback_result](const RawResult outcome, std::vector<MissionItem> items) {
-    readback_result->set_value({outcome, std::move(items)});
+  const MissionTransfer<Readback> read = make_mission_transfer<Readback>();
+  mission_->download_mission_async([complete = read.complete](const RawResult outcome, std::vector<MissionItem> items) {
+    complete({outcome, std::move(items)});
   });
-  const Readback readback = wait_for_transfer(read, is_cancelled,
+  const Readback readback = wait_for_transfer(read.response, is_cancelled,
     [this]() {return mission_->cancel_mission_download();}, has_pending_transfer_, "Mission readback");
   require_protocol_success(readback.first, "Mission readback");
   if (!matches_stored_mission(plan.items, readback.second)) {
@@ -496,15 +458,12 @@ std::uint32_t OnboardMission::upload(const OnboardPlan & plan, const std::functi
   if (is_cancelled()) {
     throw std::runtime_error("Mission canceled before first-item selection");
   }
-  const std::shared_ptr<std::promise<RawResult>> select_result = std::make_shared<std::promise<RawResult>>();
-  const std::shared_future<RawResult> selected = select_result->get_future().share();
+  const MissionTransfer<RawResult> selection = make_mission_transfer<RawResult>();
   const Clock::time_point selection_started_at = Clock::now();
-  mission_->set_current_mission_item_async(0, [select_result](const RawResult outcome) {
-    select_result->set_value(outcome);
-  });
-  require_protocol_success(wait_for_transfer(selected, is_cancelled, {}, has_pending_transfer_,
+  mission_->set_current_mission_item_async(0, selection.complete);
+  require_protocol_success(wait_for_transfer(selection.response, is_cancelled, {}, has_pending_transfer_,
     "First mission item selection"), "First mission item selection");
-  const Clock::time_point identity_deadline = Clock::now() + protocol_deadline;
+  const Clock::time_point identity_deadline = Clock::now() + mission_protocol_timeout;
   while (!is_cancelled() && system_->is_connected() && Clock::now() < identity_deadline) {
     {
       std::lock_guard<std::mutex> lock(route->mutex);
@@ -520,7 +479,7 @@ std::uint32_t OnboardMission::upload(const OnboardPlan & plan, const std::functi
         return route->plan_id;
       }
     }
-    std::this_thread::sleep_for(protocol_poll_interval);
+    std::this_thread::sleep_for(mission_protocol_poll_interval);
   }
   throw std::runtime_error("Mission verification did not confirm targeted plan ID and first item");
 }
