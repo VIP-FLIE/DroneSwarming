@@ -1,6 +1,28 @@
 # Raspberry Pi native build
 
-This procedure uses Ubuntu 24.04 on arm64 with ROS 2 Jazzy. It installs `rosdep`, builds the matching `px4_msgs` package, builds the Micro XRCE-DDS Agent, and builds DroneSwarming.
+The native build uses Ubuntu 24.04 on arm64 with ROS 2 Jazzy.
+
+## Install from a terminal
+
+From a DroneSwarming checkout on the Pi, run the installer as the account that will use the workspace. Use a terminal with no ROS workspaces sourced. The installer requires Internet access and prompts for `sudo` credentials when needed.
+
+```bash
+./scripts/install-pi
+```
+
+The installer configures the required apt repositories, installs ROS Base and build tools, builds the pinned MAVSDK and Micro XRCE-DDS Agent releases, and builds the PX4 message and DroneSwarming workspaces. The deployment build uses one package at a time with two compiler jobs and excludes application tests. The installer checks package discovery and shared libraries without starting any flight processes.
+
+Each run writes a transcript to `run-logs/pi-setup-*.log`. If a stage fails, follow its recovery message and rerun the same command. Existing dependency checkouts must match the project pins. The installer runs the MAVSDK source build on each invocation.
+
+Load the workspace in a fresh terminal from the checkout root:
+
+```bash
+source install/setup.bash
+```
+
+Controller links and aircraft settings require the [deployment record](#record-the-aircraft-deployment). Use the [qualification workspace](#build-and-test-the-qualification-workspace) for the test-enabled build.
+
+## Manual setup
 
 Before installing packages, add `noble-updates noble-backports` to the `Suites:` line in `/etc/apt/sources.list.d/ubuntu.sources`. Then update and upgrade the Ubuntu packages:
 
