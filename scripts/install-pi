@@ -42,6 +42,7 @@ export MAKEFLAGS="-j$build_jobs" CMAKE_BUILD_PARALLEL_LEVEL="$build_jobs"
 px4_workspace="$HOME/px4_ros2"
 agent_source="$HOME/src/Micro-XRCE-DDS-Agent"
 agent_build="$HOME/src/build/Micro-XRCE-DDS-Agent-$MICRO_XRCE_DDS_AGENT_VERSION"
+agent_executable=/usr/local/bin/MicroXRCEAgent
 ros_prefix="/opt/ros/$ROS_DISTRO"
 log_directory="$repository_root/run-logs"
 if ! mkdir -p -- "$log_directory" || ! log_file="$(mktemp "$log_directory/pi-setup-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX.log")"; then
@@ -95,6 +96,38 @@ source_ros_setup() {
     set -u
 }
 
+# Check dpkg's status, including packages unpacked by an interrupted install.
+package_is_installed() {
+    local package_status
+    package_status="$(dpkg-query --show --showformat='${db:Status-Status}' -- "$1" 2>/dev/null)" &&
+        [[ "$package_status" == installed ]]
+}
+
+# Fingerprint source content, including local edits and files outside Git.
+workspace_source_digest() (
+    cd -- "$1"
+    find -L src \( -name .git -o -name __pycache__ -o -name '*.egg-info' \) -prune -o -type f -print0 |
+        sort -z | xargs -0 -r sha256sum -- | sha256sum
+)
+
+# Detect removed files and broken symlinks in a colcon install tree.
+workspace_install_digest() (
+    cd -- "$1"
+    if [[ -d install ]]; then
+        find -L install -name __pycache__ -prune -o -type f -print0 | sort -z | sha256sum
+    fi
+)
+
+# Use a build record only when its inputs match and its required outputs exist.
+build_is_current() {
+    local record="$1" digest="$2" output
+    shift 2
+    [[ -f "$record" && "$(<"$record")" == "$digest" ]] || return 1
+    for output in "$@"; do
+        [[ -f "$output" ]] || return 1
+    done
+}
+
 # Require a built executable and a complete set of loadable shared libraries.
 verify_executable() {
     local libraries
@@ -118,43 +151,66 @@ verify_executable() {
     apt=(sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3
         -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confold)
 
+    download_packages=(ca-certificates curl)
+    ros_packages=(build-essential cmake git libssl-dev python3-colcon-common-extensions python3-rosdep
+        "ros-$ROS_DISTRO-ros-base" "ros-$ROS_DISTRO-rmw-fastrtps-cpp")
+    missing_download_packages=()
+    missing_ros_packages=()
+    for package in "${download_packages[@]}"; do
+        package_is_installed "$package" || missing_download_packages+=("$package")
+    done
+    for package in "${ros_packages[@]}"; do
+        package_is_installed "$package" || missing_ros_packages+=("$package")
+    done
+
     start_stage 'Prepare Ubuntu repositories and download tools' \
         'Check Internet access, enabled Ubuntu mirrors, available disk space, and any other apt operation.'
-    "${apt[@]}" update -o APT::Update::Error-Mode=any
-    ubuntu_indexes="$(apt-get indextargets --format "\$(RELEASE) \$(COMPONENT) \$(ORIGIN)" 'Created-By: Packages')"
-    added_ubuntu_sources=false
-    for suite in noble noble-updates noble-backports; do
-        missing_components=()
-        for component in main universe; do
-            if ! grep -Fxq "$suite $component Ubuntu" <<< "$ubuntu_indexes"; then
-                missing_components+=("$component")
-            fi
-        done
-        if ((${#missing_components[@]})); then
-            source_name="drone-swarming-${suite}.sources"
-            printf 'Enable Ubuntu %s components: %s\n' "$suite" "${missing_components[*]}"
-            cat > "$temporary_directory/$source_name" <<EOF
+    if ((${#missing_download_packages[@]} || ${#missing_ros_packages[@]})); then
+        "${apt[@]}" update -o APT::Update::Error-Mode=any
+        ubuntu_indexes="$(apt-get indextargets --format "\$(RELEASE) \$(COMPONENT) \$(ORIGIN)" 'Created-By: Packages')"
+        added_ubuntu_sources=false
+        for suite in noble noble-updates noble-backports; do
+            missing_components=()
+            for component in main universe; do
+                if ! grep -Fxq "$suite $component Ubuntu" <<< "$ubuntu_indexes"; then
+                    missing_components+=("$component")
+                fi
+            done
+            if ((${#missing_components[@]})); then
+                source_name="drone-swarming-${suite}.sources"
+                printf 'Enable Ubuntu %s components: %s\n' "$suite" "${missing_components[*]}"
+                cat > "$temporary_directory/$source_name" <<EOF
 Types: deb
 URIs: http://ports.ubuntu.com/ubuntu-ports/
 Suites: $suite
 Components: ${missing_components[*]}
 Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 EOF
-            if [[ -e "/etc/apt/sources.list.d/$source_name" ]]; then
-                fail "Review /etc/apt/sources.list.d/$source_name and fix the missing Ubuntu indexes before rerunning."
+                if [[ -e "/etc/apt/sources.list.d/$source_name" ]]; then
+                    fail "Review /etc/apt/sources.list.d/$source_name and fix the missing Ubuntu indexes before rerunning."
+                fi
+                sudo install -m 0644 -- "$temporary_directory/$source_name" /etc/apt/sources.list.d/
+                added_ubuntu_sources=true
             fi
-            sudo install -m 0644 -- "$temporary_directory/$source_name" /etc/apt/sources.list.d/
-            added_ubuntu_sources=true
+        done
+        if [[ "$added_ubuntu_sources" == true ]]; then
+            "${apt[@]}" update -o APT::Update::Error-Mode=any
         fi
-    done
-    if [[ "$added_ubuntu_sources" == true ]]; then
-        "${apt[@]}" update -o APT::Update::Error-Mode=any
+        if ((${#missing_download_packages[@]})); then
+            "${apt[@]}" install -y --no-install-recommends "${missing_download_packages[@]}"
+        fi
+    else
+        printf 'Required apt packages are already installed.\n'
     fi
-    "${apt[@]}" install -y --no-install-recommends ca-certificates curl
 
     start_stage "Install ROS 2 $ROS_DISTRO Base and build tools" \
         'Check the ROS archive download and apt output for repository, package lock, or dependency errors.'
-    if ! apt-cache show "ros-$ROS_DISTRO-ros-base" >/dev/null 2>&1; then
+    if ((${#missing_ros_packages[@]} == 0)); then
+        printf 'ROS Base and build tools are already installed.\n'
+    elif ! apt-cache show "ros-$ROS_DISTRO-ros-base" >/dev/null 2>&1; then
+        if package_is_installed ros2-apt-source; then
+            fail "ros2-apt-source is installed, but the ROS archive is unavailable. Check the configured ROS apt source."
+        fi
         ros_apt_source_version=1.3.0
         ros_apt_source_sha256=f31d84adf5054c7d60ded0e82c0f776a77ea33af53d08f40b9ad7c94cca55296
         ros_apt_source_package="ros2-apt-source_${ros_apt_source_version}.noble_all.deb"
@@ -166,9 +222,9 @@ EOF
         sudo env DEBIAN_FRONTEND=noninteractive dpkg -i "$temporary_directory/$ros_apt_source_package"
         "${apt[@]}" update -o APT::Update::Error-Mode=any
     fi
-    "${apt[@]}" install -y --no-install-recommends \
-        build-essential cmake git libssl-dev python3-colcon-common-extensions python3-rosdep \
-        "ros-$ROS_DISTRO-ros-base" "ros-$ROS_DISTRO-rmw-fastrtps-cpp"
+    if ((${#missing_ros_packages[@]})); then
+        "${apt[@]}" install -y --no-install-recommends "${missing_ros_packages[@]}"
+    fi
 
     start_stage 'Fetch PX4 messages and Micro XRCE-DDS Agent' \
         'Check access to GitHub and verify the pinned releases in .env.'
@@ -182,10 +238,27 @@ EOF
 
     start_stage "Build and install Micro XRCE-DDS Agent $MICRO_XRCE_DDS_AGENT_VERSION" \
         'Check the CMake output above for a dependency download or compiler error.'
-    cmake -S "$agent_source" -B "$agent_build" -DCMAKE_BUILD_TYPE=Release
-    cmake --build "$agent_build" --parallel "$build_jobs"
-    sudo cmake --install "$agent_build"
-    sudo ldconfig
+    agent_record="$agent_build/drone-swarming-install.key"
+    compiler_options=("-DCMAKE_C_COMPILER=$CC" "-DCMAKE_CXX_COMPILER=$CXX")
+    agent_configure=(cmake -S "$agent_source" -B "$agent_build" -DCMAKE_BUILD_TYPE=Release
+        "${compiler_options[@]}")
+    agent_revision="$(git -C "$agent_source" rev-parse HEAD)"
+    agent_digest="$(printf '%s\0' "$agent_revision" "${agent_configure[@]}" | sha256sum)"
+    if [[ -x "$agent_executable" ]] &&
+        agent_binary_digest="$(sha256sum < "$agent_executable")" &&
+        build_is_current "$agent_record" "$agent_digest $agent_binary_digest" &&
+        agent_libraries="$(ldd "$agent_executable")" && [[ "$agent_libraries" != *'not found'* ]]; then
+        printf 'Micro XRCE-DDS Agent is already installed.\n'
+    else
+        rm -f -- "$agent_record"
+        "${agent_configure[@]}"
+        cmake --build "$agent_build" --parallel "$build_jobs"
+        sudo cmake --install "$agent_build"
+        sudo ldconfig
+        verify_executable "$agent_executable"
+        agent_binary_digest="$(sha256sum < "$agent_executable")"
+        printf '%s %s\n' "$agent_digest" "$agent_binary_digest" > "$agent_record"
+    fi
 
     start_stage 'Install ROS dependencies from the package manifests' \
         'Check access to the ROS dependency indexes and inspect the failed rosdep key or apt package above.'
@@ -193,32 +266,67 @@ EOF
     if [[ ! -f /etc/ros/rosdep/sources.list.d/20-default.list ]]; then
         sudo rosdep init
     fi
-    rosdep update --rosdistro "$ROS_DISTRO"
-    DEBIAN_FRONTEND=noninteractive rosdep install --from-paths "$px4_workspace/src" "$repository_root/src" \
-        --ignore-src --rosdistro "$ROS_DISTRO" -y \
-        --dependency-types build --dependency-types build_export \
-        --dependency-types buildtool --dependency-types buildtool_export \
-        --dependency-types exec </dev/null
+    rosdep_options=(--from-paths "$px4_workspace/src" "$repository_root/src"
+        --ignore-src --rosdistro "$ROS_DISTRO"
+        --dependency-types build --dependency-types build_export
+        --dependency-types buildtool --dependency-types buildtool_export
+        --dependency-types exec)
+    if ! rosdep check "${rosdep_options[@]}"; then
+        rosdep update --rosdistro "$ROS_DISTRO"
+        DEBIAN_FRONTEND=noninteractive rosdep install "${rosdep_options[@]}" -y </dev/null
+    fi
 
     start_stage "Build px4_msgs $PX4_MSGS_VERSION" \
         "Inspect colcon output above and $px4_workspace/log/latest_build."
-    cd -- "$px4_workspace"
-    colcon build --base-paths src --symlink-install --executor sequential --cmake-args -DBUILD_TESTING=OFF
+    colcon_build=(colcon build --base-paths src --symlink-install --executor sequential
+        --cmake-args -DBUILD_TESTING=OFF "${compiler_options[@]}")
+    px4_record="$px4_workspace/build/drone-swarming-install.key"
+    px4_sources="$(workspace_source_digest "$px4_workspace")"
+    px4_digest="$(printf '%s\0' "$px4_sources" "$px4_workspace" "$ROS_DISTRO" \
+        "${colcon_build[@]}" | sha256sum)"
+    px4_install_digest="$(workspace_install_digest "$px4_workspace")"
+    if build_is_current "$px4_record" "$px4_digest $px4_install_digest" "$px4_workspace/install/local_setup.bash" \
+        "$px4_workspace/install/px4_msgs/share/px4_msgs/cmake/px4_msgsConfig.cmake"; then
+        printf 'PX4 message workspace is already built for these inputs.\n'
+    else
+        rm -f -- "$px4_record"
+        cd -- "$px4_workspace"
+        "${colcon_build[@]}"
+        px4_install_digest="$(workspace_install_digest "$px4_workspace")"
+    fi
     source_ros_setup "$px4_workspace/install/local_setup.bash"
+    printf '%s %s\n' "$px4_digest" "$px4_install_digest" > "$px4_record"
 
     start_stage 'Build DroneSwarming' \
         "Inspect colcon output above and $repository_root/log/latest_build."
     cd -- "$repository_root"
-    colcon build --base-paths src --symlink-install --executor sequential \
-        --cmake-args -DBUILD_TESTING=OFF "-DDRONE_LOG_MIN_SEVERITY=$DRONE_LOG_MIN_SEVERITY"
+    workspace_record="$repository_root/build/drone-swarming-install.key"
+    workspace_sources="$(workspace_source_digest "$repository_root")"
+    workspace_build=("${colcon_build[@]}" "-DDRONE_LOG_MIN_SEVERITY=$DRONE_LOG_MIN_SEVERITY")
+    workspace_digest="$(printf '%s\0' "$workspace_sources" "$repository_root" "$px4_digest" \
+        "$MAVSDK_VERSION" "$MAVSDK_SOURCE_REVISION" "${workspace_build[@]}" | sha256sum)"
+    workspace_outputs="$(workspace_install_digest "$repository_root")"
+    vehicle_node="$repository_root/install/vehicle_control/lib/vehicle_control/vehicle_control_node"
+    mission_node="$repository_root/install/mission_execution/lib/mission_execution/mission_execution_node"
+    if build_is_current "$workspace_record" "$workspace_digest $workspace_outputs" "$repository_root/install/setup.bash" \
+        "$repository_root/install/local_setup.bash" \
+        "$repository_root/install/drone_bringup/share/ament_index/resource_index/packages/drone_bringup" \
+        "$vehicle_node" "$mission_node" && [[ -x "$vehicle_node" && -x "$mission_node" ]]; then
+        printf 'DroneSwarming workspace is already built for these inputs.\n'
+    else
+        rm -f -- "$workspace_record"
+        "${workspace_build[@]}"
+        workspace_outputs="$(workspace_install_digest "$repository_root")"
+    fi
 
     start_stage 'Verify the installed workspace' \
         'Check overlay setup and any unresolved libraries in the output above.'
+    rm -f -- "$workspace_record"
     source_ros_setup "$repository_root/install/local_setup.bash"
     ros2 pkg prefix drone_bringup
-    verify_executable /usr/local/bin/MicroXRCEAgent
-    verify_executable "$repository_root/install/vehicle_control/lib/vehicle_control/vehicle_control_node"
-    verify_executable "$repository_root/install/mission_execution/lib/mission_execution/mission_execution_node"
+    verify_executable "$vehicle_node"
+    verify_executable "$mission_node"
+    printf '%s %s\n' "$workspace_digest" "$workspace_outputs" > "$workspace_record"
     printf '\nSetup complete. Load the workspace in a fresh terminal with:\n  source %q\n' "$repository_root/install/setup.bash"
     printf 'Pi setup and controller commissioning guide: %s/docs/setup/HITL-PI-SETUP.md\n' "$repository_root"
 ) 2>&1 | tee "$log_file"

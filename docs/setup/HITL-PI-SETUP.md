@@ -12,7 +12,7 @@ From a DroneSwarming checkout on the Pi, run the installer as the account that w
 
 The installer configures the required apt repositories, installs ROS Base and build tools, builds the pinned MAVSDK and Micro XRCE-DDS Agent releases, and builds the PX4 message and DroneSwarming workspaces. The deployment build uses one package at a time with two compiler jobs and excludes application tests. The installer checks package discovery and shared libraries without starting any flight processes.
 
-Each run writes a transcript to `run-logs/pi-setup-*.log`. If a stage fails, follow its recovery message and rerun the same command. Existing dependency checkouts must match the project pins. The installer runs the MAVSDK source build on each invocation.
+Each run writes a transcript to `run-logs/pi-setup-*.log`. If a stage fails, follow its recovery message and rerun the same command. Reruns check installed packages and reuse successful builds when their inputs and required outputs match. Existing dependency checkouts must match the project pins. Builds made before the installer recorded their inputs run once to establish those records.
 
 Load the workspace in a fresh terminal from the checkout root:
 
