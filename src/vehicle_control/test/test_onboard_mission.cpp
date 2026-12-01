@@ -6,7 +6,11 @@
 #include <gtest/gtest.h>
 #include <mavsdk/mavlink_include.hpp>
 
+#include "onboard_mission_transfer.hpp"
 #include "vehicle_control/onboard_mission.hpp"
+
+#include <px4_msgs/msg/vehicle_command.hpp>
+#include <px4_msgs/msg/vehicle_status.hpp>
 
 namespace vehicle_control
 {
@@ -310,6 +314,56 @@ TEST(MissionProgress, RejectsReplayCountChangesAndImpossibleTerminalPlacement)
   EXPECT_EQ(advance_mission_progress(
       progress, {plan_id, 4, item_count, MISSION_STATE_COMPLETE}, plan_id, item_count, 3).phase,
     MissionProgressPhase::Complete);
+}
+
+
+TEST(OnboardMissionStart, InterruptionAfterGroundArmingPreventsTheModeRequest)
+{
+  VehicleTelemetry before_arming;
+  before_arming.connection_epoch = 8U;
+  before_arming.navigation_state = px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_POSCTL;
+  before_arming.status_valid = true;
+  before_arming.land_state_valid = true;
+  before_arming.landed = true;
+  VehicleTelemetry after_arming = before_arming;
+  after_arming.armed = true;
+
+  const std::optional<CommandRequest> uninterrupted = onboard_mission_start_request(
+    before_arming, after_arming, false);
+  ASSERT_TRUE(uninterrupted);
+  EXPECT_EQ(uninterrupted->command, px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_SET_MODE);
+  EXPECT_FALSE(onboard_mission_start_request(before_arming, after_arming, true));
+
+  ++after_arming.connection_epoch;
+  EXPECT_FALSE(onboard_mission_start_request(before_arming, after_arming, false));
+}
+
+TEST(OnboardMissionTransfer, LateCompletionOnlyUnblocksItsOwnTransfer)
+{
+  using Result = mavsdk::MissionRaw::Result;
+  const MissionTransfer<Result> upload = make_mission_transfer<Result>();
+  const MissionTransfer<Result> selection = make_mission_transfer<Result>();
+  std::function<bool()> pending_transfer;
+  unsigned int cancel_requests = 0;
+  const std::function<Result()> cancel_upload = [&cancel_requests]() {
+      ++cancel_requests;
+      return Result::Success;
+    };
+
+  EXPECT_THROW(wait_for_transfer(upload.response, []() {return true;}, cancel_upload,
+    pending_transfer, "Mission upload", std::chrono::seconds::zero()), std::runtime_error);
+  EXPECT_EQ(cancel_requests, 1U);
+  ASSERT_TRUE(pending_transfer);
+  EXPECT_TRUE(pending_transfer());
+
+  upload.complete(Result::Success);
+  EXPECT_FALSE(pending_transfer());
+  EXPECT_EQ(selection.response.wait_for(std::chrono::seconds::zero()), std::future_status::timeout);
+
+  selection.complete(Result::Timeout);
+  EXPECT_EQ(wait_for_transfer(selection.response, []() {return false;}, {}, pending_transfer,
+    "First mission item selection"), Result::Timeout);
+  EXPECT_FALSE(static_cast<bool>(pending_transfer));
 }
 
 }  // namespace vehicle_control
