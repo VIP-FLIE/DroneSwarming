@@ -177,5 +177,23 @@ mode, arming and landed observations, application diagnostics, state bag, and UL
 The three runs built all eight packages. The [fleet transport plan](10-fleet-identity-and-peer-transport.md)
 records crossed MAVLink endpoint rejection in a separate two-aircraft SITL run.
 
-Native arm64 and macOS ARM64 build qualification, supervised hardware checks, and fault injection during
-an in-flight SDK transfer callback or between arming and Mission entry remain open.
+Native arm64 and macOS ARM64 build qualification and supervised hardware checks remain open.
+
+## Native mission timing regression evidence
+
+Clean `f96dc792fb0f74b7e8f934a42d25c491a4564b8c` built `vehicle_control` in the pinned Linux amd64 image
+using the existing `af43003` dependency overlay. Its scope included 82 package tests with zero errors,
+failures, or skips. Artifacts are under `plan-05/run-logs/native-timing-f96dc79/`.
+
+- The arming fixture presents valid armed and landed state after confirmed arming. The production request
+  decision returns Auto Mission on the uninterrupted input and suppresses its command on cancellation
+  or a changed connection epoch. The command boundary independently checks cancellation before sending.
+- The transfer fixture cancels an upload and expires its drain before issuing the fake SDK completion.
+  The pending predicate blocks replacement until that upload callback completes. The separate item
+  selection future remains pending and returns its own timeout result. See
+  `build/vehicle_control/test_results/vehicle_control/test_onboard_mission.gtest.xml`.
+- The ordinary networkless FT-01 reused the same `f96dc79` `vehicle_control` build with the `af43003`
+  dependency overlay. The node SHA-256 was `07b5e40ac889270282f2dfc91a315a879cbbdcdb7108a06979f89704144587c7`.
+  Plan `3917502103` verified six stored items and completed four waypoints before landing and disarming.
+  The test and qualification statuses were zero. See `runs/20261201T000309Z/` for the case report,
+  application console, telemetry, and ULog.
