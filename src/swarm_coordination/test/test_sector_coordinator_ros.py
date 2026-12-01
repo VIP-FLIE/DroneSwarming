@@ -112,10 +112,18 @@ class SectorCoordinatorRosTest(TestCase):
         self._request('takeoff')
         self.assertEqual(self._mission_goals, [])
 
-        self._publish_peer(3)
+        for sequence, task_id in ((2, ''), (3, 'survey_alpha'), (3, 'survey_bravo')):
+            with self.subTest(sequence=sequence, task_id=task_id):
+                self._publish_peer(sequence, task_id=task_id)
+                self._publish_state(east_m=-25.0)
+                self._spin_for(0.15)
+                self._request('takeoff')
+                self.assertEqual(self._mission_goals, [])
+
+        self._publish_peer(4)
         self._publish_state(east_m=-25.0)
         self._spin_for(0.15)
-        self._publish_peer(4)
+        self._publish_peer(5)
         self._publish_state(east_m=-25.0, is_identity_verified=False)
         self._spin_for(0.2)
         self._request('takeoff')
@@ -201,7 +209,12 @@ class SectorCoordinatorRosTest(TestCase):
         self._state_publisher.publish(state)
 
     def _publish_peer(
-        self, sequence: int, *, digest: str = DIGEST, boot_id: str = BRAVO_BOOT
+        self,
+        sequence: int,
+        *,
+        digest: str = DIGEST,
+        boot_id: str = BRAVO_BOOT,
+        task_id: str = 'survey_bravo',
     ) -> None:
         """Report one peer observation without exercising any ground input."""
         self._peer_publisher.publish(
@@ -209,9 +222,9 @@ class SectorCoordinatorRosTest(TestCase):
                 aircraft_id='uav_bravo',
                 boot_id=boot_id,
                 sequence=sequence,
-                flight_plan_id=digest,
-                task_id='survey_bravo',
-                task_status=PeerStatus.GROUNDED,
+                flight_plan_id=digest if task_id else '',
+                task_id=task_id,
+                task_status=PeerStatus.GROUNDED if task_id else PeerStatus.UNKNOWN,
             )
         )
 

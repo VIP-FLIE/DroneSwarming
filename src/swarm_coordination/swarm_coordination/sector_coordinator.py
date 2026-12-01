@@ -22,12 +22,11 @@ from swarm_interfaces.action import ExecuteWaypointMission, Land
 from swarm_interfaces.msg import GeographicPosition, PeerStatus, VehicleState
 
 from swarm_coordination.ground_intent import GroundIntent, GroundIntentDirectory
-from swarm_coordination.local_sortie import LocalEvidence, LocalSortie, TakeoffAdmission
+from swarm_coordination.local_sortie import LocalEvidence, LocalSortie, TakeoffAdmission, TaskStatus
 from swarm_coordination.peer_observations import PeerBinding
 from swarm_coordination.peer_status_node import parse_peer_bindings
 from swarm_coordination.peer_transport import PeerStatusTransport
-from swarm_coordination.sector_observations import SectorReport, SyntheticSectorReceiver, TaskStatus
-from swarm_coordination.sector_plan import SectorPlanError
+from swarm_coordination.sector_plan import SectorPlanError, load_sector_plan
 
 if TYPE_CHECKING:
     from rclpy.action.client import ClientGoalHandle
@@ -50,7 +49,6 @@ _WIRE_STATUS = {
     TaskStatus.COMPLETED: PeerStatus.COMPLETED,
     TaskStatus.GROUNDED: PeerStatus.GROUNDED,
 }
-_WIRE_TASK = {wire: task for task, wire in _WIRE_STATUS.items()}
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,31 +100,19 @@ class SectorCoordinator(Node):
         configured_peers = self.declare_parameter('peer_bindings', '[]', read_only).value
         peers = parse_peer_bindings(configured_peers)
         local = PeerBinding(self.get_namespace(), aircraft_id, boot_id)
-        self._sector = SyntheticSectorReceiver(
-            Path(path),
-            approved_sha256=self._plan_digest,
-            local_aircraft_id=local.aircraft_id,
-            namespaces_by_aircraft={
-                binding.aircraft_id: binding.namespace for binding in (local, *peers)
-            },
-            timeout_ns=_PEER_TIMEOUT_NS,
-        )
-        self._assignment = self._sector.local_assignment()
+        plan = load_sector_plan(Path(path), approved_sha256=self._plan_digest)
+        configured_aircraft_ids = {binding.aircraft_id for binding in (local, *peers)}
+        assignments = plan.assignments_for(configured_aircraft_ids)
+        self._assignment = assignments[local.aircraft_id]
         route = self._assignment.route
         if route is None:
             message = 'runtime requires commissioned version 2 native routes'
             raise SectorPlanError(message)
         self._route = route
-        self._origin = self._sector.site_origin
-        self._peers = {binding.aircraft_id: binding for binding in peers}
+        self._origin = plan.site_origin
+        self._peer_tasks = {peer.aircraft_id: assignments[peer.aircraft_id].task_id for peer in peers}
+        self._peer_mismatches: dict[str, str] = {}
         self._fresh_peer_ids: set[str] = set()
-        bound_at_ns = monotonic_ns()
-        for peer in peers:
-            if not self._sector.bind_verified_session(
-                peer.aircraft_id, peer.namespace, peer.boot_id, bound_at_ns
-            ):
-                message = f'invalid commissioned peer binding for {peer.aircraft_id}'
-                raise SectorPlanError(message)
         self._transport = PeerStatusTransport(
             self, local, peers, _PEER_TIMEOUT_NS, on_report=self._receive_peer_report
         )
@@ -176,18 +162,16 @@ class SectorCoordinator(Node):
         self.destroy_node()
 
     def _receive_peer_report(self, report: PeerReport) -> None:
-        """Latch verified mismatches without permitting peers to create local intent."""
+        """Latch plan or task mismatches from transport-validated reports."""
         if report.task_status == PeerStatus.UNKNOWN:
             return
-        sample = report.receipt.sample
-        binding = self._peers[sample.aircraft_id]
-        self._sector.observe(
-            binding.topic,
-            SectorReport(
-                sample, report.flight_plan_id, report.task_id, _WIRE_TASK[report.task_status]
-            ),
-            report.receipt.received_at_ns,
-        )
+        aircraft_id = report.receipt.sample.aircraft_id
+        if report.flight_plan_id != self._plan_digest:
+            self._peer_mismatches[aircraft_id] = 'peer plan digest mismatch'
+        elif report.task_id != self._peer_tasks[aircraft_id]:
+            self._peer_mismatches[aircraft_id] = 'peer task ID mismatch'
+        else:
+            self._peer_mismatches.pop(aircraft_id, None)
 
     def _receive_vehicle_state(self, state: VehicleState) -> None:
         """Accept a fresh local frame observation with explicit telemetry validity."""
@@ -278,7 +262,7 @@ class SectorCoordinator(Node):
         """Record receiver-local expiry and rejoin transitions in the sortie log."""
         fresh = {
             aircraft_id
-            for aircraft_id in self._peers
+            for aircraft_id in self._peer_tasks
             if self._transport.latest(aircraft_id, now_ns) is not None
         }
         for aircraft_id in sorted(self._fresh_peer_ids - fresh):
@@ -306,16 +290,13 @@ class SectorCoordinator(Node):
         if not intent.requested(GroundIntent.TAKEOFF):
             return
         now_ns = monotonic_ns()
-        is_plan_compatible = all(
+        for aircraft_id, mismatch in self._peer_mismatches.items():
+            self.get_logger().warning(f'Local takeoff blocked: {aircraft_id}: {mismatch}')
+        is_plan_compatible = not self._peer_mismatches and all(
             (report := self._transport.latest(aircraft_id, now_ns)) is not None
             and report.task_status != PeerStatus.UNKNOWN
-            for aircraft_id in self._peers
+            for aircraft_id in self._peer_tasks
         )
-        try:
-            self._sector.local_assignment()
-        except SectorPlanError as error:
-            self.get_logger().warning(f'Local takeoff blocked: {error}')
-            is_plan_compatible = False
         if self._sortie.start_takeoff(
             state.evidence.connection_epoch if state is not None else 0,
             now_ns,

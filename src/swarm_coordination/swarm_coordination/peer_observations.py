@@ -90,32 +90,3 @@ def check_peer_sequence(
 def is_peer_receipt_fresh(receipt: PeerReceipt, now_ns: int, timeout_ns: int) -> bool:
     """Use only the receiver clock to determine whether the observation has expired."""
     return type(now_ns) is int and 0 <= now_ns - receipt.received_at_ns < timeout_ns
-
-
-class PeerObservationWindow:
-    """Accept increasing samples for one source and expire them on the receiver clock."""
-
-    def __init__(self, namespace: str, aircraft_id: str, boot_id: str, timeout_ns: int) -> None:
-        """Bind a manifest namespace and aircraft ID to one locally verified boot ID."""
-        if isinstance(timeout_ns, bool) or not isinstance(timeout_ns, int) or timeout_ns <= 0:
-            message = 'peer timeout must be a positive integer in nanoseconds'
-            raise ValueError(message)
-        self._binding = PeerBinding(namespace, aircraft_id, boot_id)
-        self._timeout_ns = timeout_ns
-        self._receipt: PeerReceipt | None = None
-
-    def observe(self, topic: str, sample: PeerSequence, received_at_ns: int) -> bool:
-        """Accept a matching sample once and remember its local monotonic arrival."""
-        receipt = check_peer_sequence(self._binding, self._receipt, topic, sample, received_at_ns)
-        if receipt is None:
-            return False
-        self._receipt = receipt
-        return True
-
-    def latest(self, now_ns: int) -> PeerSequence | None:
-        """Return an accepted sample while its age is below the configured timeout."""
-        if self._receipt is not None and is_peer_receipt_fresh(
-            self._receipt, now_ns, self._timeout_ns
-        ):
-            return self._receipt.sample
-        return None

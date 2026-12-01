@@ -6,8 +6,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase, main
 
 from swarm_coordination.ground_intent import GroundIntent, GroundIntentDirectory
-from swarm_coordination.local_sortie import LocalEvidence, LocalSortie, TakeoffAdmission
-from swarm_coordination.sector_observations import TaskStatus
+from swarm_coordination.local_sortie import LocalEvidence, LocalSortie, TakeoffAdmission, TaskStatus
 
 WAYPOINTS = 4
 EPOCH = 17
