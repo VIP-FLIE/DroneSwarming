@@ -6,6 +6,10 @@ has its own Pi and flight controller. Peers coordinate directly. Ground control 
 landing, and carries no swarm coordination traffic.
 [Version pins](../../.env) · [Current architecture](../architecture/README.md)
 
+Use the [remaining-work checklist](REMAINING-WORK.md) for open implementation decisions, regression
+tests, and deployment qualification. The numbered plans retain their original scope and acceptance
+criteria. Completed runs are recorded in the [implementation validation report](../testing/IMPLEMENTATION-VALIDATION.md).
+
 ## Work packages
 
 - [ ] [01. Telemetry, clocks, and frames](01-telemetry-clocks-and-frames.md)
