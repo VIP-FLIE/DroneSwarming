@@ -4,6 +4,7 @@
 import json
 import math
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import NoReturn, cast
 
 from .lawnmower import (
@@ -101,20 +102,6 @@ def _points(value: JsonValue, minimum_count: int, maximum_count: int) -> list[Po
     return [_point(point) for point in value]
 
 
-def _route(points: list[Point]) -> list[Point]:
-    """Preserve route order and reject repeated consecutive destinations."""
-    waypoints: list[Point] = []
-    for index, point in enumerate(points):
-        if index + 1 < len(points):
-            next_point: Point = points[index + 1]
-            east_delta_m: float = next_point.east_m - point.east_m
-            north_delta_m: float = next_point.north_m - point.north_m
-            if math.hypot(east_delta_m, north_delta_m) <= 0.0:
-                raise ValueError('consecutive waypoints must differ')
-        waypoints.append(Point(point.east_m, point.north_m))
-    return waypoints
-
-
 def expand_path(
     path: dict[str, JsonValue],
     maximum_distance_m: float,
@@ -124,7 +111,9 @@ def expand_path(
     if path_type == 'waypoints':
         object_fields(path, {'type', 'points'})
         points: list[Point] = _points(path['points'], 1, MAXIMUM_MISSION_WAYPOINTS)
-        return _route(points), None
+        if any(current == following for current, following in pairwise(points)):
+            raise ValueError('consecutive waypoints must differ')
+        return points, None
     if path_type == 'circle':
         object_fields(
             path,

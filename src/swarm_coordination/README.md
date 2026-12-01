@@ -16,17 +16,15 @@ and PX4 failsafe status from its local `vehicle_state` at 4 Hz. It reports task 
 - Record the receiver's monotonic arrival time in nanoseconds for each accepted sample. Duplicate,
   reordered, or mismatched samples leave the recorded arrival and sequence unchanged.
 - Treat the peer's observation as unknown at startup and when its accepted sample reaches the
-  timeout. An increasing sample can refresh the same boot after expiry. A different boot needs
-  a new receiver-local identity binding. Rebind to the verified new boot with a new window, and
-  keep prior boots retired. Keep the peer's assigned sector and recovery volume reserved during
-  expiry and session changes.
+  timeout. An increasing sample can refresh the same boot after expiry. The running transport
+  accepts only its commissioned boot, and a different boot requires a new verified launch binding.
+  Keep the peer's assigned sector and recovery volume reserved during expiry and session changes.
 
 ## Synthetic fixed sectors
 
 The [two-sector reservation example](../mission_planner/examples/synthetic/two-sector-reservations.json)
 uses the aircraft IDs in the [synthetic fleet manifest](../drone_bringup/config/simulated_fleet.json).
-It is input to `SyntheticSectorReceiver`. The fixture exercises the reservation contract with the
-flight command gate disabled.
+The plan validator exercises the reservation contract with the flight command gate disabled.
 
 - Preload the same UTF-8 JSON file on each receiver and supply the independently approved SHA-256 digest
   of its exact bytes. Version 1 combines a `site_id`, `plan_id`, one WGS84 and AMSL `site_origin`, and
@@ -38,16 +36,8 @@ flight command gate disabled.
   zero extents, and contact or overlap between any two aircraft's phase volumes. The
   [conflicting fixture](test/fixtures/conflicting-reservations.json) crosses a survey and return volume.
   Route containment, tracking, stopping, geofences, and measured recovery margins require flight evidence.
-- Each receiver binds its configured peer namespace and aircraft ID to a boot ID using separately
-  supplied, receiver-local session evidence. Repeating the current binding preserves its sequence and
-  expiry. Rebinding retires the previous boot for the lifetime of the receiver and makes observations unknown
-  until a compatible sample arrives.
-- An accepted report with a mismatched plan digest or task ID blocks the simulated local assignment
-  with a diagnostic until a compatible report arrives in the current verified session. Expiry and a
-  new binding preserve the diagnostic.
-- A missing or expired observation leaves all reservations with their preassigned owners. Each receiver
-  can still resolve its own validated, disjoint assignment unless it has unresolved mismatch evidence.
-  Reported completion and grounding also preserve every reservation for the sortie.
+- All reservations remain with their preassigned owners for the sortie through observation expiry,
+  reported completion, and grounding.
 
 Run the deterministic suites from the repository root:
 
@@ -69,6 +59,9 @@ meter of clearance inside the declared boxes.
   the declared climb, and an explicit WGS84 landing destination. Departure requires fresh identity-verified local
   landed/disarmed telemetry and a climb inside the declared departure and hold reserves. The
   coordinator also requires a current, compatible, boot-bound observation from every configured peer.
+- The transport validates boot identity, sample order, and freshness. The coordinator latches a plan digest
+  or task ID mismatch until the transport accepts a compatible report from that peer. Unknown task reports
+  and expiry preserve the diagnostic.
 - The local operator creates a regular `takeoff` marker in the aircraft's private sortie directory.
   A rejected attempt needs a new marker. An accepted attempt writes `takeoff.dispatched` before
   submitting the action. The directory lock allows one coordinator to act on the markers.

@@ -7,6 +7,15 @@ from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
 
+def _typed_parameters(
+    value_type: type[bool] | type[float] | type[int] | type[str], *names: str
+) -> dict[str, ParameterValue]:
+    """Bind each named launch argument to its ROS parameter type."""
+    return {
+        name: ParameterValue(LaunchConfiguration(name), value_type=value_type) for name in names
+    }
+
+
 def generate_launch_description() -> LaunchDescription:
     """Define vehicle and mission nodes with launch-time parameters."""
     namespace = LaunchConfiguration('namespace')
@@ -14,41 +23,19 @@ def generate_launch_description() -> LaunchDescription:
     log_level = LaunchConfiguration('log_level')
 
     flight_settings = {
-        'enable_flight_commands': ParameterValue(
-            LaunchConfiguration('enable_flight_commands'), value_type=bool
+        **_typed_parameters(
+            bool,
+            'enable_flight_commands',
+            'require_explicit_landing',
+            'require_verified_px4_identity',
         ),
-        'flight_capability_profile': ParameterValue(
-            LaunchConfiguration('flight_capability_profile'), value_type=str
-        ),
-        'native_takeoff_altitude_m': ParameterValue(
-            LaunchConfiguration('native_takeoff_altitude_m'), value_type=float
-        ),
-        'require_explicit_landing': ParameterValue(
-            LaunchConfiguration('require_explicit_landing'), value_type=bool
-        ),
-        'require_verified_px4_identity': ParameterValue(
-            LaunchConfiguration('require_verified_px4_identity'), value_type=bool
-        ),
-        'local_supervisor_socket': ParameterValue(
-            LaunchConfiguration('local_supervisor_socket'), value_type=str
-        ),
+        **_typed_parameters(str, 'flight_capability_profile', 'local_supervisor_socket'),
+        **_typed_parameters(float, 'native_takeoff_altitude_m', 'telemetry_timeout_sec'),
     }
-    orbit_limits = {
-        parameter: ParameterValue(LaunchConfiguration(parameter), value_type=float)
-        for parameter in (
-            'max_orbit_radius_m',
-            'max_orbit_speed_mps',
-            'max_orbit_center_distance_m',
-        )
-    }
-    route_limits = {
-        'maximum_plan_altitude_m': ParameterValue(
-            LaunchConfiguration('maximum_plan_altitude_m'), value_type=float
-        ),
-        'maximum_plan_distance_m': ParameterValue(
-            LaunchConfiguration('maximum_plan_distance_m'), value_type=float
-        ),
-    }
+    orbit_limits = _typed_parameters(
+        float, 'max_orbit_radius_m', 'max_orbit_speed_mps', 'max_orbit_center_distance_m'
+    )
+    route_limits = _typed_parameters(float, 'maximum_plan_altitude_m', 'maximum_plan_distance_m')
 
     launch_arguments = [
         DeclareLaunchArgument(
@@ -138,35 +125,19 @@ def generate_launch_description() -> LaunchDescription:
             {
                 'mission_connection_url': LaunchConfiguration('mission_connection_url'),
                 'px4_topic_prefix': px4_topic_prefix,
-                'px4_command_transport': ParameterValue(
-                    LaunchConfiguration('px4_command_transport'), value_type=str
-                ),
-                'px4_system_id': ParameterValue(
-                    LaunchConfiguration('px4_system_id'), value_type=int
-                ),
+                **_typed_parameters(str, 'px4_command_transport'),
+                **_typed_parameters(int, 'px4_system_id'),
                 **flight_settings,
                 **route_limits,
-                'setpoint_rate_hz': ParameterValue(
-                    LaunchConfiguration('setpoint_rate_hz'), value_type=float
-                ),
-                'telemetry_timeout_sec': ParameterValue(
-                    LaunchConfiguration('telemetry_timeout_sec'), value_type=float
-                ),
-                'default_navigation_timeout_sec': ParameterValue(
-                    LaunchConfiguration('default_navigation_timeout_sec'), value_type=float
-                ),
-                'default_position_tolerance_m': ParameterValue(
-                    LaunchConfiguration('default_position_tolerance_m'), value_type=float
-                ),
                 **orbit_limits,
-                'command_ack_timeout_sec': ParameterValue(
-                    LaunchConfiguration('command_ack_timeout_sec'), value_type=float
-                ),
-                'transition_timeout_sec': ParameterValue(
-                    LaunchConfiguration('transition_timeout_sec'), value_type=float
-                ),
-                'takeoff_timeout_sec': ParameterValue(
-                    LaunchConfiguration('takeoff_timeout_sec'), value_type=float
+                **_typed_parameters(
+                    float,
+                    'setpoint_rate_hz',
+                    'default_navigation_timeout_sec',
+                    'default_position_tolerance_m',
+                    'command_ack_timeout_sec',
+                    'transition_timeout_sec',
+                    'takeoff_timeout_sec',
                 ),
             }
         ],
@@ -199,25 +170,15 @@ def generate_launch_description() -> LaunchDescription:
             {
                 **flight_settings,
                 **orbit_limits,
-                'telemetry_timeout_sec': ParameterValue(
-                    LaunchConfiguration('telemetry_timeout_sec'), value_type=float
-                ),
                 'vehicle_id': LaunchConfiguration('vehicle_id'),
                 **route_limits,
-                'starting_position_timeout_sec': ParameterValue(
-                    LaunchConfiguration('starting_position_timeout_sec'), value_type=float
-                ),
-                'action_server_timeout_sec': ParameterValue(
-                    LaunchConfiguration('action_server_timeout_sec'), value_type=float
-                ),
-                'child_result_timeout_sec': ParameterValue(
-                    LaunchConfiguration('child_result_timeout_sec'), value_type=float
-                ),
-                'default_waypoint_timeout_sec': ParameterValue(
-                    LaunchConfiguration('default_waypoint_timeout_sec'), value_type=float
-                ),
-                'maximum_mission_duration_sec': ParameterValue(
-                    LaunchConfiguration('maximum_mission_duration_sec'), value_type=float
+                **_typed_parameters(
+                    float,
+                    'starting_position_timeout_sec',
+                    'action_server_timeout_sec',
+                    'child_result_timeout_sec',
+                    'default_waypoint_timeout_sec',
+                    'maximum_mission_duration_sec',
                 ),
             }
         ],

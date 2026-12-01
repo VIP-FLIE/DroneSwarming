@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
-from uuid import uuid4
 
 from launch import LaunchContext, LaunchDescription
 from launch.actions import (
@@ -19,6 +17,7 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
+from drone_bringup.fleet_launch import peer_launch_parameters
 from drone_bringup.fleet_manifest import load_fleet_manifest
 from swarm_coordination.ground_intent import GroundIntentDirectory
 from swarm_coordination.sector_plan import load_sector_plan
@@ -48,50 +47,35 @@ def _include_aircraft(context: LaunchContext) -> list[GroupAction]:
             intent.close()
 
     child_launch = str(Path(__file__).with_name('single_vehicle.launch.py'))
-    boot_ids = {identity.vehicle_id: uuid4().hex for identity in manifest}
-    groups: list[GroupAction] = []
-    for identity in manifest:
-        launch_arguments = identity.launch_arguments()
-        launch_arguments['enable_flight_commands'] = str(enable).lower()
-        bindings = [
-            [peer.namespace, peer.vehicle_id, boot_ids[peer.vehicle_id]]
-            for peer in manifest
-            if peer != identity
-        ]
-        groups.append(
-            GroupAction(
-                [
-                    IncludeLaunchDescription(
-                        PythonLaunchDescriptionSource(child_launch),
-                        launch_arguments=launch_arguments.items(),
-                    ),
-                    Node(
-                        package='swarm_coordination',
-                        executable='sector_coordinator',
-                        exec_name=f'sector_coordinator_{identity.vehicle_id}',
-                        namespace=identity.namespace,
-                        parameters=[
-                            {
-                                'aircraft_id': ParameterValue(identity.vehicle_id, value_type=str),
-                                'boot_id': ParameterValue(
-                                    boot_ids[identity.vehicle_id], value_type=str
-                                ),
-                                'peer_bindings': ParameterValue(
-                                    json.dumps(bindings), value_type=str
-                                ),
-                                'sector_plan_path': str(plan_path),
-                                'sector_plan_sha256': ParameterValue(
-                                    approved_sha256, value_type=str
-                                ),
-                                'ground_intent_directory': str(root / identity.vehicle_id),
-                                'enable_simulated_commands': enable,
-                            },
-                        ],
-                    ),
-                ],
-            )
+    peer_parameters = peer_launch_parameters(manifest)
+    return [
+        GroupAction(
+            [
+                IncludeLaunchDescription(
+                    PythonLaunchDescriptionSource(child_launch),
+                    launch_arguments=identity.launch_arguments(
+                        enable_flight_commands=enable
+                    ).items(),
+                ),
+                Node(
+                    package='swarm_coordination',
+                    executable='sector_coordinator',
+                    exec_name=f'sector_coordinator_{identity.vehicle_id}',
+                    namespace=identity.namespace,
+                    parameters=[
+                        {
+                            **peer_parameters[identity.vehicle_id],
+                            'sector_plan_path': str(plan_path),
+                            'sector_plan_sha256': ParameterValue(approved_sha256, value_type=str),
+                            'ground_intent_directory': str(root / identity.vehicle_id),
+                            'enable_simulated_commands': enable,
+                        },
+                    ],
+                ),
+            ],
         )
-    return groups
+        for identity in manifest
+    ]
 
 
 def generate_launch_description() -> LaunchDescription:

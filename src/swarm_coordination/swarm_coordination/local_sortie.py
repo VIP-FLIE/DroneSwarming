@@ -4,9 +4,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum, auto
+from enum import Enum, StrEnum, auto
 
-from swarm_coordination.sector_observations import TaskStatus
+
+class TaskStatus(StrEnum):
+    """Describe the sortie state available for peer observations."""
+
+    UNKNOWN = 'unknown'
+    ACCEPTED = 'accepted'
+    EXECUTING = 'executing'
+    COMPLETED = 'completed'
+    GROUNDED = 'grounded'
 
 
 class _MissionPhase(Enum):

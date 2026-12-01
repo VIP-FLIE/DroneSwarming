@@ -94,6 +94,14 @@ class SectorPlan:
     site_origin: GeographicOrigin
     assignments: tuple[SectorAssignment, ...]
 
+    def assignments_for(self, aircraft_ids: set[str]) -> dict[str, SectorAssignment]:
+        """Resolve the fixed assignments for an exact match to the configured fleet."""
+        assignments = {assignment.aircraft_id: assignment for assignment in self.assignments}
+        if assignments.keys() != aircraft_ids:
+            message = 'sector plan aircraft do not match the configured identity set'
+            raise SectorPlanError(message)
+        return assignments
+
 
 def load_sector_plan(path: Path, *, approved_sha256: str) -> SectorPlan:
     """Check the independently approved digest, full schema, and fleet separation."""
