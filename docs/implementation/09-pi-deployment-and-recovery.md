@@ -103,9 +103,37 @@ restart attempt that timed out while the old DDS endpoint was still discoverable
 
 Run commands and simulation limits are in [PX4 recovery scenarios](../testing/README.md#px4-recovery-scenarios).
 Raw evidence is under `run-logs/qualification/plan-09-recovery-87db385/`. Open checks include
-Gazebo position-loss injection, simultaneous failsafes, physical RC, commissioned link behavior,
+Additional position-loss profiles, simultaneous failsafes, physical RC, commissioned link behavior,
 and verification of the physical recovery areas. The local Docker cache did not contain the pinned ARM64 base. The host is amd64
 with QEMU AArch64 8.2.2 available.
+
+### Gazebo position-estimate loss
+
+In PX4 v1.17.0, `SimulatorMavlink` handles the GNSS fault emitted by `failure gps off`.
+The pinned Gazebo bridge reads live parameter updates and publishes GNSS without a fix
+when `SIM_GPS_USED` is below 4.
+[PX4 failure injection guide](https://github.com/PX4/PX4-Autopilot/blob/v1.17.0/docs/en/simulation/failsafes.md#sensorsystem-failure) · [Gazebo GNSS callback](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/src/modules/simulation/gz_bridge/GZBridge.cpp#L713)
+
+In the isolated `20261130T235946Z` probe, a native mission was armed and airborne in
+Gazebo Sim 8.15.0 with the pinned PX4 binary. The probe set the simulation-only
+`SIM_GPS_USED` parameter from 10 to 0 over the loopback MAVLink connection.
+`EKF2_NOAID_TOUT=5000000` µs and `COM_POS_FS_EPH=5` m retained their effective defaults.
+Ground-station heartbeats continued. The application used the verified `87db385`
+deployment overlay with `BUILD_TESTING=OFF`. The observation harness was from `af43003`.
+
+| PX4 observation | Time after setting the simulation parameter |
+| --- | --- |
+| Firmware GNSS fix type 0 | 0.004 s |
+| Global and local position invalid | 5.056 s |
+| Armed failsafe in native Descend mode | 5.068 s |
+| Land detector reported ground | 13.756 s |
+| PX4 disarmed | 15.772 s |
+
+Times use the ULog clock. Independent MAVLink also confirmed the loss of fix, reported the
+fallback as Land, and confirmed ground detection and disarm. Gazebo ground truth measured a
+40.410 m maximum horizontal distance from the pre-arm position, within the 75 m simulation
+containment radius. The probe, ULog, parameter readback, and independent observations are under
+`run-logs/qualification/plan-09-position-87db385/`.
 
 ## Acceptance tests
 
