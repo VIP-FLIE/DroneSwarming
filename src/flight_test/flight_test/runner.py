@@ -1524,35 +1524,29 @@ class FlightTestRunner(Node):
 
     def run_case(self) -> dict[str, object]:
         """Execute the selected flight case, attempt recovery, and write evidence."""
-        required_clients_by_case: dict[str, tuple[ActionClient, ...]] = {
-            'FT-00': (self.takeoff_client, self.land_client),
-            'FT-01': (self.mission_client, self.takeoff_client, self.land_client),
-            'FT-02': (self.takeoff_client, self.land_client, self.trajectory_client),
-            'FT-03': (self.takeoff_client, self.land_client, self.orbit_client),
-            'FT-04': (self.takeoff_client, self.land_client, self.trajectory_client),
-            'FT-05': (self.takeoff_client, self.land_client, self.trajectory_client),
-            'FT-06': (self.takeoff_client, self.land_client, self.navigation_client),
-            'FT-07': (self.takeoff_client, self.land_client, self.navigation_client),
+        flight_clients = (self.takeoff_client, self.land_client)
+        trajectory_clients = (*flight_clients, self.trajectory_client)
+        navigation_clients = (*flight_clients, self.navigation_client)
+        cases: dict[str, tuple[Callable[[], None], tuple[ActionClient, ...]]] = {
+            'FT-00': (self._run_takeoff_hover_land, flight_clients),
+            'FT-01': (self._run_square_mission, (self.mission_client, *flight_clients)),
+            'FT-02': (self._run_stop_and_return, trajectory_clients),
+            'FT-03': (self._run_orbit, (*flight_clients, self.orbit_client)),
+            'FT-04': (self._run_search_lanes, trajectory_clients),
+            'FT-05': (self._run_altitude_steps, trajectory_clients),
+            'FT-06': (self._run_cancel_navigation, navigation_clients),
+            'FT-07': (self._run_geographic_navigation, navigation_clients),
         }
         started_at_utc: str = datetime.now(UTC).isoformat()
-        case_method_by_id: dict[str, Callable[[], None]] = {
-            'FT-00': self._run_takeoff_hover_land,
-            'FT-01': self._run_square_mission,
-            'FT-02': self._run_stop_and_return,
-            'FT-03': self._run_orbit,
-            'FT-04': self._run_search_lanes,
-            'FT-05': self._run_altitude_steps,
-            'FT-06': self._run_cancel_navigation,
-            'FT-07': self._run_geographic_navigation,
-        }
         status: str = 'passed'
         failure_message: str | None = None
         self.case_started_monotonic_sec = time.monotonic()
         try:
-            self._wait_for_ready(60.0, required_clients_by_case[self.case_id])
+            run_scenario, required_clients = cases[self.case_id]
+            self._wait_for_ready(60.0, required_clients)
             self.case_start_sample_index = len(self.samples)
             self.case_active = True
-            case_method_by_id[self.case_id]()
+            run_scenario()
             final_sample: FlightSample = self._current_sample()
             if not final_sample.is_landed_and_disarmed:
                 raise FlightTestFailure(
@@ -1606,15 +1600,14 @@ class FlightTestRunner(Node):
             result['orbit_center_type'] = 'virtual local_enu point'
             result['building_fixture_configured'] = False
             result['contact_monitor_configured'] = False
-        (self.artifact_directory / 'action-events.json').write_text(
-            json.dumps(self.action_events, indent=2) + '\n', encoding='utf-8'
-        )
-        (self.artifact_directory / 'assertions.json').write_text(
-            json.dumps(self.assertions, indent=2) + '\n', encoding='utf-8'
-        )
-        (self.artifact_directory / 'case-result.json').write_text(
-            json.dumps(result, indent=2) + '\n', encoding='utf-8'
-        )
+        for filename, contents in (
+            ('action-events.json', self.action_events),
+            ('assertions.json', self.assertions),
+            ('case-result.json', result),
+        ):
+            (self.artifact_directory / filename).write_text(
+                json.dumps(contents, indent=2) + '\n', encoding='utf-8'
+            )
         failed_assertions: list[dict[str, object]] = [
             assertion for assertion in self.assertions if assertion.get('passed') is False
         ]

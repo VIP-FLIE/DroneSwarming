@@ -682,20 +682,18 @@ bool VehicleControlNode::reserve_goal(
   }
   if (!has_fresh_control_telemetry(telemetry, true)) {
     const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
-    const double position_age_sec = telemetry.local_observation.source_timestamp_us != 0U ?
-      std::chrono::duration<double>(now - telemetry.local_observation.received).count() :
-      std::numeric_limits<double>::quiet_NaN();
-    const double status_age_sec = telemetry.status_observation.source_timestamp_us != 0U ?
-      std::chrono::duration<double>(now - telemetry.status_observation.received).count() :
-      std::numeric_limits<double>::quiet_NaN();
-    const double land_age_sec = telemetry.land_observation.source_timestamp_us != 0U ?
-      std::chrono::duration<double>(now - telemetry.land_observation.received).count() :
-      std::numeric_limits<double>::quiet_NaN();
+    const auto observation_age_sec = [now](const TelemetryObservation & observation) {
+        return observation.source_timestamp_us != 0U ?
+          std::chrono::duration<double>(now - observation.received).count() :
+          std::numeric_limits<double>::quiet_NaN();
+      };
     RCLCPP_WARN(
       get_logger(), "Rejecting %s: telemetry unavailable or stale (position_valid=%s, "
       "position_age=%.2f s, status_age=%.2f s, land_age=%.2f s, position/status_limit=%.2f s, land_limit=%.2f s)",
-      goal_name, telemetry.position_valid ? "true" : "false", position_age_sec,
-      status_age_sec, land_age_sec, telemetry_timeout_sec_,
+      goal_name, telemetry.position_valid ? "true" : "false",
+      observation_age_sec(telemetry.local_observation),
+      observation_age_sec(telemetry.status_observation),
+      observation_age_sec(telemetry.land_observation), telemetry_timeout_sec_,
       std::max(telemetry_timeout_sec_, minimum_land_state_timeout_sec));
     return false;
   }
@@ -738,18 +736,16 @@ bool VehicleControlNode::reserve_goal(
   }
   const bool can_enter_offboard = owns_offboard || telemetry.navigation_state ==
     px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_LOITER;
+  const bool requires_airborne_entry =
+    kind == GoalKind::Navigate || kind == GoalKind::FollowTrajectory || kind == GoalKind::Orbit;
+  const bool requires_rotary_wing = kind == GoalKind::OnboardMission || kind == GoalKind::Orbit;
   if (((kind == GoalKind::Takeoff || kind == GoalKind::OnboardMission) &&
     (telemetry.armed || !telemetry.landed)) || (kind == GoalKind::Takeoff && telemetry.offboard) ||
     (is_native_takeoff && (!can_start_native_takeoff(telemetry) ||
     telemetry.navigation_state == px4_msgs::msg::VehicleStatus::NAVIGATION_STATE_AUTO_TAKEOFF)) ||
-    (kind == GoalKind::OnboardMission && (telemetry.in_transition_mode ||
+    (requires_rotary_wing && (telemetry.in_transition_mode ||
     telemetry.vehicle_type != px4_msgs::msg::VehicleStatus::VEHICLE_TYPE_ROTARY_WING)) ||
-    (kind == GoalKind::Navigate && (!telemetry.armed || !can_enter_offboard || telemetry.landed)) ||
-    (kind == GoalKind::FollowTrajectory &&
-    (!telemetry.armed || !can_enter_offboard || telemetry.landed)) ||
-    (kind == GoalKind::Orbit && (!telemetry.armed || !can_enter_offboard || telemetry.landed ||
-    telemetry.in_transition_mode || telemetry.vehicle_type !=
-    px4_msgs::msg::VehicleStatus::VEHICLE_TYPE_ROTARY_WING)) ||
+    (requires_airborne_entry && (!telemetry.armed || !can_enter_offboard || telemetry.landed)) ||
     (kind == GoalKind::Land && !telemetry.armed && !telemetry.landed))
   {
     RCLCPP_WARN(

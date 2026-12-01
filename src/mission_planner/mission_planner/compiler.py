@@ -143,49 +143,47 @@ def _encode_positive_float32(
     return encoded
 
 
-def project_path(
+def _project_gps_path(
     path: dict[str, JsonValue], altitude_amsl_m: float
-) -> tuple[dict[str, JsonValue], GeographicOrigin]:
-    """Use a path-derived shared anchor so fleet GPS routes expand identically."""
-    anchor: GeographicOrigin | None = None
-
-    def project_point(value: JsonValue) -> list[JsonValue]:
-        """Project each geographic vertex into the path's shared planning frame."""
-        nonlocal anchor
-        position: GeographicOrigin = geographic_pair(value, altitude_amsl_m)
-        if anchor is None:
-            anchor = position
-        east_m, north_m, _ = geographic_to_enu(position, anchor)
-        return [east_m, north_m]
-
+) -> tuple[dict[str, JsonValue], GeographicOrigin, tuple[GeographicOrigin, ...] | None]:
+    """Project around the first coordinate and retain the original GPS waypoints."""
     projected: dict[str, JsonValue] = dict(path)
-    if path.get('type') == 'waypoints':
-        points: JsonValue = path.get('points')
-        if not isinstance(points, list) or not 1 <= len(points) <= MAXIMUM_MISSION_WAYPOINTS:
+    target = projected
+    path_type = path.get('type')
+    if path_type == 'waypoints':
+        field = 'points'
+        coordinates = path.get(field)
+        if not isinstance(coordinates, list) or not 1 <= len(coordinates) <= MAXIMUM_MISSION_WAYPOINTS:
             raise ValueError('waypoint count must be between 1 and 256')
-        projected['points'] = [project_point(point) for point in points]
-    elif path.get('type') == 'circle':
-        projected['center'] = project_point(path.get('center'))
-    elif path.get('type') == 'lawnmower':
-        area: dict[str, JsonValue] = object_fields(
-            path.get('area'), {'type'}, {'vertices', 'center', 'radius_m'}
+    elif path_type == 'circle':
+        field = 'center'
+        coordinates = [path.get(field)]
+    elif path_type == 'lawnmower':
+        target = dict(
+            object_fields(path.get('area'), {'type'}, {'vertices', 'center', 'radius_m'})
         )
-        projected_area: dict[str, JsonValue] = dict(area)
-        if area['type'] == 'polygon':
-            vertices: JsonValue = area.get('vertices')
-            if not isinstance(vertices, list) or not 3 <= len(vertices) <= 512:
+        projected['area'] = target
+        if target['type'] == 'polygon':
+            field = 'vertices'
+            coordinates = target.get(field)
+            if not isinstance(coordinates, list) or not 3 <= len(coordinates) <= 512:
                 raise ValueError('polygon vertex count must be between 3 and 512')
-            projected_area['vertices'] = [project_point(vertex) for vertex in vertices]
-        elif area['type'] == 'circle':
-            projected_area['center'] = project_point(area.get('center'))
+        elif target['type'] == 'circle':
+            field = 'center'
+            coordinates = [target.get(field)]
         else:
             raise ValueError('lawnmower area type must be polygon or circle')
-        projected['area'] = projected_area
     else:
         raise ValueError('path type must be waypoints, circle, or lawnmower')
-    if anchor is None:
-        raise ValueError('GPS path has no coordinates')
-    return projected, anchor
+
+    positions = tuple(geographic_pair(point, altitude_amsl_m) for point in coordinates)
+    anchor = positions[0]
+    projected_coordinates: list[JsonValue] = []
+    for position in positions:
+        east_m, north_m, _ = geographic_to_enu(position, anchor)
+        projected_coordinates.append([east_m, north_m])
+    target[field] = projected_coordinates[0] if field == 'center' else projected_coordinates
+    return projected, anchor, positions if path_type == 'waypoints' else None
 
 
 def parse_intent(entry: dict[str, JsonValue]) -> FlightIntent:
@@ -245,14 +243,7 @@ def parse_intent(entry: dict[str, JsonValue]) -> FlightIntent:
         )
     geographic_waypoints: tuple[GeographicOrigin, ...] | None = None
     if frame == 'wgs84' and altitude_amsl_m is not None:
-        if path.get('type') == 'waypoints':
-            points: JsonValue = path.get('points')
-            if not isinstance(points, list) or not 1 <= len(points) <= MAXIMUM_MISSION_WAYPOINTS:
-                raise ValueError('waypoint count must be between 1 and 256')
-            geographic_waypoints = tuple(
-                geographic_pair(point, altitude_amsl_m) for point in points
-            )
-        path, origin = project_path(path, altitude_amsl_m)
+        path, origin, geographic_waypoints = _project_gps_path(path, altitude_amsl_m)
     waypoints, orbit = expand_path(path, HARD_MAXIMUM_DISTANCE_M)
     if any(math.hypot(*point) > HARD_MAXIMUM_DISTANCE_M for point in waypoints):
         raise ValueError('path exceeds the 1000 m hard planning envelope')
