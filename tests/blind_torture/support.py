@@ -6,6 +6,7 @@ import json
 import math
 import os
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -34,6 +35,8 @@ from swarm_interfaces.action import (
 )
 from swarm_interfaces.msg import GeographicPosition, TrajectoryPoint, VehicleState
 from swarm_interfaces.srv import PlanFlight
+from torture_provenance import sha256_file
+from torture_runner import verify_isolation
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -118,7 +121,11 @@ def geographic(
 def starting_state(*, airborne: bool = False) -> VehicleState:
     """Provide a finite, internally consistent telemetry baseline."""
     state = VehicleState()
-    state.header.frame_id = 'local_enu'
+    state.header.frame_id = 'blind/local_enu'
+    state.connection_epoch = 1
+    state.status_valid = True
+    state.land_state_valid = True
+    state.heading_revision = 1
     state.position = point(0.0, 0.0, 3.0 if airborne else 0.0)
     state.position_valid = True
     state.velocity_valid = True
@@ -191,6 +198,7 @@ class WireCase(unittest.TestCase):
 
     def setUp(self) -> None:
         """Start the probe executor and register bounded cleanup."""
+        verify_isolation('213')
         ARTIFACT_DIRECTORY.mkdir(parents=True, exist_ok=True)
         self.trace_file = (ARTIFACT_DIRECTORY / 'wire.jsonl').open('a', encoding='utf-8')
         self.addCleanup(self.trace_file.close)
@@ -219,7 +227,8 @@ class WireCase(unittest.TestCase):
         self.executor.shutdown(timeout_sec=3.0)
         self.spin_thread.join(timeout=3.0)
         if self.spin_thread.is_alive():
-            self.fail('ROS probe executor failed to shut down')
+            message = 'ROS probe executor failed to shut down'
+            raise RuntimeError(message)
 
     def tearDown(self) -> None:
         """Check node and probe liveness before cleanup terminates processes."""
@@ -227,14 +236,28 @@ class WireCase(unittest.TestCase):
 
     def stop_processes(self) -> None:
         """Terminate and reap every node owned by this fixture."""
+        failed_shutdowns: dict[int, int | None] = {}
         for process in reversed(self.processes):
+            shutdown_signal = None
             if process.poll() is None:
                 process.terminate()
+                shutdown_signal = signal.SIGTERM
                 try:
                     process.wait(timeout=3.0)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=3.0)
+                    shutdown_signal = signal.SIGKILL
+            self.trace(
+                'process_exit',
+                pid=process.pid,
+                exit_code=process.returncode,
+                shutdown_signal=shutdown_signal,
+            )
+            if process.returncode != 0:
+                failed_shutdowns[process.pid] = process.returncode
+        if failed_shutdowns:
+            self.fail(f'Node shutdown errors by PID: {failed_shutdowns}')
 
     def publish_telemetry(self) -> None:
         """Publish synthetic state until the stream is disabled."""
@@ -265,7 +288,8 @@ class WireCase(unittest.TestCase):
         """Discover installed executable metadata without opening source files."""
         ros_cli = shutil.which('ros2')
         if ros_cli is None:
-            self.fail('The ROS 2 CLI is not installed or sourced')
+            message = 'The ROS 2 CLI is not installed or sourced'
+            raise RuntimeError(message)
         listing = subprocess.run(  # noqa: S603 - Fixed arguments query installed package metadata.
             [ros_cli, 'pkg', 'executables', package],
             check=True,
@@ -303,7 +327,9 @@ class WireCase(unittest.TestCase):
         # The executable comes from installed package metadata. Arguments do not use a shell.
         process = subprocess.Popen(command, stdout=log_file, stderr=subprocess.STDOUT)  # noqa: S603
         self.processes.append(process)
-        self.trace('launch', command=command, pid=process.pid)
+        self.trace(
+            'launch', command=command, pid=process.pid, executable_sha256=sha256_file(executable)
+        )
         return process
 
     def healthy(self) -> None:
@@ -523,6 +549,10 @@ class VehiclePeer:
                 result.completed_waypoints = len(handle.request.waypoint_positions)
             if isinstance(result, Land.Result):
                 result.landed = result.success
+                if result.success:
+                    self.case.state.armed = False
+                    self.case.state.offboard = False
+                    self.case.state.landed = True
             if result.success:
                 handle.succeed()
             else:

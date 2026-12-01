@@ -2,11 +2,16 @@
 <package format="3">
   <name>swarm_coordination</name>
   <version>0.1.0</version>
-  <description>Scaffold for future distributed swarm coordination.</description>
+  <description>Fixed-sector coordination and receiver-local peer observations for isolated simulation.</description>
   <maintainer email="maintainer@example.com">DroneSwarming maintainers</maintainer>
   <license>BSD-3-Clause</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_cmake_python</buildtool_depend>
+  <depend>swarm_geometry</depend>
   <depend>swarm_interfaces</depend>
+  <exec_depend>action_msgs</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>rcl_interfaces</exec_depend>
   <export>
     <build_type>ament_cmake</build_type>
   </export>

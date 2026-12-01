@@ -9,6 +9,9 @@ string message
 # Fixed geographic destinations, independent of the vehicle estimator origin.
 float32 takeoff_altitude_m
 swarm_interfaces/GeographicPosition[] waypoint_positions
+# An explicit WGS84 and AMSL recovery destination for embedded native landing.
+bool has_explicit_landing_position
+swarm_interfaces/GeographicPosition landing_position
 float32 position_tolerance_m
 bool orbit_after_waypoints
 swarm_interfaces/GeographicPosition orbit_center_geographic

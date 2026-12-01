@@ -11,24 +11,33 @@ import time
 import unittest
 from pathlib import Path
 
+import launch_testing.actions
+import launch_testing.markers
 import rclpy
 from action_msgs.msg import GoalStatus
 from ament_index_python.packages import get_package_prefix
+from geometry_msgs.msg import Point
+from launch import LaunchDescription
+from mission_planner.flight_plan import JsonValue
+from mission_planner.geography import GeographicOrigin, enu_to_geographic, geographic_to_enu
+from mission_planner.node import MissionPlanner
 from rclpy.action import ActionClient, ActionServer, CancelResponse
-from rclpy.action.server import ServerGoalHandle
 from rclpy.action.client import ClientGoalHandle
+from rclpy.action.server import ServerGoalHandle
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
 from rclpy.task import Future
 from swarm_interfaces.action import ExecuteFlightPlan, FlyMission, Land
 from swarm_interfaces.msg import GeographicPosition, VehicleState
 from swarm_interfaces.srv import PlanFlight
-from geometry_msgs.msg import Point
 
-from mission_planner.geography import GeographicOrigin, enu_to_geographic, geographic_to_enu
-from mission_planner.node import MissionPlanner
-from mission_planner.flight_plan import JsonValue
+
+@launch_testing.markers.keep_alive
+def generate_test_description() -> LaunchDescription:
+    """Run each planner flow with its own synthetic peers and executor processes."""
+    return LaunchDescription([launch_testing.actions.ReadyToTest()])
 
 
 class VehicleBackend(Node):
@@ -37,7 +46,14 @@ class VehicleBackend(Node):
     def __init__(self, namespace: str, reference: GeographicOrigin) -> None:
         super().__init__('vehicle_backend', namespace=namespace)
         self.state = VehicleState()
-        self.state.header.frame_id = 'local_enu'
+        vehicle_namespace: str = self.get_namespace().strip('/')
+        self.state.header.frame_id = (
+            f'{vehicle_namespace}/local_enu' if vehicle_namespace else 'local_enu'
+        )
+        self.state.connection_epoch = 1
+        self.state.status_valid = True
+        self.state.land_state_valid = True
+        self.state.heading_revision = 1
         self.state.position_valid = True
         self.state.yaw_valid = True
         self.state.landed = True
@@ -60,6 +76,7 @@ class VehicleBackend(Node):
         self.navigation_cancellations = 0
         self.takeoffs = 0
         self.landings = 0
+        self.landing_target: GeographicPosition | None = None
         self.lock = threading.Lock()
         self.publisher = self.create_publisher(VehicleState, 'vehicle_state', 10)
         self.timer = self.create_timer(0.02, self.publish_state)
@@ -129,6 +146,9 @@ class VehicleBackend(Node):
             self.state.holding = True
             if handle.request.land_after_waypoints:
                 self.landings += 1
+                if handle.request.has_explicit_landing_position:
+                    self.landing_target = handle.request.landing_position
+                    self.state.position = self.local_position(self.landing_target)
                 self.state.armed = False
                 self.state.landed = True
         time.sleep(0.06)
@@ -152,7 +172,7 @@ class PlannerExecutionFlow(unittest.TestCase):
     """Check the JSON ingress, pure planner handoff, and per-vehicle execution boundary."""
 
     def setUp(self) -> None:
-        rclpy.init()
+        rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
         self.executor = MultiThreadedExecutor(num_threads=8)
         self.peer = Node('planner_flow_client')
         self.executor.add_node(self.peer)
@@ -163,6 +183,8 @@ class PlannerExecutionFlow(unittest.TestCase):
         self.clients: list[ActionClient] = []
         self.processes: list[subprocess.Popen[bytes]] = []
         self.logs = tempfile.TemporaryFile(mode='w+')
+        self.spin_thread: threading.Thread | None = None
+        self.addCleanup(self.close_fixture)
         executable = (
             Path(get_package_prefix('mission_execution'))
             / 'lib/mission_execution/mission_execution_node'
@@ -186,6 +208,8 @@ class PlannerExecutionFlow(unittest.TestCase):
                         f'vehicle_id:=uav_{index}',
                         '-p',
                         'action_server_timeout_sec:=0.5',
+                        '-p',
+                        'enable_flight_commands:=true',
                     ],
                     stdout=self.logs,
                     stderr=subprocess.STDOUT,
@@ -203,9 +227,15 @@ class PlannerExecutionFlow(unittest.TestCase):
         self.spin_thread.start()
         for client in self.clients:
             self.assertTrue(client.wait_for_server(timeout_sec=5.0))
-        time.sleep(0.1)
+        deadline = time.monotonic() + 5.0
+        while any(backend.publisher.get_subscription_count() == 0 for backend in self.backends):
+            self.assertLess(
+                time.monotonic(), deadline, 'Executors did not discover state publishers'
+            )
+            time.sleep(0.01)
 
-    def tearDown(self) -> None:
+    def close_fixture(self) -> None:
+        """Drain and reap executors before destroying synthetic peers."""
         for backend in self.backends:
             backend.should_hold_navigation = False
         for process in self.processes:
@@ -217,7 +247,8 @@ class PlannerExecutionFlow(unittest.TestCase):
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait(timeout=5.0)
         self.executor.shutdown(timeout_sec=5.0)
-        self.spin_thread.join(timeout=5.0)
+        if self.spin_thread is not None:
+            self.spin_thread.join(timeout=5.0)
         for client in self.clients:
             client.destroy()
         for backend in self.backends:
@@ -231,6 +262,10 @@ class PlannerExecutionFlow(unittest.TestCase):
         self.logs.seek(0)
         print(self.logs.read())
         self.logs.close()
+        for process in self.processes:
+            self.assertEqual(process.returncode, 0)
+        if self.spin_thread is not None:
+            self.assertFalse(self.spin_thread.is_alive())
 
     def wait_future(self, future: Future) -> None:
         deadline: float = time.monotonic() + 5.0
@@ -309,6 +344,34 @@ class PlannerExecutionFlow(unittest.TestCase):
         self.assertAlmostEqual(self.backends[0].navigation_targets[0][0], 10.0, places=6)
         self.assertAlmostEqual(self.backends[1].navigation_targets[0][0], -20.0, places=4)
         self.assertAlmostEqual(self.backends[0].navigation_targets[0][1], 5.0, places=6)
+
+    def test_explicit_landing_reaches_the_child_without_waypoints(self) -> None:
+        """Preserve the planner's geographic recovery location on a zero-waypoint route."""
+        landing = GeographicPosition(latitude_deg=47.0, longitude_deg=8.00001, altitude_amsl_m=500.0)
+        encoded: str = json.dumps(
+            {
+                'version': 2,
+                'missions': [
+                    {
+                        'vehicle_ids': ['uav_1'],
+                        'frame_id': 'relative_enu',
+                        'takeoff_altitude_m': 3.0,
+                        'waypoint_acceptance_radius_m': 0.5,
+                        'path': {'type': 'waypoints', 'points': []},
+                        'landing_position': {
+                            'latitude_deg': landing.latitude_deg,
+                            'longitude_deg': landing.longitude_deg,
+                            'altitude_amsl_m': landing.altitude_amsl_m,
+                        },
+                    }
+                ],
+            }
+        )
+        result = self.start_plan(encoded).get_result_async()
+        self.wait_future(result)
+        self.assertEqual(result.result().status, GoalStatus.STATUS_SUCCEEDED)
+        self.assertEqual(result.result().result.completed_waypoints, 0)
+        self.assertEqual(self.backends[0].landing_target, landing)
 
     def test_invalid_json_or_assignment_never_reaches_vehicle_control(self) -> None:
         for encoded in ('{"version":2,"version":2}', '{"version":2,"missions":[]}'):
@@ -413,7 +476,9 @@ class PlannerExecutionFlow(unittest.TestCase):
         result = self.start_plan(self.relative_plan()).get_result_async()
         self.wait_future(result)
         self.assertEqual(result.result().status, GoalStatus.STATUS_ABORTED)
-        self.assertIn('out-of-bounds', result.result().result.message)
+        self.assertIn(
+            'Waypoint 1 exceeds the 100.000000 m horizontal limit', result.result().result.message
+        )
         self.assertEqual(self.backends[0].takeoffs, 0)
 
     def test_landing_during_planning_ignores_a_late_translation(self) -> None:
@@ -451,7 +516,3 @@ class PlannerExecutionFlow(unittest.TestCase):
             self.assertEqual(self.backends[0].landings, 1)
         finally:
             client.destroy()
-
-
-if __name__ == '__main__':
-    unittest.main()

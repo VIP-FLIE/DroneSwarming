@@ -54,6 +54,11 @@ These entries describe recorded runs. Package-test counts and torture-scenario c
 | [Seeing positive controls](../../run-logs/seeing-positive-3/report.json) and [takeoff harness correction](../../run-logs/seeing-takeoff-fixed/report.json) | Three positive controls passed; the two corrected takeoff scenarios passed. | Earlier positive-control runs failed during harness development. Do not attribute the two initial takeoff errors to production code. |
 | [Stored-route process-loss result](../../run-logs/20261118T221233Z/onboard-process-loss.json) and [interruption result](../../run-logs/20261118T221233Z/onboard-interruptions.json) | Vehicle-control SIGKILL was followed by stored-route completion, landing, and disarming. Native cancellation and landing preemption passed in that session. | The DDS agent and ground station remained available. Complete Pi power loss and combined link loss were not established. |
 
+The November 30 desktop synthetic replay distinguishes middleware request and response loss from
+application rejection. Its paced one-client workload completed all requests and preserved the
+synthetic Land budget. The measurements apply to the pinned Linux amd64 container. Pi and
+hardware qualification remain open. [Load validation](OVERLOAD-VALIDATION.md)
+
 The seeing reports' recorded production source hashes match the current corresponding files. Source hashes alone do not prove which installed libraries or binaries were loaded. One saved planner scenario log names a `1e300` snapshot probe that is absent from the current snapshot corpus, despite the aggregate report's current suite hashes. Preserve this as an evidence-provenance discrepancy and rerun it from an immutable test snapshot. Do not classify it as acceptance of NaN telemetry.
 
 `run-logs/` is ignored by Git. Archive the cited evidence with the release record; these links will be absent in a fresh clone. The blind and seeing suites and `scripts/test-seeing-torture` were untracked at review time and require review and inclusion in the reproducible test baseline.
@@ -64,7 +69,7 @@ P0 items block G1 wherever the affected behavior is reachable. P1 items block G2
 
 ### R1. Make setpoint publication depend on acquired control ownership. P0
 
-**Confirmed defect.** In [`publish_control_setpoint`](../../src/vehicle_control/src/vehicle_control_node.cpp), publication is enabled by `stream_requested_ || (telemetry.offboard && !landed_and_disarmed)`. The timer does not check `enable_flight_commands_`. An airborne Offboard sample can trigger publication after startup without an accepted operation. The initial target is the local origin. Blind and seeing tests observed this behavior.
+**Historical defect.** In [`publish_control_setpoint`](../../src/vehicle_control/src/vehicle_control_node.cpp), publication is enabled by `stream_requested_ || (telemetry.offboard && !landed_and_disarmed)`. The timer does not check `enable_flight_commands_`. An airborne Offboard sample can trigger publication after startup without an accepted operation. The initial target is the local origin. Blind and seeing tests observed this behavior.
 
 - Require flight enablement, explicit application ownership, and an initialized target before any flight-control publication.
 - Define ownership states for idle, Offboard prestream, active operation, retained hold, native mission, landing, and released control. An enum and checked transitions can implement this without adding a framework.
@@ -72,6 +77,8 @@ P0 items block G1 wherever the affected behavior is reachable. P1 items block G2
 - On startup or restart, require explicit reconciliation with the operator and current PX4 mode. Do not infer permission to command from observing Offboard mode.
 - Define what happens when ownership loses fresh telemetry. Continuing a heartbeat must represent a controller that can still satisfy its control contract.
 - Mark startup-only safety parameters read-only, or implement validated changes to effective control state. The controller copies `enable_flight_commands` into a member at startup and has no parameter-update callback. A successful ROS parameter update must not appear to disable an active controller while its effective enablement remains unchanged.
+
+**Checkpoint implementation.** The native profile excludes Offboard operations at both action servers. The simulation profile requires an admitted operation, applicable fresh telemetry, current frame and epoch, and a bounded target before publication. Local goals and retained holds require a 500-millisecond renewable lease on an authenticated local socket, correlated to the exact internal child UUID. Simulated fault cases cover disabled and enabled idle, unclaimed and retained goals, native-Hold handoff, estimator reset, status and position loss, mode takeover, and executor death. Physical recovery still requires the commissioned evidence.
 
 **Completion evidence:** zero commands, `OffboardControlMode`, and setpoints in disabled mode under every synthetic PX4 state; zero unsolicited output after restart in airborne Offboard; no origin target; positive takeoff and retained-hold controls still pass. Verify the corrected behavior in SITL with process and agent restarts.
 
@@ -148,7 +155,7 @@ P0 items block G1 wherever the affected behavior is reachable. P1 items block G2
 
 ### R8. Approve and exercise a PX4 recovery profile. P0
 
-**Missing validation.** One vehicle-control SIGKILL run establishes only one process-loss case. Native missions and Offboard operations have different companion-loss behavior.
+Native missions and Offboard operations have different companion-loss behavior. The [headless recovery scenarios](README.md#px4-recovery-scenarios) exercise process and XRCE-agent loss. The [Plan 09 evidence](../implementation/09-pi-deployment-and-recovery.md#sitl-recovery-evidence) records the simulated conditions and remaining hardware checks.
 
 - Record actual PX4 values for Offboard loss, RC loss, data-link loss, position loss, low battery, geofence action, Return altitude/path, and automatic disarming. Preserve preflight checks.
 - Define whether companion loss during an uploaded route permits completion or requires a different configured recovery. Verify that behavior with the physical communication topology.
@@ -209,7 +216,7 @@ Verify actual endpoint QoS, versioned topic names, source timestamps, and reconn
 - Keep ROS callbacks bounded and long-running work on workers. Measure overload before changing executors or introducing more threads.
 - For retained timed trajectories, assess whether smoother position targets and correctly modeled feedforward are required. Adding velocity to `TrajectorySetpoint` changes PX4 control behavior and requires a separate validated change.
 - Apply repository typing and documentation rules when touching code. `trajectory.cpp` contains deducible `auto` references despite the explicit-type rule, and several helper functions lack the required production-function comments. These are maintenance tasks after flight correctness fixes.
-- Move test-only package discovery into `if(BUILD_TESTING)` in the [vehicle-control build](../../src/vehicle_control/CMakeLists.txt) and [executor build](../../src/mission_execution/CMakeLists.txt). Both currently require `ament_cmake_gtest` even when testing is disabled, while their manifests declare it as a test dependency and the Pi setup excludes test dependencies. Verify a minimal native build and explicitly install test dependencies for qualification runs.
+- Build the [native deployment and qualification workspaces](../setup/HITL-PI-SETUP.md#build-the-deployment-workspace). The vehicle-control and executor packages discover GoogleTest directly only when testing is enabled. The Jazzy interface generator still requires GoogleTest support through its underlay. [Build verification](../implementation/09-pi-deployment-and-recovery.md#build-preparation-checkpoint)
 
 ## Required fault-test matrix
 
@@ -239,7 +246,7 @@ The repetition counts below are proposed project minima. They are not PX4 requir
 ### G0: supervised props-off integration
 
 - [ ] Assign hardware and software maintainers, pilot, and reviewer. Remove all propellers and record the bench power/arming procedure.
-- [ ] Build the reviewed commit on arm64 with pinned dependencies. Run applicable tests with testing enabled; the current Pi guide's `-DBUILD_TESTING=OFF` command alone does not provide test evidence.
+- [ ] Build the reviewed commit on arm64 with pinned dependencies. Run the [qualification build and tests](../setup/HITL-PI-SETUP.md#build-and-test-the-qualification-workspace) and keep their results with the deployment build record.
 - [ ] Verify supply voltage/current margin, wiring retention, serial permissions, cooling, storage, and logs. Pi power loss must not remove flight-controller power.
 - [ ] Document application namespace, `vehicle_id`, DDS prefix/key, PX4 system ID, MAVLink endpoint, and physical airframe identifier in one mapping.
 - [ ] Demonstrate that DDS telemetry and the MAVLink mission endpoint belong to that same physical controller. A command target ID does not authenticate the source of telemetry on a topic.
@@ -280,6 +287,10 @@ Use the current 0.75 m SITL endpoint and drift checks as existing software-test 
 ## Conditions for two drones, then three
 
 G2 permits shifting implementation effort to coordination. Two-vehicle SITL can be used earlier to investigate routing and fault isolation, but it does not close a single-vehicle safety defect.
+
+The fixed-sector synthetic tests preserve preassigned volumes during partition, peer reboot, and reported
+grounding. They reject mismatched plans and touching or overlapping declared volumes. The test inputs
+contain no measured margins or PX4 trajectories. [Synthetic checkpoint](../implementation/11-leaderless-search-coordination.md#synthetic-checkpoint)
 
 Before simultaneous physical flight:
 

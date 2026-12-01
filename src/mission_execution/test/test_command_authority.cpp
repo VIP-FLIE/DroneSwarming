@@ -6,13 +6,17 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#include "mission_execution/child_lifecycle.hpp"
 #include "mission_execution/mission_execution_node.hpp"
+#include "synthetic_supervisor.hpp"
 #include <swarm_geometry/geography.hpp>
 
 namespace mission_execution
@@ -28,6 +32,50 @@ using Land = swarm_interfaces::action::Land;
 using FlyMission = swarm_interfaces::action::FlyMission;
 using Mission = swarm_interfaces::action::ExecuteWaypointMission;
 constexpr std::chrono::seconds test_timeout(3);
+
+TEST(ChildLifecycle, LateAcceptanceRetainsReservationThroughOneCancellation)
+{
+  const rclcpp_action::GoalUUID parent{1};
+  const rclcpp_action::GoalUUID child{2};
+  const ChildLifecycle pending{parent, std::nullopt};
+  const std::optional<ChildLifecycle> unknown = advance_child(pending, ChildEvent::LoseContact);
+  ASSERT_TRUE(unknown);
+  EXPECT_EQ(unknown->phase, ChildPhase::Unknown);
+  const std::optional<ChildLifecycle> accepted = advance_child(*unknown, ChildEvent::Accept, child);
+  ASSERT_TRUE(accepted);
+  EXPECT_EQ(accepted->parent_id, parent);
+  EXPECT_EQ(accepted->child_id, child);
+  EXPECT_EQ(accepted->phase, ChildPhase::CancelRequested);
+  EXPECT_FALSE(advance_child(*accepted, ChildEvent::Accept, child));
+  const std::optional<ChildLifecycle> draining = advance_child(*accepted, ChildEvent::SendCancel);
+  ASSERT_TRUE(draining);
+  EXPECT_EQ(draining->phase, ChildPhase::Draining);
+  EXPECT_FALSE(advance_child(*draining, ChildEvent::SendCancel));
+  EXPECT_FALSE(advance_child(*draining, ChildEvent::ReportTerminal, parent));
+  const std::optional<ChildLifecycle> terminal =
+    advance_child(*draining, ChildEvent::ReportTerminal, child);
+  ASSERT_TRUE(terminal);
+  EXPECT_EQ(terminal->phase, ChildPhase::Terminal);
+  EXPECT_FALSE(advance_child(*terminal, ChildEvent::ReportTerminal, child));
+}
+
+TEST(ChildLifecycle, UnknownResultRequiresCorrelatedTerminalEvidence)
+{
+  const rclcpp_action::GoalUUID parent{1};
+  const rclcpp_action::GoalUUID child{2};
+  const ChildLifecycle active{parent, child, ChildPhase::Active};
+  const std::optional<ChildLifecycle> unknown =
+    advance_child(active, ChildEvent::ReportUnknown, child);
+  ASSERT_TRUE(unknown);
+  EXPECT_EQ(unknown->phase, ChildPhase::Unknown);
+  EXPECT_FALSE(advance_child(*unknown, ChildEvent::Reject));
+  EXPECT_FALSE(advance_child(*unknown, ChildEvent::Accept, parent));
+  EXPECT_FALSE(advance_child(*unknown, ChildEvent::ReportTerminal, parent));
+  const std::optional<ChildLifecycle> terminal =
+    advance_child(*unknown, ChildEvent::ReportTerminal, child);
+  ASSERT_TRUE(terminal);
+  EXPECT_EQ(terminal->phase, ChildPhase::Terminal);
+}
 
 /// Polls observable ROS state without blocking executor callbacks.
 bool wait_until(const std::function<bool()> & predicate)
@@ -82,6 +130,9 @@ public:
   {
     std::shared_ptr<typename ActionT::Result> result = std::make_shared<typename ActionT::Result>();
     result->success = true;
+    if constexpr (std::is_same_v<ActionT, Land>) {
+      result->landed = true;
+    }
     result->message = "Child completed";
     goal(index)->succeed(result);
   }
@@ -108,13 +159,23 @@ protected:
   static void SetUpTestSuite() {rclcpp::init(0, nullptr);}
   static void TearDownTestSuite() {rclcpp::shutdown();}
 
+  virtual double native_takeoff_height_m() const {return 0.0;}
+
   void SetUp() override
   {
     static unsigned int test_number = 0;
     const std::string test_namespace = "/command_test_" + std::to_string(++test_number);
+    const double native_height_m = native_takeoff_height_m();
+    if (native_height_m == 0.0) {
+      supervisor_ = std::make_unique<testing::SyntheticSupervisor>(1U);
+    }
     rclcpp::NodeOptions options;
     options.arguments({"--ros-args", "-r", "__ns:=" + test_namespace});
     options.parameter_overrides({
+      rclcpp::Parameter("enable_flight_commands", true),
+      rclcpp::Parameter("flight_capability_profile", supervisor_ ? "offboard_simulation" : "native"),
+      rclcpp::Parameter("local_supervisor_socket", supervisor_ ? supervisor_->path : ""),
+      rclcpp::Parameter("native_takeoff_altitude_m", native_height_m),
       rclcpp::Parameter("telemetry_timeout_sec", 0.3),
       rclcpp::Parameter("starting_position_timeout_sec", 0.5),
       rclcpp::Parameter("action_server_timeout_sec", 0.5)});
@@ -127,7 +188,12 @@ protected:
     orbit_ = std::make_unique<ControlledAction<OrbitPoint>>(peer_, "orbit_point");
     land_ = std::make_unique<ControlledAction<Land>>(peer_, "land");
     publisher_ = peer_->create_publisher<swarm_interfaces::msg::VehicleState>("vehicle_state", 10);
-    state_.header.frame_id = "local_enu";
+    state_.header.frame_id = test_namespace.substr(1) + "/local_enu";
+    state_.connection_epoch = 1;
+    state_.status_valid = true;
+    state_.land_state_valid = true;
+    state_.local_frame_revision = 1;
+    state_.heading_revision = 1;
     state_.position_valid = true;
     state_.global_position_valid = true;
     state_.global_reference_valid = true;
@@ -157,6 +223,7 @@ protected:
     spin_thread_.join();
     executor_.remove_node(mission_);
     executor_.remove_node(peer_);
+    action_clients_.clear();
     mission_.reset();
   }
 
@@ -171,12 +238,22 @@ protected:
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
   }
 
+  void set_landed()
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    state_.armed = false;
+    state_.offboard = false;
+    state_.landed = true;
+  }
+
   template<typename ActionT>
   typename rclcpp_action::Client<ActionT>::SharedPtr client(const std::string & operation)
   {
     typename rclcpp_action::Client<ActionT>::SharedPtr action_client =
       rclcpp_action::create_client<ActionT>(peer_, operation == "execute_waypoint_mission" ?
       operation : "mission_execution/" + operation);
+    // The client's deleter removes its waitable. Keep it alive during callback-group collection.
+    action_clients_.push_back(action_client);
     EXPECT_TRUE(action_client->wait_for_action_server(test_timeout));
     return action_client;
   }
@@ -188,7 +265,9 @@ protected:
   {
     std::shared_future<typename rclcpp_action::ClientGoalHandle<ActionT>::SharedPtr> response =
       action_client->async_send_goal(goal);
-    EXPECT_EQ(response.wait_for(test_timeout), std::future_status::ready);
+    if (response.wait_for(test_timeout) != std::future_status::ready) {
+      throw std::runtime_error("Timed out waiting for the public action goal response");
+    }
     return response.get();
   }
 
@@ -225,6 +304,7 @@ protected:
     return goal;
   }
 
+  std::unique_ptr<testing::SyntheticSupervisor> supervisor_;
   std::unique_ptr<ControlledAction<FlyMission>> onboard_;
   std::shared_ptr<MissionExecutionNode> mission_;
   std::shared_ptr<rclcpp::Node> peer_;
@@ -235,11 +315,43 @@ protected:
   std::unique_ptr<ControlledAction<FollowTrajectory>> trajectory_;
   std::unique_ptr<ControlledAction<OrbitPoint>> orbit_;
   std::unique_ptr<ControlledAction<Land>> land_;
+  std::vector<rclcpp_action::ClientBase::SharedPtr> action_clients_;
   rclcpp::Publisher<swarm_interfaces::msg::VehicleState>::SharedPtr publisher_;
   rclcpp::TimerBase::SharedPtr timer_;
   std::mutex state_mutex_;
   swarm_interfaces::msg::VehicleState state_;
 };
+
+class NativeTakeoffAuthority : public CommandAuthority
+{
+protected:
+  double native_takeoff_height_m() const override {return 3.0;}
+};
+
+TEST_F(NativeTakeoffAuthority, OnlyTheCommissionedHeightReachesNativeHoldWithoutASocket)
+{
+  const rclcpp_action::Client<Takeoff>::SharedPtr action_client = client<Takeoff>("takeoff");
+  Takeoff::Goal goal;
+  goal.altitude_m = 2.5F;
+  EXPECT_EQ(send<Takeoff>(action_client, goal), nullptr);
+  EXPECT_EQ(takeoff_->count(), 0U);
+  goal.altitude_m = 3.0F;
+  const rclcpp_action::ClientGoalHandle<Takeoff>::SharedPtr handle = send<Takeoff>(action_client, goal);
+  ASSERT_NE(handle, nullptr);
+  ASSERT_TRUE(wait_until([this]() {return takeoff_->count() == 1U;}));
+  takeoff_->succeed();
+  const std::shared_future<rclcpp_action::ClientGoalHandle<Takeoff>::WrappedResult> terminal = action_client->async_get_result(handle);
+  EXPECT_EQ(terminal.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    state_.armed = true;
+    state_.landed = false;
+    state_.holding = true;
+    state_.position.z = 3.0;
+  }
+  ASSERT_EQ(terminal.wait_for(test_timeout), std::future_status::ready);
+  EXPECT_EQ(terminal.get().code, rclcpp_action::ResultCode::SUCCEEDED);
+}
 
 TEST_F(CommandAuthority, TakeoffAndLandingUseInternalActions)
 {
@@ -250,6 +362,7 @@ TEST_F(CommandAuthority, TakeoffAndLandingUseInternalActions)
   ASSERT_NE(handle, nullptr);
   ASSERT_TRUE(wait_until([this]() {return takeoff_->count() == 1U;}));
   EXPECT_FLOAT_EQ(takeoff_->goal()->get_goal()->altitude_m, 3.0F);
+  set_airborne();
   takeoff_->succeed();
   EXPECT_EQ(takeoff_client->async_get_result(handle).get().code, rclcpp_action::ResultCode::SUCCEEDED);
   const rclcpp_action::Client<Land>::SharedPtr land_client = client<Land>("land");
@@ -260,6 +373,7 @@ TEST_F(CommandAuthority, TakeoffAndLandingUseInternalActions)
   std::shared_ptr<Land::Result> landed = std::make_shared<Land::Result>();
   landed->success = true;
   landed->landed = true;
+  set_landed();
   land_->goal()->succeed(landed);
   EXPECT_TRUE(land_client->async_get_result(landing).get().result->landed);
 }
@@ -365,6 +479,7 @@ TEST_F(CommandAuthority, ExplicitLandingInterruptsNavigationAfterChildTerminates
   navigation_->finish_canceled();
   ASSERT_TRUE(wait_until([this]() {return land_->count() == 1U;}));
   EXPECT_EQ(action_client->async_get_result(handle).get().code, rclcpp_action::ResultCode::ABORTED);
+  set_landed();
   land_->succeed();
   EXPECT_TRUE(land_client->async_get_result(landing).get().result->success);
 }
@@ -398,6 +513,54 @@ TEST_F(CommandAuthority, StaleAndNonfiniteStateCannotDispatch)
   EXPECT_EQ(navigation_result.code, rclcpp_action::ResultCode::ABORTED);
   EXPECT_TRUE(std::isnan(navigation_result.result->final_distance_m));
   EXPECT_TRUE(std::isnan(navigation_result.result->final_yaw_error_rad));
+}
+
+TEST_F(CommandAuthority, InvalidActiveStatusCancelsAndDrainsBeforeLanding)
+{
+  set_airborne();
+  const rclcpp_action::Client<NavigateTo>::SharedPtr action_client = client<NavigateTo>("navigate_to");
+  const rclcpp_action::ClientGoalHandle<NavigateTo>::SharedPtr handle =
+    send<NavigateTo>(action_client, navigation_goal());
+  ASSERT_NE(handle, nullptr);
+  ASSERT_TRUE(wait_until([this]() {return navigation_->count() == 1U;}));
+  const std::shared_future<rclcpp_action::ClientGoalHandle<NavigateTo>::WrappedResult> outcome =
+    action_client->async_get_result(handle);
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    state_.status_valid = false;
+  }
+  ASSERT_TRUE(wait_until([this]() {return navigation_->cancellations.load() == 1U;}));
+  const rclcpp_action::Client<Land>::SharedPtr land_client = client<Land>("land");
+  const rclcpp_action::ClientGoalHandle<Land>::SharedPtr landing =
+    send<Land>(land_client, Land::Goal());
+  ASSERT_NE(landing, nullptr);
+  const std::shared_future<rclcpp_action::ClientGoalHandle<Land>::WrappedResult> landing_outcome =
+    land_client->async_get_result(landing);
+  EXPECT_EQ(outcome.wait_for(std::chrono::milliseconds(150)), std::future_status::timeout);
+  EXPECT_EQ(land_->count(), 0U);
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    state_.status_valid = true;
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  navigation_->finish_canceled();
+  ASSERT_EQ(outcome.wait_for(test_timeout), std::future_status::ready) <<
+    "Navigation did not return a result after the child canceled";
+  const rclcpp_action::ClientGoalHandle<NavigateTo>::WrappedResult & navigation_result =
+    outcome.get();
+  EXPECT_EQ(navigation_result.code, rclcpp_action::ResultCode::ABORTED);
+  ASSERT_NE(navigation_result.result, nullptr);
+  EXPECT_NE(navigation_result.result->message.find("state became unknown"), std::string::npos);
+  ASSERT_TRUE(wait_until([this]() {return land_->count() == 1U;}));
+  set_landed();
+  land_->succeed();
+  ASSERT_EQ(landing_outcome.wait_for(test_timeout), std::future_status::ready) <<
+    "Landing did not return a result after the child succeeded";
+  const rclcpp_action::ClientGoalHandle<Land>::WrappedResult & landing_result =
+    landing_outcome.get();
+  EXPECT_EQ(landing_result.code, rclcpp_action::ResultCode::SUCCEEDED);
+  ASSERT_NE(landing_result.result, nullptr);
+  EXPECT_TRUE(landing_result.result->success);
 }
 
 TEST_F(CommandAuthority, UnavailableAndRejectedChildServersReturnFailure)
@@ -478,21 +641,35 @@ TEST_F(CommandAuthority, ExplicitLandingPreemptsWaypointMission)
 {
   const rclcpp_action::Client<Mission>::SharedPtr action_client = client<Mission>("execute_waypoint_mission");
   const rclcpp_action::ClientGoalHandle<Mission>::SharedPtr handle = send<Mission>(action_client, mission_goal());
+  ASSERT_NE(handle, nullptr);
+  const std::shared_future<rclcpp_action::ClientGoalHandle<Mission>::WrappedResult> mission_outcome =
+    action_client->async_get_result(handle);
   ASSERT_TRUE(wait_until([this]() {return onboard_->count() == 1U;}));
   set_airborne();
   const rclcpp_action::Client<Land>::SharedPtr land_client = client<Land>("land");
   const rclcpp_action::ClientGoalHandle<Land>::SharedPtr landing = send<Land>(land_client, Land::Goal());
   ASSERT_NE(landing, nullptr);
+  const std::shared_future<rclcpp_action::ClientGoalHandle<Land>::WrappedResult> landing_outcome =
+    land_client->async_get_result(landing);
   ASSERT_TRUE(wait_until([this]() {return onboard_->cancellations.load() == 1U;}));
   onboard_->finish_canceled();
   ASSERT_TRUE(wait_until([this]() {return land_->count() == 1U;}));
+  set_landed();
   land_->succeed();
-  const rclcpp_action::ClientGoalHandle<Mission>::WrappedResult outcome =
-    action_client->async_get_result(handle).get();
+  ASSERT_EQ(mission_outcome.wait_for(test_timeout), std::future_status::ready) <<
+    "Waypoint mission did not return a result after the child canceled";
+  const rclcpp_action::ClientGoalHandle<Mission>::WrappedResult & outcome = mission_outcome.get();
   EXPECT_EQ(outcome.code, rclcpp_action::ResultCode::ABORTED);
+  ASSERT_NE(outcome.result, nullptr);
   EXPECT_EQ(outcome.result->completed_waypoints, 0U);
   EXPECT_EQ(onboard_->count(), 1U);
-  EXPECT_TRUE(land_client->async_get_result(landing).get().result->success);
+  ASSERT_EQ(landing_outcome.wait_for(test_timeout), std::future_status::ready) <<
+    "Landing did not return a result after the child succeeded";
+  const rclcpp_action::ClientGoalHandle<Land>::WrappedResult & landing_result =
+    landing_outcome.get();
+  EXPECT_EQ(landing_result.code, rclcpp_action::ResultCode::SUCCEEDED);
+  ASSERT_NE(landing_result.result, nullptr);
+  EXPECT_TRUE(landing_result.result->success);
 }
 
 TEST_F(CommandAuthority, LateAcceptanceIsCanceledAndBlocksOverlappingLanding)
@@ -516,6 +693,7 @@ TEST_F(CommandAuthority, LateAcceptanceIsCanceledAndBlocksOverlappingLanding)
   const rclcpp_action::ClientGoalHandle<Land>::SharedPtr landing = send<Land>(land_client, Land::Goal());
   ASSERT_NE(landing, nullptr);
   ASSERT_TRUE(wait_until([this]() {return land_->count() == 1U;}));
+  set_landed();
   land_->succeed();
   EXPECT_TRUE(land_client->async_get_result(landing).get().result->success);
 }
@@ -531,6 +709,11 @@ TEST_F(CommandAuthority, MissionCancellationWaitsForNavigationTerminalResult)
   std::shared_future<rclcpp_action::ClientGoalHandle<Mission>::WrappedResult> outcome =
     action_client->async_get_result(handle);
   EXPECT_EQ(outcome.wait_for(std::chrono::milliseconds(150)), std::future_status::timeout);
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    state_.offboard = false;
+    state_.holding = true;
+  }
   onboard_->finish_canceled();
   ASSERT_EQ(outcome.wait_for(test_timeout), std::future_status::ready);
   EXPECT_EQ(outcome.get().code, rclcpp_action::ResultCode::CANCELED);
@@ -539,12 +722,33 @@ TEST_F(CommandAuthority, MissionCancellationWaitsForNavigationTerminalResult)
   EXPECT_EQ(land_->count(), 0U);
 }
 
+TEST_F(CommandAuthority, NativeCancellationRequiresIndependentHandoff)
+{
+  const rclcpp_action::Client<Mission>::SharedPtr action_client = client<Mission>("execute_waypoint_mission");
+  const rclcpp_action::ClientGoalHandle<Mission>::SharedPtr handle =
+    send<Mission>(action_client, mission_goal());
+  ASSERT_NE(handle, nullptr);
+  ASSERT_TRUE(wait_until([this]() {return onboard_->count() == 1U;}));
+  set_airborne();
+  const std::shared_future<rclcpp_action::ClientGoalHandle<Mission>::WrappedResult> outcome =
+    action_client->async_get_result(handle);
+  ASSERT_EQ(action_client->async_cancel_goal(handle).wait_for(test_timeout), std::future_status::ready);
+  ASSERT_TRUE(wait_until([this]() {return onboard_->cancellations.load() == 1U;}));
+  onboard_->finish_canceled();
+  ASSERT_EQ(outcome.wait_for(test_timeout), std::future_status::ready);
+  EXPECT_EQ(outcome.get().code, rclcpp_action::ResultCode::ABORTED);
+  ASSERT_NE(outcome.get().result, nullptr);
+  EXPECT_NE(outcome.get().result->message.find("did not confirm the native cancellation handoff"),
+    std::string::npos);
+}
+
 TEST_F(CommandAuthority, MissionOrbitFailurePreservesWaypointCountAndSkipsLanding)
 {
   const rclcpp_action::Client<Mission>::SharedPtr action_client = client<Mission>("execute_waypoint_mission");
   Mission::Goal goal = mission_goal();
   goal.waypoint_offsets.resize(1);
   goal.orbit_after_waypoints = true;
+  goal.orbit_center_offset.z = 3.0;
   goal.orbit_radius_m = 3.0F;
   goal.orbit_tangential_speed_mps = 1.0F;
   goal.orbit_revolutions = 1.0F;

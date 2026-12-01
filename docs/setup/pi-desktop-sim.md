@@ -2,7 +2,7 @@
 
 This setup runs PX4 SITL and Gazebo Harmonic on the Ubuntu 24.04 desktop. The Raspberry Pi runs ROS 2 Jazzy application nodes and the Micro XRCE-DDS Agent. PX4 SITL connects to the Agent over UDP port `8888`. Uploaded missions also require a MAVLink stream from the desktop to the Pi on UDP `14540`. Use either a direct Ethernet link or the existing private router/access point LAN.
 
-The project pins PX4 and `px4_msgs` to v1.17.0, Micro XRCE-DDS Agent to v2.4.3, and MAVSDK to 4.2.0. Use matching versions on both machines. See [Raspberry Pi native build](HITL-PI-SETUP.md) for the Pi dependencies. The remote routing procedure has not been validated on physical Raspberry Pi hardware.
+The project pins PX4 and `px4_msgs` to v1.17.0, Micro XRCE-DDS Agent to v2.4.3, and MAVSDK to 4.2.0. Use the same repository revision and pinned versions on both machines. Build and source the Pi's [deployment workspace](HITL-PI-SETUP.md#build-the-deployment-workspace) for this procedure. The remote routing procedure has not been validated on physical Raspberry Pi hardware.
 
 | Machine | Direct-link address | Processes |
 | --- | --- | --- |
@@ -232,3 +232,37 @@ ros2 launch drone_bringup single_vehicle.launch.py \
 ```
 
 Submit missions from a sourced Pi terminal using the [root flight procedure](../../README.md#simulation-flight-procedure). The MAVLink autopilot system ID must match `px4_system_id`. The [landing procedure](LINUX.md#stop-a-flight) requires confirmed touchdown and disarming before stopping ROS; uploaded routes can continue after the Pi application exits.
+
+## Fleet commissioning
+
+Create one record per aircraft from the [Pi template](../../src/drone_bringup/config/pi_aircraft.env.example).
+Record the physical airframe label, controller device links, unique MAVLink system ID, XRCE key,
+ROS namespace, and DDS prefix under a private deployment directory. Configure the flight controller
+and local XRCE agent with those assignments. Use dedicated controller links and persistent serial
+device paths when the board supports them.
+
+Load the filled record in a sourced Pi terminal and start the application stack in localhost
+discovery with flight commands disabled.
+
+```bash
+source /path/to/private/pi-aircraft.env
+export ROS_DOMAIN_ID ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+export ROS_STATIC_PEERS=
+ros2 launch drone_bringup single_vehicle.launch.py \
+  namespace:="$VEHICLE_NAMESPACE" vehicle_id:="$VEHICLE_ID" \
+  px4_topic_prefix:="$PX4_DDS_PREFIX" px4_system_id:="$PX4_SYSTEM_ID" \
+  mission_connection_url:="$MAVLINK_ENDPOINT" flight_capability_profile:="$FLIGHT_CAPABILITY_PROFILE" \
+  require_verified_px4_identity:=true require_explicit_landing:=true
+```
+
+Verify each link with one connected physical controller and props removed. Record the board ID,
+MAVLink system ID, DDS system and component IDs, device or network bindings, link loss, and the
+reconnection verdict. Verify the assigned PX4 recovery settings under the
+[single-aircraft readiness gates](../testing/SINGLE-DRONE-READINESS.md).
+
+The peer enclave needs permission to publish its own `<namespace>/peer_status` and subscribe to
+configured peer status topics. Operator permissions cover the declared public takeoff and land actions.
+Qualify raw DDS command topics, internal actions, and parameters as controller-local endpoints.
+Verify access restrictions using the exact RMW, XRCE agent participant, and deployed network. Record
+multicast or static-peer behavior, both directions of reachability, and the receiver's expiry and
+reconnect observations on the target Pi.

@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<policy version="0.2.0">
+  <enclaves>
+    <enclave path="/fleet_probe/controller">
+      <profiles>
+        <profile ns="/" node="controller">
+          <topics publish="ALLOW">
+            <topic>/parameter_events</topic>
+            <topic>/fleet_sim/bravo/peer_status</topic>
+          </topics>
+          <services reply="ALLOW">
+            <service>/controller/get_type_description</service>
+          </services>
+          <actions execute="ALLOW">
+            <action>/fleet_sim/alpha/mission_execution/land</action>
+          </actions>
+        </profile>
+      </profiles>
+    </enclave>
+    <enclave path="/fleet_probe/operator">
+      <profiles>
+        <profile ns="/" node="operator">
+          <topics publish="ALLOW">
+            <topic>/parameter_events</topic>
+          </topics>
+          <services reply="ALLOW">
+            <service>/operator/get_type_description</service>
+          </services>
+          <actions call="ALLOW">
+            <action>/fleet_sim/alpha/mission_execution/land</action>
+          </actions>
+        </profile>
+      </profiles>
+    </enclave>
+    <enclave path="/fleet_probe/peer">
+      <profiles>
+        <profile ns="/" node="peer">
+          <topics publish="ALLOW">
+            <topic>/parameter_events</topic>
+            <topic>/fleet_sim/alpha/peer_status</topic>
+          </topics>
+          <topics subscribe="ALLOW">
+            <topic>/fleet_sim/bravo/peer_status</topic>
+          </topics>
+          <services reply="ALLOW">
+            <service>/peer/get_type_description</service>
+          </services>
+        </profile>
+      </profiles>
+    </enclave>
+  </enclaves>
+</policy>

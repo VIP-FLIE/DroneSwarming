@@ -15,6 +15,7 @@ from swarm_interfaces.action import (
     NavigateTo,
 )
 from swarm_interfaces.srv import PlanFlight
+from torture_local_supervisor import LocalSupervisorPeer
 
 from support import (
     PUBLIC_ACTIONS,
@@ -35,7 +36,16 @@ class ExecutorFixture(WireCase):
         self.state = starting_state(airborne=airborne)
         if with_peer:
             self.peer = VehiclePeer(self)
-        self.launch('mission_execution', vehicle_id='uav_1', action_server_timeout_sec=1.0)
+        supervisor = LocalSupervisorPeer()
+        self.addCleanup(supervisor.close)
+        self.launch(
+            'mission_execution',
+            vehicle_id='uav_1',
+            action_server_timeout_sec=1.0,
+            enable_flight_commands=True,
+            flight_capability_profile='offboard_simulation',
+            local_supervisor_socket=supervisor.path,
+        )
         self.until(lambda: self.state_publisher.get_subscription_count() > 0, 12.0)
         self.pause()
 
@@ -439,10 +449,11 @@ class PlannerPeerTorture(ExecutorFixture):
         self.assertEqual(self.peer.received, [])
 
     def test_real_planner_executor_handoff(self) -> None:
-        self.boot(airborne=False)
         self.launch('mission_planner', vehicle_id='uav_1')
         self.planner()
         self.canary()
+        self.node.destroy_client(self.plan_client)
+        self.boot(airborne=False)
         handle = self.send(
             'mission_execution/execute_flight_plan',
             ExecuteFlightPlan,

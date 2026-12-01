@@ -2,12 +2,132 @@
 
 The [blind node torture suite](../../tests/blind_torture/README.md) runs planner, executor, and vehicle-control processes headlessly with synthetic ROS peers in an isolated container. It requires no PX4 or Gazebo process and records malformed-input, concurrency, cancellation, telemetry, and resource-budget results.
 
+The [torture-test findings and proposed fixes](torture-findings/README.md) record observed failure
+modes, source locations, root causes, and verification plans for each issue.
+
 Each flight test sends ROS actions through `mission_execution` to `vehicle_control` in the normal PX4 SITL session. The flight
 command runs one case and records its telemetry, action results, and assertions. The existing
 simulation session runs Gazebo, PX4, the XRCE-DDS Agent, and the application. QGroundControl runs
 on the host.
 
-FT-01 executes an uploaded PX4 mission and requires the MAVLink link on UDP 14540 and a valid global reference. Other cases retain standalone Offboard operations. See [onboard missions](../architecture/PX4-ONBOARD-MISSIONS.md) for setup and cancellation behavior.
+FT-01 executes an uploaded PX4 mission and requires the MAVLink link on UDP 14540 and a valid global reference. Other cases use experimental standalone Offboard operations under the [supervised Offboard simulation profile](../../src/drone_bringup/README.md). The same executor renews confirmed holds between test steps. See [onboard missions](../architecture/PX4-ONBOARD-MISSIONS.md) for setup and cancellation behavior.
+
+## Isolated verification tiers
+
+[Implementation and qualification report](IMPLEMENTATION-VALIDATION.md)
+
+Build the pinned image and run the package tests from the checkout.
+
+```bash
+docker compose build development
+./scripts/test-workspace packages
+```
+
+The package tier rebuilds a source snapshot in a fresh container. The launch tests use the ROS 2
+Jazzy domain allocator and localhost discovery. Build logs, package test logs and xUnit reports
+are written to `run-logs/packages-test-<timestamp>-<suffix>/`.
+
+Run the [blind](../../tests/blind_torture/README.md) and
+[seeing](../../tests/seeing_torture/README.md) synthetic tiers with no PX4 or Gazebo process.
+
+```bash
+./scripts/test-workspace blind
+./scripts/test-seeing-torture --case positive_control --case supported_load --trace-rmw
+```
+
+`--case flood` replays the unpaced bursts, including measured reply gaps. The
+[load validation record](OVERLOAD-VALIDATION.md) records the paced and unpaced results.
+
+Run the native square mission with real PX4 and Gazebo in a private, networkless container.
+
+```bash
+./scripts/test-workspace sitl
+```
+
+The headless tier uses 4 CPUs, up to 5 GiB of memory, Gazebo software rendering, and a loopback
+MAVLink ground-station heartbeat. The default FT-01 case uses the `native` flight capability profile.
+Select an experimental case with `./scripts/test-workspace sitl --case FT-00`. Cases FT-00 and FT-02
+through FT-07 use `offboard_simulation`. PX4 uses its normal arming checks and failsafes. The tier captures application and
+simulator logs, a targeted `/vehicle_state` rosbag2 recording, action results, and PX4 ULogs under
+`run-logs/sitl-test-<timestamp>-<suffix>/`. The package, synthetic, and headless tiers use separate
+containers. Hardware qualification requires the evidence in the [readiness review](SINGLE-DRONE-READINESS.md).
+
+`./scripts/check-doc-links` verifies repository-relative documentation targets and headings. It
+counts references under ignored `run-logs/` and the generated diagram directory separately.
+
+### PX4 recovery scenarios
+
+Run each case in the same isolated headless tier.
+
+```bash
+./scripts/test-workspace sitl --case RECOVERY-01
+./scripts/test-workspace sitl --case RECOVERY-02
+./scripts/test-workspace sitl --case RECOVERY-03
+./scripts/test-workspace sitl --case RECOVERY-04
+./scripts/test-workspace sitl --case RECOVERY-05
+./scripts/test-workspace sitl --case RECOVERY-06
+```
+
+| Case | Injected fault | Required PX4 and application observations |
+| --- | --- | --- |
+| RECOVERY-01 | Pause the application process group in airborne Mission, then terminate and restart it. Keep the XRCE agent and simulated ground station running. | Mission remains active during the pause. Independent MAVLink Hold settles. The restarted application observes Hold without setpoints and rejects a new ROS flight goal. Independent MAVLink Land ends in ground detection and disarm. |
+| RECOVERY-02 | Terminate the XRCE agent in airborne Mission. Keep the application and simulated ground station running. | The application invalidates PX4 status. MAVLink independently observes continued Mission, observes Hold after issuing the mode request, and confirms Land, ground detection, and disarm. |
+| RECOVERY-03 | Terminate the application and stop the simulated ground-station heartbeat in airborne Mission. | With the data-link-loss profile below, PX4 enters armed Land with a failsafe active, then reports ground detection and disarm. |
+| RECOVERY-04 | Use simulated battery drain with a 34 s discharge interval and a 0% minimum. | PX4 records a critical battery warning, switches to failsafe Land, detects ground, and disarms. |
+| RECOVERY-05 | Introduce a 22 m horizontal fence after PX4 accepts the mission and is airborne. | PX4 reads back the fence, records a fence breach, selects failsafe Land, detects ground, and disarms. |
+| RECOVERY-06 | Stop the simulated MAVLink manual control input in airborne Mission while still transmitting ground-station heartbeats. | PX4 records manual-control loss, selects failsafe Land, detects ground, and disarms. |
+
+The recovery scenarios use the `native` profile and a 6 m relative takeoff for the uploaded
+waypoint mission. A loopback MAVLink peer observes PX4 system 1 and supplies a simulated ground
+station while enabled. RECOVERY-03 sets `COM_DL_LOSS_T=5` seconds and `NAV_DLL_ACT=3` (Land) for that
+simulation. RECOVERY-04 sets `SIM_BAT_DRAIN=34`, `SIM_BAT_MIN_PCT=0`, and `COM_LOW_BAT_ACT=2`
+(Land). RECOVERY-05 uses `GF_ACTION=5` (Land) and sets `GF_MAX_HOR_DIST=22` m after arming.
+RECOVERY-06 uses `COM_RC_IN_MODE=1`, `COM_RCL_EXCEPT=0`, and `NAV_RCL_ACT=3` (Land).
+Readback also records the actual failsafe and disarm delays, Offboard loss action, manual control
+selection, and cruise and landing speeds. PX4 preflight checks remain enabled.
+
+The runner bounds horizontal distance from the starting position to 75 m and the Hold window to
+2 m of horizontal drift after settling below 0.5 m/s. It records fault and command times,
+position, mode and landed observations from MAVLink, parameter readback, process logs, and a
+verdict. The headless tier also archives the application-state bag and PX4 ULog. RECOVERY-03
+through RECOVERY-06 require the ULog to confirm the specific firmware fault and its subsequent
+armed failsafe Land mode. Keep these simulation thresholds separate from the aircraft flight card.
+
+### Native mission identity and start denials
+
+```bash
+./scripts/test-workspace sitl --case NATIVE-01
+./scripts/test-workspace sitl --case NATIVE-02
+```
+
+NATIVE-01 exercises the standard PX4 mission service through an isolated ground-station endpoint.
+It requests a same-count route replacement in airborne Mission and records the firmware acknowledgment,
+stored IDs, and independent physical recovery. It uploads identical stored content on the ground and
+observes an idle companion restart with flight commands enabled.
+
+NATIVE-02 runs with `MIS_TKO_LAND_REQ=3` and `COM_ARMABLE=0`. It exercises a missing landing item,
+a valid stored route with arming disabled, and a competing upload while the ground-station transfer remains
+open. The vehicle must remain disarmed and out of Mission.
+
+The runner generates a MAVLink 2 dialect from the pinned firmware's bundled XML to capture plan IDs. It
+retains `mission-progress.json`, `independent-px4.jsonl`, application logs, the state bag, and PX4 ULog.
+Both cases run with PX4 checks active in the networkless simulation container.
+
+### Diagnostic builds
+
+Run teardown and numeric-conversion investigations in separate disposable workspaces. Use
+`-DCMAKE_CXX_FLAGS="-g -fno-omit-frame-pointer -fsanitize=address"` for AddressSanitizer.
+Use `-DCMAKE_CXX_FLAGS="-g -fno-omit-frame-pointer -fsanitize=undefined,float-cast-overflow -fno-sanitize-recover=all"`
+for UBSan. The project image's GCC accepts the conversion sanitizer as a separate option.
+Set `ASAN_OPTIONS=abort_on_error=1:symbolize=1` or
+`UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1` for the corresponding test process. Save
+each process's stderr and status beside its build and package test logs.
+
+The November 30 image controls used separate binaries. An intentional out-of-range stack array
+read returned status 134 and a symbolized AddressSanitizer report. An intentional `1e300`
+floating-point-to-integer conversion returned status 1 and a symbolized UBSan report. The
+control results establish instrumentation availability. Distribution overlays and onboard
+deployments use the standard build settings.
 
 ## Start the simulation
 
@@ -36,17 +156,17 @@ In pane 1, start PX4 SITL with Gazebo:
 Confirm that Gazebo shows the X500 and QGroundControl shows the vehicle with updating telemetry and passing PX4 preflight checks. In the application pane, launch the flight-enabled application:
 
 ```bash
-ros2 launch drone_bringup single_vehicle.launch.py enable_flight_commands:=true
+ros2 launch drone_bringup single_vehicle.launch.py enable_flight_commands:=true flight_capability_profile:=native
 ```
 
-The `vehicle_control` node must report that flight actions are enabled before a case starts.
+Use the native example for FT-01. For experimental standalone cases in isolated SITL, use the bringup instructions for private socket setup. Check the `vehicle_control` startup diagnostics for the effective profile and master switch.
 
 ## Run one flight
 
 From the sourced container shell in pane 3, run one case:
 
 ```bash
-./scripts/test-flights --case FT-00
+./scripts/test-flights --case FT-01
 ```
 
 The script uses `DRONE_RUN_ID` from the container shell. If `flight_test` is absent from the
@@ -57,11 +177,11 @@ and QGroundControl running after the flight.
 The full workspace build installs `flight_test`. The ROS command also runs one case:
 
 ```bash
-ros2 run flight_test flight_test_case --case FT-00
+ros2 run flight_test flight_test_case --case FT-01
 ```
 
 Both commands use `DRONE_RUN_DIR` supplied by `scripts/sim-shell` and create a new
-`flight-tests/FT-00-<UTC timestamp>-<suffix>/` directory for every invocation.
+`flight-tests/FT-01-<UTC timestamp>-<suffix>/` directory for every invocation.
 
 | Case | Flight sequence |
 | --- | --- |
@@ -90,6 +210,12 @@ for valid yaw telemetry before sending the heading command. FT-04 and FT-05 comm
 trajectories with yaw control disabled. A case attempts to land if a required yaw estimate remains
 invalid.
 
+Headless FT-04 records Gazebo Transport `/world/vip_windy/stats` in
+`console/gazebo-world-stats.log` as CSV. Use the first and last native samples within the
+`follow_trajectory` feedback interval to divide the change in Gazebo simulation time by the
+change in Gazebo real time. The monotonic receive column aligns the native samples with
+`action-feedback.jsonl`.
+
 FT-02 passes when the trajectory action succeeds, the vehicle visits the outbound and return
 positions in order within 0.75 meters, stays within 1.5 meters of the three-dimensional path,
 remains below 5 meters per second horizontal speed, and lands. The speed ceiling detects gross
@@ -98,8 +224,12 @@ deceleration are not pass or fail criteria. The case records horizontal landing 
 starting position. `Land` has no target position, so this offset is diagnostic.
 
 FT-03 records observed radial and heading errors. The orbit action enforces its requested yaw
-tolerance and completes only after the requested orbit progress. FT-05 records climb and descent
-settling durations; the case checks that the commanded altitudes were reached in order.
+tolerance and requires plausible travel between advancing estimator samples followed by settled
+Offboard hold. Separate synthetic cases exercise an ordered revolution and a 45-degree position
+jump with zero reported velocity. [Seeing headless fault scenarios](../../tests/seeing_torture/README.md)
+
+FT-05 records climb and descent settling durations and checks that the commanded altitudes were
+reached in order.
 
 After editing flight control or ROS interfaces, stop the application, rebuild the affected
 packages, source the install, and restart the application before the next case:

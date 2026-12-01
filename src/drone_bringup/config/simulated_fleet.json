@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "aircraft": [
+    {
+      "airframe_id": "synthetic-airframe-alpha",
+      "vehicle_id": "uav_alpha",
+      "namespace": "/fleet_sim/alpha",
+      "px4_topic_prefix": "/fleet_sim_px4/alpha/fmu",
+      "xrce_client_key": 2,
+      "px4_system_id": 2,
+      "mission_connection_url": "udpin://127.0.0.1:14541",
+      "flight_capability_profile": "native"
+    },
+    {
+      "airframe_id": "synthetic-airframe-bravo",
+      "vehicle_id": "uav_bravo",
+      "namespace": "/fleet_sim/bravo",
+      "px4_topic_prefix": "/fleet_sim_px4/bravo/fmu",
+      "xrce_client_key": 3,
+      "px4_system_id": 3,
+      "mission_connection_url": "udpin://127.0.0.1:14542",
+      "flight_capability_profile": "native"
+    }
+  ]
+}

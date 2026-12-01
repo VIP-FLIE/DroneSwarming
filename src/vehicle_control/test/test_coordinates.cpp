@@ -65,6 +65,11 @@ TEST(Coordinates, WrapsLongitudeAtDateLine)
   ASSERT_TRUE(global.has_value());
   EXPECT_GE(global->longitude_deg, -180.0);
   EXPECT_LT(global->longitude_deg, -179.99);
+  const std::optional<Position> recovered = global_to_enu(*global, {0.0, 179.999, 0.0});
+  ASSERT_TRUE(recovered.has_value());
+  EXPECT_NEAR((*recovered)[0], 500.0, 1.0e-8);
+  EXPECT_NEAR((*recovered)[1], 0.0, 1.0e-8);
+  EXPECT_DOUBLE_EQ((*recovered)[2], 0.0);
 }
 
 TEST(Coordinates, ConvertsEastOffsetAtHighLatitude)

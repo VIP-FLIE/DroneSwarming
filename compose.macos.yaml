@@ -1,0 +1,42 @@
+services:
+  simulation:
+    extends:
+      file: compose.yaml
+      service: simulation
+    platform: linux/arm64
+    image: drone-swarming:macos-arm64-px4-${PX4_VERSION}
+    container_name: swarm-sim-macos
+    build:
+      target: mac-simulation
+    command: ["bash", "/usr/local/bin/drone-mac-desktop"]
+    network_mode: !reset null
+    deploy: !reset null
+    shm_size: 1gb
+    environment:
+      DISPLAY: :1
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      LIBGL_DRI3_DISABLE: "1"
+      NVIDIA_DRIVER_CAPABILITIES: !reset null
+    ports:
+      - "127.0.0.1:6080:6080"
+      - "127.0.0.1:18570:18570/udp"
+    volumes: !override
+      - ./src:/workspace/src:rw
+      - ./scripts:/workspace/scripts:ro
+      - ./px4/server.config:/opt/PX4-Autopilot/src/modules/simulation/gz_bridge/server.config:ro
+      - ./px4/gz_env.sh:/opt/PX4-Autopilot/build/px4_sitl_default/rootfs/gz_env.sh:ro
+      - ./worlds:/workspace/worlds:ro
+      - ./run-logs:/workspace/run-logs:rw
+      - macos_arm64_build:/workspace/build
+      - macos_arm64_install:/workspace/install
+      - macos_arm64_log:/workspace/log
+    healthcheck:
+      test: ["CMD-SHELL", "xdpyinfo >/dev/null 2>&1 && curl -fsS http://127.0.0.1:6080/vnc.html >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  macos_arm64_build:
+  macos_arm64_install:
+  macos_arm64_log:

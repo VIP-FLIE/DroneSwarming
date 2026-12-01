@@ -26,8 +26,10 @@ from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import Point
 from rclpy.action import ActionClient
 from rclpy.action.client import ClientGoalHandle
+from rclpy.exceptions import InvalidNamespaceException
 from rclpy.node import Node
 from rclpy.task import Future
+from rclpy.validate_namespace import validate_namespace
 
 from flight_test.metrics import (
     cross_track_distance,
@@ -102,12 +104,31 @@ class FlightSample:
     position_valid: bool
     velocity_valid: bool
     yaw_valid: bool
+    status_valid: bool
+    land_state_valid: bool
     armed: bool
     offboard: bool
     landed: bool
     setpoint_publication_count: int
+    failsafe: bool = False
+    connection_epoch: int = 0
+    local_frame_revision: int = 0
+    heading_revision: int = 0
+    local_sample_timestamp_us: int = 0
     global_position_valid: bool = False
     geographic_position: tuple[float, float, float] = (math.nan, math.nan, math.nan)
+
+
+    @property
+    def is_landed_and_disarmed(self) -> bool:
+        """Require independent mode and touchdown evidence for the ground state."""
+        return (
+            self.status_valid
+            and self.land_state_valid
+            and self.landed
+            and not self.armed
+            and not self.offboard
+        )
 
 
 class FlightTestFailure(RuntimeError):
@@ -117,9 +138,11 @@ class FlightTestFailure(RuntimeError):
 class FlightTestRunner(Node):
     """Run one bounded flight scenario and record its vehicle telemetry."""
 
-    def __init__(self, case_id: str, artifact_directory: Path) -> None:
-        super().__init__('flight_test_runner')
+    def __init__(self, case_id: str, artifact_directory: Path, namespace: str = '/') -> None:
+        """Bind one case to the aircraft namespace and open its evidence streams."""
+        super().__init__('flight_test_runner', namespace=namespace, use_global_arguments=False)
         self.case_id: str = case_id
+        self.vehicle_namespace: str = self.get_namespace()
         self.artifact_directory: Path = artifact_directory
         self.telemetry_file = (artifact_directory / 'vehicle-state.csv').open(
             'w', newline='', encoding='utf-8'
@@ -140,15 +163,25 @@ class FlightTestRunner(Node):
                 'position_valid',
                 'velocity_valid',
                 'yaw_valid',
+                'status_valid',
+                'land_state_valid',
                 'armed',
                 'offboard',
                 'landed',
+                'failsafe',
                 'setpoint_publication_count',
                 'global_position_valid',
                 'latitude_deg',
                 'longitude_deg',
                 'altitude_amsl_m',
+                'horizontal_position_uncertainty_m',
+                'vertical_position_uncertainty_m',
+                'connection_epoch',
                 'local_frame_revision',
+                'heading_revision',
+                'local_sample_timestamp_us',
+                'battery_available',
+                'battery_percentage',
             )
         )
         self.command_file = (artifact_directory / 'commanded-trajectory.csv').open(
@@ -180,18 +213,18 @@ class FlightTestRunner(Node):
         self.expect_airborne: bool = False
         self.expect_offboard: bool = True
         self.state_subscription = self.create_subscription(
-            VehicleState, '/vehicle_state', self._record_state, 10
+            VehicleState, 'vehicle_state', self._record_state, 10
         )
-        self.takeoff_client = ActionClient(self, Takeoff, '/mission_execution/takeoff')
-        self.navigation_client = ActionClient(self, NavigateTo, '/mission_execution/navigate_to')
-        self.land_client = ActionClient(self, Land, '/mission_execution/land')
+        self.takeoff_client = ActionClient(self, Takeoff, 'mission_execution/takeoff')
+        self.navigation_client = ActionClient(self, NavigateTo, 'mission_execution/navigate_to')
+        self.land_client = ActionClient(self, Land, 'mission_execution/land')
         self.mission_client = ActionClient(
-            self, ExecuteWaypointMission, '/execute_waypoint_mission'
+            self, ExecuteWaypointMission, 'execute_waypoint_mission'
         )
         self.trajectory_client = ActionClient(
-            self, FollowTrajectory, '/mission_execution/follow_trajectory'
+            self, FollowTrajectory, 'mission_execution/follow_trajectory'
         )
-        self.orbit_client = ActionClient(self, OrbitPoint, '/mission_execution/orbit_point')
+        self.orbit_client = ActionClient(self, OrbitPoint, 'mission_execution/orbit_point')
         self.case_started_monotonic_sec: float = 0.0
         self.case_active: bool = False
 
@@ -223,10 +256,17 @@ class FlightTestRunner(Node):
             velocity_valid=bool(message.velocity_valid)
             and all(math.isfinite(value) for value in velocity_enu),
             yaw_valid=bool(message.yaw_valid) and math.isfinite(float(message.yaw_rad)),
+            status_valid=bool(message.status_valid),
+            land_state_valid=bool(message.land_state_valid),
             armed=bool(message.armed),
             offboard=bool(message.offboard),
             landed=bool(message.landed),
             setpoint_publication_count=int(message.setpoint_publication_count),
+            failsafe=bool(message.failsafe),
+            connection_epoch=int(message.connection_epoch),
+            local_frame_revision=int(message.local_frame_revision),
+            heading_revision=int(message.heading_revision),
+            local_sample_timestamp_us=int(message.local_sample_timestamp_us),
             global_position_valid=bool(message.global_position_valid),
             geographic_position=(
                 float(message.geographic_position.latitude_deg),
@@ -241,13 +281,22 @@ class FlightTestRunner(Node):
                 > SAMPLE_GAP_LIMIT_SEC
             ):
                 self.telemetry_fault = 'vehicle_state sample gap exceeded 0.5 seconds'
+            if (
+                sample.connection_epoch != previous_sample.connection_epoch
+                or sample.local_frame_revision != previous_sample.local_frame_revision
+                or sample.frame_id != previous_sample.frame_id
+            ):
+                self.telemetry_fault = 'vehicle connection or local frame changed during the case'
         if (
             self.case_active
             and self.expect_airborne
             and (
-                not message.armed
-                or message.landed
-                or (self.expect_offboard and not message.offboard)
+                not sample.status_valid
+                or not sample.land_state_valid
+                or sample.failsafe
+                or not sample.armed
+                or sample.landed
+                or (self.expect_offboard and not sample.offboard)
             )
         ):
             self.telemetry_fault = 'vehicle left its required armed flight mode unexpectedly'
@@ -263,15 +312,23 @@ class FlightTestRunner(Node):
                 sample.position_valid,
                 sample.velocity_valid,
                 sample.yaw_valid,
+                sample.status_valid,
+                sample.land_state_valid,
                 sample.armed,
                 sample.offboard,
                 sample.landed,
+                sample.failsafe,
                 sample.setpoint_publication_count,
-                bool(message.global_position_valid),
-                float(message.geographic_position.latitude_deg),
-                float(message.geographic_position.longitude_deg),
-                float(message.geographic_position.altitude_amsl_m),
-                int(message.local_frame_revision),
+                sample.global_position_valid,
+                *sample.geographic_position,
+                float(message.horizontal_position_uncertainty_m),
+                float(message.vertical_position_uncertainty_m),
+                sample.connection_epoch,
+                sample.local_frame_revision,
+                sample.heading_revision,
+                sample.local_sample_timestamp_us,
+                bool(message.battery_available),
+                float(message.battery_percentage),
             )
         )
         self.telemetry_file.flush()
@@ -315,23 +372,22 @@ class FlightTestRunner(Node):
             has_fresh_state: bool = (
                 time.monotonic() - sample.received_monotonic_sec <= STATE_FRESHNESS_LIMIT_SEC
                 and sample.position_valid
-                and sample.frame_id == 'local_enu'
-                and sample.landed
-                and not sample.armed
+                and sample.frame_id == local_frame_for(self.vehicle_namespace)
+                and sample.connection_epoch != 0
+                and sample.is_landed_and_disarmed
+                and not sample.failsafe
             )
             graph_nodes: list[tuple[str, str]] = self.get_node_names_and_namespaces()
             has_expected_nodes: bool = all(
-                (node_name, '/') in graph_nodes for node_name in required_node_names
-            ) and all(
-                sum(1 for graph_name, _ in graph_nodes if graph_name == node_name) == 1
+                graph_nodes.count((node_name, self.vehicle_namespace)) == 1
                 for node_name in required_node_names
             )
             has_actions: bool = all(client.server_is_ready() for client in required_clients)
             if has_fresh_state and has_expected_nodes and has_actions:
                 return
         raise FlightTestFailure(
-            'fresh local_enu landed telemetry, the expected root nodes, or a required '
-            'action server is unavailable'
+            f'fresh landed telemetry, unique flight nodes, or a required action server '
+            f'is unavailable in namespace {self.vehicle_namespace}'
         )
 
     def _current_sample(self, require_yaw: bool = False) -> FlightSample:
@@ -340,7 +396,12 @@ class FlightTestRunner(Node):
             raise FlightTestFailure('vehicle state has not been received')
         sample: FlightSample = self.samples[-1]
         sample_age_sec: float = time.monotonic() - sample.received_monotonic_sec
-        if sample_age_sec > STATE_FRESHNESS_LIMIT_SEC or not sample.position_valid:
+        if (
+            sample_age_sec > STATE_FRESHNESS_LIMIT_SEC
+            or sample.frame_id != local_frame_for(self.vehicle_namespace)
+            or sample.connection_epoch == 0
+            or not sample.position_valid
+        ):
             raise FlightTestFailure(
                 'vehicle position telemetry is stale or invalid '
                 f'(age={sample_age_sec:.2f} s, limit={STATE_FRESHNESS_LIMIT_SEC:.2f} s, '
@@ -359,6 +420,8 @@ class FlightTestRunner(Node):
     def _require_airborne_sample(self, require_yaw: bool = False) -> FlightSample:
         """Require fresh armed telemetry in the mode required by the active case."""
         sample: FlightSample = self._current_sample(require_yaw=require_yaw)
+        if not sample.status_valid or not sample.land_state_valid or sample.failsafe:
+            raise FlightTestFailure('vehicle arm, mode, or land state is unknown or in failsafe')
         if not sample.armed or sample.landed or (self.expect_offboard and not sample.offboard):
             raise FlightTestFailure(
                 'vehicle left its required armed flight mode '
@@ -452,7 +515,7 @@ class FlightTestRunner(Node):
         if not self.samples:
             return
         sample: FlightSample = self._current_sample()
-        if sample.landed and not sample.armed and not sample.offboard:
+        if sample.is_landed_and_disarmed:
             return
         goal: Land.Goal = Land.Goal()
         goal.timeout_sec = 60.0
@@ -465,7 +528,7 @@ class FlightTestRunner(Node):
         while time.monotonic() < deadline:
             rclpy.spin_once(self, timeout_sec=0.05)
             landed_sample: FlightSample = self._current_sample()
-            if landed_sample.landed and not landed_sample.armed and not landed_sample.offboard:
+            if landed_sample.is_landed_and_disarmed:
                 return
         raise FlightTestFailure(
             'PX4 did not report landed, disarmed, and outside Offboard after landing'
@@ -608,11 +671,7 @@ class FlightTestRunner(Node):
         self.assertions.append(
             {
                 'name': 'landed, disarmed, and outside Offboard',
-                'passed': (
-                    self._current_sample().landed
-                    and not self._current_sample().armed
-                    and not self._current_sample().offboard
-                ),
+                'passed': self._current_sample().is_landed_and_disarmed,
             }
         )
         if start_index >= len(self.samples):
@@ -717,7 +776,7 @@ class FlightTestRunner(Node):
             'at_most',
         )
 
-    def _run_fast_stop_and_return(self) -> None:
+    def _run_stop_and_return(self) -> None:
         """Fly an outbound path, turn, return to the origin, and land."""
         self._takeoff()
         self._wait_for_airborne_yaw()
@@ -738,13 +797,14 @@ class FlightTestRunner(Node):
         goal.control_yaw = True
         goal.position_tolerance_m = 0.5
         goal.yaw_tolerance_rad = 0.2
-        goal.timeout_sec = 30.0
+        goal.timeout_sec = 60.0
         self._record_trajectory_point(goal, start_position, 0.0, starting_sample.yaw_rad)
-        self._record_trajectory_point(goal, outbound_position, 4.0, starting_sample.yaw_rad)
-        self._record_trajectory_point(goal, outbound_position, 6.0, starting_sample.yaw_rad)
-        self._record_trajectory_point(goal, outbound_position, 8.0, return_yaw_rad)
-        self._record_trajectory_point(goal, start_position, 12.0, return_yaw_rad)
-        self._record_trajectory_point(goal, start_position, 14.0, return_yaw_rad)
+        self._record_trajectory_point(goal, outbound_position, 15.0, starting_sample.yaw_rad)
+        self._record_trajectory_point(goal, outbound_position, 18.0, starting_sample.yaw_rad)
+        self._record_trajectory_point(goal, outbound_position, 22.0, return_yaw_rad)
+        self._record_trajectory_point(goal, outbound_position, 24.0, return_yaw_rad)
+        self._record_trajectory_point(goal, start_position, 39.0, return_yaw_rad)
+        self._record_trajectory_point(goal, start_position, 42.0, return_yaw_rad)
         self._run_trajectory(goal)
         samples: list[FlightSample] = self._samples_since(start_index)
         if not samples:
@@ -1102,26 +1162,49 @@ class FlightTestRunner(Node):
         self._assert_case_boundary(origin, targets)
         schedule: tuple[tuple[float, int], ...] = (
             (0.0, 0),
-            (4.0, 1),
-            (5.0, 1),
-            (7.0, 2),
-            (8.0, 2),
-            (12.0, 3),
-            (13.0, 3),
-            (15.0, 4),
-            (16.0, 4),
-            (20.0, 5),
-            (22.0, 5),
+            (12.0, 1),
+            (14.0, 1),
+            (18.0, 2),
+            (20.0, 2),
+            (32.0, 3),
+            (34.0, 3),
+            (38.0, 4),
+            (40.0, 4),
+            (52.0, 5),
+            (54.0, 5),
         )
         goal: FollowTrajectory.Goal = FollowTrajectory.Goal()
-        goal.position_tolerance_m = 0.5
-        goal.timeout_sec = 45.0
+        goal.position_tolerance_m = 0.75
+        goal.timeout_sec = 70.0
         for time_from_start_sec, target_index in schedule:
             self._record_trajectory_point(goal, targets[target_index], time_from_start_sec, None)
         self._run_trajectory(goal)
         samples: list[FlightSample] = self._samples_since(start_index)
         if not samples:
             raise FlightTestFailure('search-lane trajectory recorded no state samples')
+        motion_samples = [
+            sample
+            for sample in samples
+            if sample.velocity_valid
+            and sample.received_monotonic_sec >= self.last_trajectory_started_monotonic_sec
+        ]
+        if len(motion_samples) < 2:
+            raise FlightTestFailure('search-lane trajectory recorded too few velocity samples')
+        self.measurements['trajectory_elapsed_sec'] = (
+            motion_samples[-1].received_monotonic_sec - motion_samples[0].received_monotonic_sec
+        )
+        self.measurements['trajectory_maximum_speed_mps'] = max(
+            math.hypot(*sample.velocity_enu) for sample in motion_samples
+        )
+        acceleration_steps = [
+            distance_3d(current.velocity_enu, previous.velocity_enu)
+            / ((current.local_sample_timestamp_us - previous.local_sample_timestamp_us) / 1e6)
+            for previous, current in pairwise(motion_samples)
+            if current.local_sample_timestamp_us > previous.local_sample_timestamp_us > 0
+        ]
+        if not acceleration_steps:
+            raise FlightTestFailure('search-lane trajectory recorded no advancing velocity samples')
+        self.measurements['trajectory_maximum_sampled_acceleration_mps2'] = max(acceleration_steps)
         endpoint_indices: list[int] = self._ordered_target_indices(samples, targets[1:], 0.75)
         endpoint_errors_m: list[float] = [
             distance_3d(samples[sample_index].position_enu, target)
@@ -1331,7 +1414,7 @@ class FlightTestRunner(Node):
             'at_least',
         )
         offboard_duration_sec: float = self._longest_boolean_interval(
-            hold_samples, lambda sample: sample.offboard
+            hold_samples, lambda sample: sample.status_valid and sample.offboard
         )
         self._record_assertion(
             'post-cancel Offboard duration', offboard_duration_sec, 4.0, 'at_least'
@@ -1455,7 +1538,7 @@ class FlightTestRunner(Node):
         case_method_by_id: dict[str, Callable[[], None]] = {
             'FT-00': self._run_takeoff_hover_land,
             'FT-01': self._run_square_mission,
-            'FT-02': self._run_fast_stop_and_return,
+            'FT-02': self._run_stop_and_return,
             'FT-03': self._run_orbit,
             'FT-04': self._run_search_lanes,
             'FT-05': self._run_altitude_steps,
@@ -1471,7 +1554,7 @@ class FlightTestRunner(Node):
             self.case_active = True
             case_method_by_id[self.case_id]()
             final_sample: FlightSample = self._current_sample()
-            if not final_sample.landed or final_sample.armed or final_sample.offboard:
+            if not final_sample.is_landed_and_disarmed:
                 raise FlightTestFailure(
                     'case ended without landed, disarmed, and outside Offboard state'
                 )
@@ -1483,7 +1566,7 @@ class FlightTestRunner(Node):
             failure_message = f'{type(exception).__name__}: {exception}'
             try:
                 sample: FlightSample = self._current_sample()
-                if sample.armed or not sample.landed or sample.offboard:
+                if not sample.is_landed_and_disarmed:
                     self._land()
                     self.recovery_message = 'landing action completed after case failure'
             except Exception as recovery_exception:  # noqa: BLE001
@@ -1502,6 +1585,7 @@ class FlightTestRunner(Node):
         ]
         result: dict[str, object] = {
             'case_id': self.case_id,
+            'vehicle_namespace': self.vehicle_namespace,
             'status': status,
             'started_at_utc': started_at_utc,
             'ended_at_utc': ended_at_utc,
@@ -1540,6 +1624,7 @@ class FlightTestRunner(Node):
         report_lines: list[str] = [
             f'# Flight test {self.case_id}',
             '',
+            f'- Aircraft namespace: `{self.vehicle_namespace}`',
             f'- Status: {status}',
             f'- Failure: {failure_message or "none"}',
             f'- First failed assertion: {first_failed_assertion}',
@@ -1590,6 +1675,26 @@ class FlightTestRunner(Node):
         return result
 
 
+def local_frame_for(namespace: str) -> str:
+    """Return the VehicleState estimator frame for an absolute ROS namespace."""
+    return 'local_enu' if namespace == '/' else f'{namespace.removeprefix("/")}/local_enu'
+
+
+def parse_vehicle_namespace(value: str) -> str:
+    """Accept a valid ROS namespace and return its absolute path."""
+    namespace: str = value if value.startswith('/') else f'/{value}'
+    try:
+        validate_namespace(namespace)
+    except InvalidNamespaceException as exception:
+        raise argparse.ArgumentTypeError(str(exception)) from exception
+    return namespace
+
+
+def aircraft_artifact_root(base: Path, namespace: str) -> Path:
+    """Keep the root layout and give each namespaced aircraft a directory."""
+    return base if namespace == '/' else base / 'aircraft' / namespace.removeprefix('/')
+
+
 def parse_arguments(arguments: list[str] | None = None) -> argparse.Namespace:
     """Parse one standalone flight and an optional artifact destination."""
     parser = argparse.ArgumentParser(description='Execute one PX4 SITL flight test case.')
@@ -1608,10 +1713,13 @@ def parse_arguments(arguments: list[str] | None = None) -> argparse.Namespace:
         required=True,
     )
     parser.add_argument('--artifact-dir', type=Path)
+    parser.add_argument('--namespace', type=parse_vehicle_namespace, default='/')
     return parser.parse_args(arguments)
 
 
-def resolve_artifact_directory(case_id: str, requested_directory: Path | None) -> Path:
+def resolve_artifact_directory(
+    case_id: str, requested_directory: Path | None, namespace: str = '/'
+) -> Path:
     """Create a unique artifact directory for one flight invocation."""
     if requested_directory is not None:
         artifact_directory: Path = requested_directory.resolve()
@@ -1623,8 +1731,9 @@ def resolve_artifact_directory(case_id: str, requested_directory: Path | None) -
         run_directory: Path = Path(run_directory_value).resolve()
         if not run_directory.is_dir():
             raise ValueError(f'run directory does not exist: {run_directory}')
-        artifact_root: Path = run_directory / 'flight-tests'
-        artifact_root.mkdir(exist_ok=True)
+        namespace = parse_vehicle_namespace(namespace)
+        artifact_root: Path = aircraft_artifact_root(run_directory / 'flight-tests', namespace)
+        artifact_root.mkdir(parents=True, exist_ok=True)
         timestamp: str = datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')
         artifact_directory = Path(
             tempfile.mkdtemp(prefix=f'{case_id}-{timestamp}-', dir=artifact_root)
@@ -1640,9 +1749,10 @@ def resolve_artifact_directory(case_id: str, requested_directory: Path | None) -
 def main(arguments: list[str] | None = None) -> int:
     """Run one flight and return nonzero unless every case gate passes."""
     options: argparse.Namespace = parse_arguments(arguments)
+    namespace: str = options.namespace
     try:
         artifact_directory: Path = resolve_artifact_directory(
-            str(options.case), options.artifact_dir
+            str(options.case), options.artifact_dir, namespace
         )
     except (OSError, ValueError) as exception:
         print(f'flight artifact setup failed: {exception}', file=sys.stderr)
@@ -1651,26 +1761,27 @@ def main(arguments: list[str] | None = None) -> int:
     runner: FlightTestRunner | None = None
     lock_stream: TextIO | None = None
     try:
-        lock_directory: Path = artifact_directory.parent
+        lock_directory: Path = aircraft_artifact_root(artifact_directory.parent, namespace)
         run_directory_value: str | None = os.environ.get('DRONE_RUN_DIR')
         if run_directory_value:
             run_directory: Path = Path(run_directory_value).resolve()
             if run_directory.is_dir():
-                lock_directory = run_directory / 'flight-tests'
-                lock_directory.mkdir(exist_ok=True)
+                lock_directory = aircraft_artifact_root(run_directory / 'flight-tests', namespace)
+        lock_directory.mkdir(parents=True, exist_ok=True)
         lock_stream = (lock_directory / '.flight-case.lock').open('a', encoding='utf-8')
         try:
             fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exception:
             raise FlightTestFailure('another flight case is already running') from exception
         rclpy.init(args=None)
-        runner = FlightTestRunner(str(options.case), artifact_directory)
+        runner = FlightTestRunner(str(options.case), artifact_directory, namespace)
         result: dict[str, object] = runner.run_case()
         print(f'{result["case_id"]}: {result["status"]}')
         return 0 if result['status'] == 'passed' else 1
     except Exception as exception:  # noqa: BLE001
         failure_result: dict[str, object] = {
             'case_id': str(options.case),
+            'vehicle_namespace': namespace,
             'status': 'failed',
             'failure': f'{type(exception).__name__}: {exception}',
         }

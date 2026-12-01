@@ -1,17 +1,9 @@
 // Copyright 2026 DroneSwarming maintainers.
-#include <memory>
-
+#include "swarm_interfaces/ros_process.hpp"
 #include "mission_execution/mission_execution_node.hpp"
 
-/// Starts the mission-execution node and its ROS executor.
 int main(int argc, char ** argv)
 {
-  rclcpp::init(argc, argv);
-  std::shared_ptr<mission_execution::MissionExecutionNode> node =
-    std::make_shared<mission_execution::MissionExecutionNode>();
-  rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 3);
-  executor.add_node(node);
-  executor.spin();
-  rclcpp::shutdown();
-  return 0;
+  return swarm_interfaces::ros_process::run<mission_execution::MissionExecutionNode>(
+    argc, argv, "mission_execution");
 }

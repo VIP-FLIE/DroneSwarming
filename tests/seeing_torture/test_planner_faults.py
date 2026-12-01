@@ -6,12 +6,14 @@ from __future__ import annotations
 import json
 import math
 import random
+import signal
 import time
 import unittest
 
-from harness import Harness, JsonValue, resolve, resolve_batch, starting_state
-
 from swarm_interfaces.srv import PlanFlight
+
+from burst import OfferedLoad, offered_burst
+from harness import Harness, JsonValue, resolve, resolve_batch, starting_state
 
 MUTATION_SEED = 20261119
 
@@ -65,6 +67,23 @@ class PlannerFaults(unittest.TestCase):
         self.assertTrue(
             all(position.altitude_amsl_m == 503.0 for position in response.waypoint_positions)
         )
+
+    def test_planner_sigint_while_idle(self) -> None:
+        """An idle planner exits cleanly when interrupted."""
+        process = self.harness.processes[0]
+        self.harness.record_event('process_signal', pid=process.pid, shutdown_signal=signal.SIGINT)
+        process.send_signal(signal.SIGINT)
+        self.assertEqual(process.wait(timeout=2.0), 0)
+
+    def test_planner_sigterm_with_queued_requests(self) -> None:
+        """A planner with service requests queued exits cleanly on termination."""
+        self.assertTrue(resolve(self.client.call_async(request())).success)
+        for _ in range(32):
+            self.client.call_async(request())
+        process = self.harness.processes[0]
+        self.harness.record_event('process_signal', pid=process.pid, shutdown_signal=signal.SIGTERM)
+        process.send_signal(signal.SIGTERM)
+        self.assertEqual(process.wait(timeout=2.0), 0)
 
     def test_positive_tolerance_cannot_underflow_to_default_sentinel(self) -> None:
         """A positive JSON tolerance must survive float32 narrowing or be rejected."""
@@ -193,4 +212,18 @@ class PlannerFaults(unittest.TestCase):
         response = resolve(self.client.call_async(request()), 5.0)
         self.assertTrue(response.success)
         self.assertLess(time.monotonic() - started_sec, 10.0)
+        self.harness.assert_alive()
+
+    def test_supported_load_planner_completes_replies_and_canary(self) -> None:
+        """Require every invalid request and the valid canary to return under paced load."""
+        for rate_hz, payload_bytes in ((50, 2), (200, 2), (50, 60_000), (200, 60_000)):
+            with self.subTest(rate_hz=rate_hz, payload_bytes=payload_bytes):
+                malformed = '{}' + (' ' * (payload_bytes - 2))
+                workload = OfferedLoad(requests=128, rate_hz=rate_hz, payload_bytes=payload_bytes)
+                responses = offered_burst(
+                    self.harness, workload, lambda _: self.client.call_async(request(malformed))
+                )
+                self.assertTrue(all(not response.success for response in responses))
+                canary = resolve(self.client.call_async(request()), 1.0)
+                self.assertTrue(canary.success, canary.message)
         self.harness.assert_alive()

@@ -44,7 +44,7 @@ digraph CurrentSystem {
     bringup [label="drone_bringup\nlaunches nodes", fillcolor="#7dd3fc"];
     planner [label="mission_planner\nJSON + geometry translation", fillcolor="#7dd3fc"];
     mission [label="mission_execution\ncommand admission + selection", fillcolor="#22d3ee"];
-    control [label="vehicle_control\ninternal operations + VehicleState", fillcolor="#86efac"];
+    control [label="vehicle_control\ninternal operations + Offboard authority", fillcolor="#86efac"];
     interfaces [label="swarm_interfaces\napp actions + messages", fillcolor="#fde047"];
   }
 
@@ -66,8 +66,9 @@ digraph CurrentSystem {
   control -> tests [label="read-only vehicle state"];
   mission -> control [label="vehicle_control/* actions"];
   control -> mission [label="vehicle state"];
-  bringup -> mission [label="launches", style=dashed, color="#94a3b8"];
-  bringup -> control [label="launches", style=dashed, color="#94a3b8"];
+  mission -> control [dir=both, label="local Offboard supervision"];
+  bringup -> mission [label="launch + flight profile", style=dashed, color="#94a3b8"];
+  bringup -> control [label="launch + flight profile", style=dashed, color="#94a3b8"];
   mission -> interfaces [style=dotted, dir=none, color="#facc15"];
   control -> interfaces [style=dotted, dir=none, color="#facc15"];
 

@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+desktop_processes=()
+
+# Stop every desktop service when the container exits or a service fails.
+# shellcheck disable=SC2317
+stop_desktop() {
+    local command_status=$?
+    trap - EXIT
+    if ((${#desktop_processes[@]} > 0)); then
+        kill "${desktop_processes[@]}" 2>/dev/null || true
+        wait "${desktop_processes[@]}" 2>/dev/null || true
+    fi
+    exit "$command_status"
+}
+trap stop_desktop EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+Xtigervnc :1 -geometry 1440x900 -depth 24 -localhost yes \
+    -SecurityTypes None -rfbport 5901 -AlwaysShared -nolisten tcp &
+desktop_processes+=("$!")
+
+display_ready=false
+for ((attempt = 0; attempt < 50; attempt++)); do
+    if xdpyinfo >/dev/null 2>&1; then
+        display_ready=true
+        break
+    fi
+    if ! kill -0 "${desktop_processes[0]}" 2>/dev/null; then
+        printf 'The Mac simulation display exited before becoming ready.\n' >&2
+        exit 1
+    fi
+    sleep 0.1
+done
+if [[ "$display_ready" != true ]]; then
+    printf 'The Mac simulation display did not become ready.\n' >&2
+    exit 1
+fi
+
+dbus-run-session -- openbox-session &
+desktop_processes+=("$!")
+websockify --web=/usr/share/novnc 0.0.0.0:6080 127.0.0.1:5901 &
+desktop_processes+=("$!")
+
+printf 'Gazebo desktop: http://localhost:6080/vnc.html?autoconnect=1&resize=scale\n'
+if wait -n "${desktop_processes[@]}"; then
+    printf 'A Mac simulation desktop service stopped unexpectedly.\n' >&2
+    exit 1
+else
+    exit "$?"
+fi

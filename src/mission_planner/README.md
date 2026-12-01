@@ -1,6 +1,8 @@
 # mission_planner
 
-`mission_planner` compiles high-level JSON flight intent into bounded geographic destinations for one vehicle. It creates no flight-action clients. `mission_execution` accepts JSON through `mission_execution/execute_flight_plan`, captures fresh vehicle state, calls `mission_planner/plan_flight`, validates the response, and dispatches an uploaded takeoff/waypoint/landing route through `vehicle_control`. Circle plans retain a finite-orbit child after uploaded takeoff.
+`mission_planner` compiles high-level JSON flight intent into bounded geographic destinations for one vehicle. It creates no flight-action clients. `mission_execution` accepts JSON through `mission_execution/execute_flight_plan`, captures fresh vehicle state, calls `mission_planner/plan_flight`, validates the response, and dispatches an uploaded takeoff/waypoint/landing route through `vehicle_control`. Circle plans retain a finite-orbit child after uploaded takeoff and require the experimental `offboard_simulation` flight capability profile in controlled simulation.
+
+The standalone planner handles SIGINT and SIGTERM on the main thread. It exits the executor loop before removing the node, shutting down the executor, and invalidating its ROS context. Startup and executor errors propagate as process failures.
 
 ## Submit a file
 
@@ -37,7 +39,7 @@ Each command waits for that vehicle's terminal mission result. Run the commands 
 }
 ```
 
-The root contains only `version` and `missions`. Each assignment contains the five fields shown above. Coordinate-specific fields are listed below. Vehicle IDs contain 1 to 64 ASCII letters, digits, underscores, or hyphens and begin with a letter. Each ID occurs exactly once in the file. Unknown vehicles, duplicate assignments, unknown fields, and wildcard IDs fail validation. One assignment can name several IDs when the same intent is deliberate.
+The root contains only `version` and `missions`. Each assignment contains the five fields shown above. Coordinate-specific fields are listed below. Assignments also accept a fixed WGS84 `landing_position`. Vehicle IDs contain 1 to 64 ASCII letters, digits, underscores, or hyphens and begin with a letter. Each ID occurs exactly once in the file. Unknown vehicles, duplicate assignments, unknown fields, and wildcard IDs fail validation. One assignment can name several IDs when the same intent is deliberate.
 
 | Frame | Point order | Path altitude | Additional fields |
 | --- | --- | --- | --- |
@@ -52,6 +54,14 @@ Version 2 `takeoff_altitude_m` always requests a vertical climb from that vehicl
 
 Every mission requires valid geographic position telemetry. Relative coordinates without an origin resolve from each vehicle's captured geographic start. Body-relative coordinates also require valid yaw and resolve using its captured heading. `shared_enu` requires a fixed geographic `origin`; `relative_enu` with `origin` remains a compatibility alias. A body-relative mission cannot specify `origin` and requires valid yaw in its landed start snapshot. If heading becomes valid only after takeoff, use standalone `NavigateTo` with `frame_id: relative_body` after takeoff. Shared-origin and GPS assignments map to the same geographic positions even when vehicle estimator origins differ. GPS lawnmower geometry is expanded around a path-derived geographic anchor and compiled into identical geographic destinations across vehicles. Direct GPS waypoint values are retained without a projection round trip.
 
+## Explicit native landing
+
+A version 2 waypoint or lawnmower assignment can declare `landing_position` with `latitude_deg`, `longitude_deg`, and `altitude_amsl_m`. The position is fixed in WGS84 with AMSL height for every path frame. The planner and executor check it against the same launch-centered distance and altitude limits as the route. The altitude may equal the launch site's AMSL altitude. PX4 uses its native landing logic and independently confirms touchdown.
+
+An empty `waypoints` list requires an explicit landing position and compiles to Takeoff followed by Land. Circle paths use the separate orbit and landing actions. Version 1 and version 2 waypoint routes without an explicit position retain final-waypoint landing when the executor permits legacy routes. Fleet deployment can require explicit landing on every stored route with `require_explicit_landing`.
+
+The [explicit landing fleet example](examples/explicit-landing-fleet.json) declares separate simulated recovery positions. Match the recovery coordinates and AMSL heights to the commissioned simulation or launch site.
+
 ## Path types
 
 All frames accept these path objects. Substitute GPS pairs for ENU pairs in `wgs84` paths. Distances, radii, spacing, and speed retain meter-based units.
@@ -62,9 +72,13 @@ All frames accept these path objects. Substitute GPS pairs for ENU pairs in `wgs
 | `circle` | `center`, `radius_m`; optional `speed_m_s` (default 1) | One counterclockwise native orbit, then landing |
 | `lawnmower` | `area`, `stripe_gap_m`; optional `stripe_heading_deg` | Expand alternating stripes into waypoints |
 
-Lawnmower `area` is either `{"type":"polygon","vertices":[...]}` for a convex polygon, or `{"type":"circle","center":[...],"radius_m":...}`. Stripe heading is counterclockwise from the metric frame's X axis: east for ENU or captured forward for body-relative input. Polygon heading defaults to the first polygon edge; circular-area heading defaults to east. Circle paths accept legacy `point_spacing_m` for compatibility; native orbit execution does not use it. Circle paths require geographic-reference telemetry at the vehicle-control boundary, including relative circles.
+Lawnmower `area` is either `{"type":"polygon","vertices":[...]}` for a convex polygon, or `{"type":"circle","center":[...],"radius_m":...}`. Stripe heading is counterclockwise from east for ENU or from the captured forward axis for body-relative input. Polygon heading defaults to the first polygon edge. Circular-area heading defaults to east. Native orbit execution accepts legacy `point_spacing_m` as a compatibility field. All circle plans require a valid estimator geographic reference in the captured start snapshot. Mission execution projects the geographic center into the current estimator frame at the orbit handoff.
 
 The examples directory contains [relative fleet](examples/relative-fleet.json), [body-relative forward/left](examples/relative-body.json), [GPS fleet](examples/gps-fleet.json), [shared origin](examples/shared-origin.json), [lawnmower](examples/lawnmower.json), and [legacy SAR triangle](examples/legacy-triangle.json). Replace geographic coordinates and AMSL heights with values for the actual launch site before submission. The shared-origin example assigns 3 and 5 meters AMSL in the zero-elevation `vip_windy` simulation world to its two routes; it implements no collision avoidance or separation guarantee.
+
+The [synthetic two-sector reservation example](examples/synthetic/two-sector-reservations.json) is input
+to the coordination test library. The reservation schema uses one geographic anchor and declares closed
+phase volumes for each aircraft. [Synthetic reservation format](../swarm_coordination/README.md#synthetic-fixed-sectors)
 
 ## Validation and execution bounds
 
@@ -73,6 +87,7 @@ The examples directory contains [relative fleet](examples/relative-fleet.json), 
 - Default selected-vehicle bounds are 30 meters above mission start and 100 meters horizontally from mission start. The entire circle must fit the envelope. Hard configuration bounds are 120 meters vertically and 1,000 meters horizontally.
 - Acceptance radius is positive and at most 10 meters. Circle radius is at least 1 meter, defaults to a maximum of 20 meters, and uses a default maximum speed of 3 meters per second. Centripetal acceleration must remain below 2 meters per second squared. Orbit centers also obey vehicle control's local-origin distance limit, default 100 meters.
 - Orbit timeout is one revolution's nominal duration plus 30 seconds, with a minimum of 60 seconds and maximum of 600 seconds. Waypoint stages use the existing mission execution timeout defaults.
+- Takeoff climb, acceptance radius, orbit radius, orbit speed, and orbit timeout must be within their limits in ROS float32 representation. Positive values that round to zero are rejected. The orbit sweep and acceleration checks include the encoded radius and speed.
 - Every assignment's schema and geometry is validated. Geographic-reference availability and the selected vehicle's envelope are checked for its own assignment.
 - Compilation completes before takeoff. Mission execution independently validates translated instructions. Planner failure, unavailable service, timeout, invalid output, cancellation, and landing preemption cannot dispatch a late planning response.
 - A local-frame revision change alone does not invalidate geographic mission destinations. Stale or invalid geographic telemetry prevents dispatch. Orbit centers are projected into the current local frame at handoff and reject subsequent local reference changes.
@@ -90,6 +105,6 @@ The parser, lawnmower geometry, CLI behavior, legacy example, and focused tests 
 
 Fleet assignments are explicit. Automatic area partitioning, fleet broadcast, synchronized starts, inter-vehicle collision avoidance, peer health, allocation, and interrupted-route replanning are unimplemented. Sending overlapping geographic routes to several IDs does not provide separation. The [JSON execution flow](../../docs/architecture/JSON-FLIGHT-PLANS.md) describes the planning/execution boundary and fleet limits.
 
-All submitted plans, including relative routes and lawnmower paths, now require a valid geographic reference and a MAVLink mission connection. PX4 executes uploaded waypoints in Mission mode. See the [onboard mission setup and behavior](../../docs/architecture/PX4-ONBOARD-MISSIONS.md).
+The planning service requires the captured local position and fused WGS84/AMSL estimate in the selected aircraft's frame. Body-relative input also requires the captured yaw. Version 1 local ENU plans require a valid estimator geographic reference. Version 2 shared ENU plans use their explicit site `origin`. Flight execution requires a MAVLink mission connection. PX4 executes uploaded waypoints in Mission mode. [Onboard mission setup and behavior](../../docs/architecture/PX4-ONBOARD-MISSIONS.md)
 
 The [coordinate guide](../../docs/architecture/COORDINATES.md) documents navigation commands, GPS/heading accuracy limits, shared frames, and research sources. The supported platform has no vision or obstacle sensing.

@@ -135,5 +135,66 @@ TEST(Trajectory, IgnoresYawFieldsWhenYawControlIsDisabled)
   EXPECT_NE(std::string::npos, failure_message.find("non-finite"));
 }
 
+TEST(TrajectoryProgress, StayingAtTheSharedEndpointMissesTheIntermediateCheckpoint)
+{
+  const std::vector<TrajectoryPoint> points{
+    point(0.0, 0.0, 0.0, 0.0F),
+    point(1.0, 0.0, 0.0, 1.0F),
+    point(0.0, 0.0, 0.0, 2.0F),
+  };
+  TrajectoryProgress progress;
+  for (std::uint64_t tick = 0U; tick <= 26U; ++tick) {
+    progress = advance_trajectory(
+      points, 0.25, {{0.0, 0.0, 0.0}, static_cast<double>(tick) / 10.0,
+        100000U * (tick + 1U), true}, progress);
+  }
+  EXPECT_EQ(progress.checkpoints_visited, 1U);
+  EXPECT_EQ(progress.state, TrajectoryState::MissedCheckpoint);
+}
+
+TEST(TrajectoryProgress, RequiresOrderedVisitsAndFreshSettling)
+{
+  const std::vector<TrajectoryPoint> points{
+    point(0.0, 0.0, 0.0, 0.0F),
+    point(1.0, 0.0, 0.0, 1.0F),
+    point(0.0, 0.0, 0.0, 2.0F),
+  };
+  TrajectoryProgress progress;
+  for (std::uint64_t tick = 0U; tick <= 24U; ++tick) {
+    const double elapsed_sec = static_cast<double>(tick) / 10.0;
+    progress = advance_trajectory(
+      points, 0.25, {interpolate_trajectory(points, elapsed_sec).position_enu,
+        elapsed_sec, 100000U * (tick + 1U), true}, progress);
+  }
+  EXPECT_EQ(progress.checkpoints_visited, 3U);
+  EXPECT_EQ(progress.state, TrajectoryState::Tracking);
+  const auto duplicate = advance_trajectory(
+    points, 0.25, {{0.0, 0.0, 0.0}, 2.6, 2500000U, true}, progress);
+  EXPECT_EQ(duplicate.state, TrajectoryState::Tracking);
+  const auto complete = advance_trajectory(
+    points, 0.25, {{0.0, 0.0, 0.0}, 2.5, 2600000U, true}, progress);
+  EXPECT_EQ(complete.state, TrajectoryState::Complete);
+  const auto gap = advance_trajectory(
+    points, 0.25, {{0.0, 0.0, 0.0}, 2.8, 2900000U, true}, progress);
+  EXPECT_EQ(gap.state, TrajectoryState::ObservationGap);
+}
+
+TEST(TrajectoryProgress, SustainedDeviationFailsBeforeMissingACheckpoint)
+{
+  const std::vector<TrajectoryPoint> points{
+    point(0.0, 0.0, 0.0, 0.0F),
+    point(0.0, 0.0, 0.0, 2.0F),
+  };
+  TrajectoryProgress progress = advance_trajectory(
+    points, 0.25, {{0.0, 0.0, 0.0}, 0.0, 100000U, true}, {});
+  for (std::uint64_t tick = 1U; tick <= 6U; ++tick) {
+    progress = advance_trajectory(
+      points, 0.25, {{2.1, 0.0, 0.0}, static_cast<double>(tick) / 10.0,
+        100000U * (tick + 1U), false}, progress);
+  }
+  EXPECT_EQ(progress.checkpoints_visited, 1U);
+  EXPECT_EQ(progress.state, TrajectoryState::ExcessiveError);
+}
+
 }  // namespace
 }  // namespace vehicle_control
