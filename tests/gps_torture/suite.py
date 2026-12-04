@@ -127,6 +127,7 @@ class GpsCases(unittest.TestCase):
         """Run the installed file submitter and observe ordered steps and landing independently."""
         self.confirm_grounded_fixture()
         self.peer.follow_setpoints = True
+        self.peer.restore_offboard_after_landing = True
         binary = Path(get_package_prefix('mission_planner')) / 'lib/mission_planner/submit_flight_plan'
         command = [str(binary), str(FIXTURES / 'solo.geojson'), '--namespace', self.peer.namespace]
         self.peer.event('file_submission', command=command)
@@ -148,6 +149,12 @@ class GpsCases(unittest.TestCase):
             command.command == VehicleCommand.VEHICLE_CMD_NAV_LAND
             for command in self.peer.commands
         ), 1)
+        hold_after_landing = self.peer.commands[-1]
+        self.assertEqual(hold_after_landing.command, VehicleCommand.VEHICLE_CMD_DO_SET_MODE)
+        self.assertEqual(
+            (hold_after_landing.param1, hold_after_landing.param2, hold_after_landing.param3),
+            (1.0, 4.0, 3.0),
+        )
 
     def test_passive_disabled(self) -> None:
         """Observe valid grounded telemetry while disabled startup emits no actuation."""

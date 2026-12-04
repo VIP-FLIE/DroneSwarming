@@ -27,6 +27,8 @@ constexpr std::chrono::milliseconds feedback_interval(200);
 constexpr std::chrono::milliseconds prestream_duration(1100);
 constexpr float custom_mode_enabled = 1.0F;
 constexpr float offboard_custom_mode = 6.0F;
+constexpr float auto_custom_mode = 4.0F;
+constexpr float auto_loiter_sub_mode = 3.0F;
 constexpr float arm_command_value = 1.0F;
 constexpr double approach_radius_m = 2.0 * profile::horizontal_arrival_tolerance_m;
 
@@ -503,6 +505,7 @@ void VehicleControlNode::execute_geographic_hold(const std::shared_ptr<HoldHandl
 
 void VehicleControlNode::execute_geographic_land(const std::shared_ptr<LandHandle> & handle)
 {
+  using Command = px4_msgs::msg::VehicleCommand;
   const std::shared_ptr<const Land::Goal> goal = handle->get_goal();
   const std::shared_ptr<Land::Result> result = std::make_shared<Land::Result>();
   const GlobalPosition target = swarm_geometry::from_message(goal->geographic_target);
@@ -522,10 +525,11 @@ void VehicleControlNode::execute_geographic_land(const std::shared_ptr<LandHandl
     [this, &handle]() {return is_stopping() || handle->is_canceling();};
   std::string failure = "guarded landing approach is unavailable";
   if (generation && wait_for_command_acknowledgement(
-      px4_msgs::msg::VehicleCommand::VEHICLE_CMD_NAV_LAND, *generation,
+      Command::VEHICLE_CMD_NAV_LAND, *generation,
       std::min(deadline, deadline_after(command_ack_timeout_sec_)), is_cancelled, failure))
   {
     bool confirmed_auto_land = false;
+    bool requested_disarmed_hold = false;
     failure = "guarded landing deadline elapsed before touchdown confirmation";
     while (Clock::now() < deadline && !is_cancelled()) {
       const VehicleTelemetry current = px4_adapter_->telemetry();
@@ -547,17 +551,34 @@ void VehicleControlNode::execute_geographic_land(const std::shared_ptr<LandHandl
         confirmed_auto_land = confirmed_auto_land ||
           current.navigation_state == Status::NAVIGATION_STATE_AUTO_LAND;
       }
-      if (confirmed_auto_land && current.landed && !current.armed && !current.offboard &&
+      if (confirmed_auto_land && current.landed && !current.armed &&
         current.land_source_time_usec > start.land_source_time_usec &&
+        current.status_source_time_usec > start.status_source_time_usec &&
         current.source_sample_time_usec > start.source_sample_time_usec &&
         std::abs((*touchdown)[2]) <= profile::maximum_ground_altitude_error_m &&
         is_settled(current.velocity_enu))
       {
-        result->final_state = make_state(current);
-        result->geographic_completion_valid = result->final_state.global_position_valid;
-        result->landed = result->geographic_completion_valid;
-        result->success = result->landed;
-        break;
+        if (!current.offboard) {
+          result->final_state = make_state(current);
+          result->geographic_completion_valid = result->final_state.global_position_valid;
+          result->landed = result->geographic_completion_valid;
+          result->success = result->landed;
+          break;
+        }
+        // PX4 can restore the previous mode on disarm after Auto Land.
+        if (!requested_disarmed_hold) {
+          const std::uint64_t hold_generation = px4_adapter_->publish_vehicle_command(
+            Command::VEHICLE_CMD_DO_SET_MODE, custom_mode_enabled, auto_custom_mode,
+            auto_loiter_sub_mode, get_clock()->now().nanoseconds() / 1000);
+          if (!wait_for_command_acknowledgement(
+              Command::VEHICLE_CMD_DO_SET_MODE, hold_generation,
+              std::min(deadline, deadline_after(command_ack_timeout_sec_)), is_cancelled, failure))
+          {
+            break;
+          }
+          requested_disarmed_hold = true;
+          failure = "PX4 retained Offboard after confirmed touchdown and disarm";
+        }
       }
       if (!current.offboard && current.navigation_state != Status::NAVIGATION_STATE_AUTO_LAND &&
         !current.landed)

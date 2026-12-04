@@ -27,7 +27,7 @@ from swarm_interfaces.action import ExecuteFlightPlan
 from swarm_interfaces.msg import VehicleState
 from swarm_interfaces.srv import PlanFlight
 
-from sitl_pose import NANOSEC_PER_SEC, read_aircraft_poses
+from sitl_pose import NANOSEC_PER_SEC, AircraftPose, read_aircraft_poses, read_sih_poses
 from torture_runner import verify_isolation, write_json
 
 ARTIFACTS = Path('/artifacts')
@@ -181,14 +181,13 @@ def airborne(observer: SitlObserver) -> bool:
     return state is not None and state.armed and state.offboard and not state.landed
 
 
-def physical_visits() -> dict[str, object]:
+def physical_visits(
+    samples: list[AircraftPose], pad_east_m: float, pad_north_m: float,
+) -> dict[str, object]:
     """Score model containment, timestamp continuity, ordered arrivals and hold time."""
     profile = json.loads((ARTIFACTS / 'vip_windy_solo_v1.json').read_text(encoding='utf-8'))
-    with POSE_LOG.open(encoding='utf-8') as lines:
-        samples = list(read_aircraft_poses(lines))
     if len(samples) < 2:
-        raise RuntimeError('Gazebo yielded fewer than two timestamped x500_0 poses')
-    pad_east_m, pad_north_m, _height = map(float, os.environ['PX4_GZ_MODEL_POSE'].split(','))
+        raise RuntimeError('Simulator yielded fewer than two timestamped aircraft poses')
     expected = json.loads((ARTIFACTS / 'expected.json').read_text(encoding='utf-8'))
     gates = [
         ('takeoff', 0.0, 3.0, profile['settling_duration_sec']),
@@ -243,7 +242,10 @@ def physical_visits() -> dict[str, object]:
     return evidence
 
 
-def run_scenario(observer: SitlObserver, mode: str, application: subprocess.Popen[bytes]) -> None:
+def run_scenario(
+    observer: SitlObserver, mode: str, application: subprocess.Popen[bytes],
+    binary_directory: Path, simulator_profile: str,
+) -> None:
     """Execute the selected case after checking its positive preconditions."""
     if mode == 'passive':
         require_passive(observer)
@@ -314,7 +316,22 @@ def run_scenario(observer: SitlObserver, mode: str, application: subprocess.Pope
             ),
             3.0,
         )
-        physical_visits()
+        if simulator_profile == 'sih':
+            observer.spin_until(lambda: False, 1.5)
+            logger = subprocess.run(
+                [str(binary_directory / 'px4-logger'), 'stop'], timeout=10.0, check=False,
+            )
+            if logger.returncode:
+                raise RuntimeError('PX4 did not flush the SIH ULog')
+            logs = list((ARTIFACTS / 'px4-log').rglob('*.ulg'))
+            if len(logs) != 1:
+                raise RuntimeError(f'Expected one SIH ULog, found {len(logs)}')
+            physical_visits(list(read_sih_poses(logs[0])), 0.0, 0.0)
+        else:
+            with POSE_LOG.open(encoding='utf-8') as lines:
+                samples = list(read_aircraft_poses(lines))
+            pad_east_m, pad_north_m, _height = map(float, os.environ['PX4_GZ_MODEL_POSE'].split(','))
+            physical_visits(samples, pad_east_m, pad_north_m)
         assert observer.command_systems == {1}
         assert VehicleStatus.NAVIGATION_STATE_OFFBOARD in observer.modes
         assert FORBIDDEN_MODE not in observer.modes
@@ -326,9 +343,12 @@ def main() -> int:
     parser.add_argument('scenario')
     parser.add_argument('px4_pid', type=int)
     parser.add_argument('binary_directory', type=Path)
+    parser.add_argument('simulator_profile', choices=('calm', 'windy', 'sih'))
     arguments = parser.parse_args()
     verify_isolation('41')
-    verdict: dict[str, object] = {'scenario': arguments.scenario, 'status': 'ERROR'}
+    verdict: dict[str, object] = {
+        'scenario': arguments.scenario, 'simulator_profile': arguments.simulator_profile, 'status': 'ERROR',
+    }
     try:
         with ExitStack() as resources:
             rclpy.init()
@@ -365,7 +385,10 @@ def main() -> int:
                 if arguments.scenario in UNSUPPORTED:
                     verdict['status'] = 'UNSUPPORTED'
                     raise RuntimeError('No validated simulator-only fault injection for this scenario')
-                run_scenario(observer, arguments.scenario, application)
+                run_scenario(
+                    observer, arguments.scenario, application,
+                    arguments.binary_directory, arguments.simulator_profile,
+                )
             finally:
                 verdict['dds_counts'] = dict(observer.counts)
                 verdict['px4_modes'] = sorted(observer.modes)

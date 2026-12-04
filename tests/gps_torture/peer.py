@@ -178,6 +178,7 @@ class Peer(Node):
         self.ack_noise: bool = False
         self.ack_target_system: int = 255
         self.landing_complete_at: float | None = None
+        self.restore_offboard_after_landing = False
         self.delivery_sequence: int = 0
         self.pending: list[tuple[float, int, str, InputMessage]] = []
         self.links: dict[str, LinkFault] = {
@@ -414,6 +415,8 @@ class Peer(Node):
         if self.landing_complete_at is not None and now >= self.landing_complete_at:
             self.land.landed = True
             self.status.arming_state = VehicleStatus.ARMING_STATE_DISARMED
+            if self.restore_offboard_after_landing:
+                self.status.nav_state = VehicleStatus.NAVIGATION_STATE_OFFBOARD
             self.position.z = 0.0
             self.land.ground_contact = self.land.maybe_landed = True
             self.landing_complete_at = None

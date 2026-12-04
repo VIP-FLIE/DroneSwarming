@@ -12,6 +12,7 @@
 #include <type_traits>
 #include <utility>
 
+#include <rclcpp_action/exceptions.hpp>
 #include <swarm_geometry/site_profile.hpp>
 
 #include "mission_execution/geographic_plan.hpp"
@@ -58,6 +59,18 @@ struct ChildActionOutcome
   bool timed_out{false};
   std::chrono::steady_clock::time_point interruption_started{};
 };
+
+template<typename ActionT>
+void cancel_child_goal(
+  const std::shared_ptr<rclcpp_action::Client<ActionT>> & client,
+  const typename rclcpp_action::ClientGoalHandle<ActionT>::SharedPtr & goal)
+{
+  try {
+    client->async_cancel_goal(goal);
+  } catch (const rclcpp_action::exceptions::UnknownGoalHandleError &) {
+    // The result callback can consume the goal before cancellation reaches the client.
+  }
+}
 
 /// Runs a child action and forwards its feedback.
 /// Propagates parent cancellation and waits for the child's terminal result.
@@ -139,7 +152,7 @@ ChildActionOutcome run_child_action(
       } else if (should_cancel) {
         const std::shared_ptr<Client> active_client = weak_client.lock();
         if (active_client && rclcpp::ok()) {
-          active_client->async_cancel_goal(accepted_goal);
+          cancel_child_goal(active_client, accepted_goal);
         }
       }
     };
@@ -173,7 +186,7 @@ ChildActionOutcome run_child_action(
         late_goal = child_state->accepted_goal;
       }
       if (late_goal && rclcpp::ok()) {
-        client->async_cancel_goal(late_goal);
+        cancel_child_goal(client, late_goal);
       }
       if (is_geographic) {
         const std::chrono::steady_clock::time_point drain_deadline = std::min(
@@ -212,7 +225,7 @@ ChildActionOutcome run_child_action(
     if (!cancellation_sent &&
       (parent_is_canceling() || !execution_failure.empty() || now >= result_deadline))
     {
-      client->async_cancel_goal(child_goal);
+      cancel_child_goal(client, child_goal);
       cancellation_sent = true;
       interruption_started = now;
       child_timed_out = now >= result_deadline;

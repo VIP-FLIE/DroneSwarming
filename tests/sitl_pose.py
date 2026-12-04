@@ -1,4 +1,4 @@
-"""Parse timestamped aircraft poses from Gazebo Harmonic's Pose_V console output."""
+"""Read independent aircraft poses from Gazebo or PX4 SIH."""
 
 from __future__ import annotations
 
@@ -6,9 +6,11 @@ import math
 import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from pathlib import Path
 
 MODEL_NAME = 'x500_0'
 NANOSEC_PER_SEC = 1_000_000_000
+NANOSEC_PER_USEC = 1000
 STAMP_PATTERN = re.compile(r'^header \{\n  stamp \{\n(.*?)^  \}\n', re.MULTILINE | re.DOTALL)
 MODEL_PATTERN = re.compile(
     rf'^pose \{{\n  name: "{MODEL_NAME}"\n  id: \d+\n  position \{{\n(.*?)^  \}}\n',
@@ -18,7 +20,7 @@ MODEL_PATTERN = re.compile(
 
 @dataclass(frozen=True)
 class AircraftPose:
-    """One independent model position with Gazebo's simulation timestamp."""
+    """One independent model position with its simulation timestamp."""
 
     time_ns: int
     east_m: float
@@ -63,3 +65,25 @@ def parse_aircraft_frame(frame: str) -> AircraftPose | None:
     if not all(math.isfinite(value) for value in (east_m, north_m, up_m)):
         raise ValueError('Gazebo aircraft pose contains nonfinite coordinates')
     return AircraftPose(seconds * NANOSEC_PER_SEC + nanoseconds, east_m, north_m, up_m)
+
+
+def read_sih_poses(path: Path) -> Iterator[AircraftPose]:
+    """Convert SIH ULog ground truth from local NED to local ENU."""
+    from pyulog import ULog
+
+    try:
+        fields = ULog(str(path)).get_dataset('vehicle_local_position_groundtruth').data
+    except (KeyError, IndexError) as error:
+        raise ValueError('SIH ULog is missing local position ground truth') from error
+    previous_stamp_ns = -1
+    for stamp, north, east, down in zip(
+        fields['timestamp'], fields['x'], fields['y'], fields['z'], strict=True,
+    ):
+        stamp_ns = int(stamp) * NANOSEC_PER_USEC
+        if stamp_ns <= previous_stamp_ns:
+            raise ValueError('SIH aircraft pose timestamp did not advance')
+        east_m, north_m, up_m = float(east), float(north), -float(down)
+        if not all(math.isfinite(value) for value in (east_m, north_m, up_m)):
+            raise ValueError('SIH aircraft pose contains nonfinite coordinates')
+        previous_stamp_ns = stamp_ns
+        yield AircraftPose(stamp_ns, east_m, north_m, up_m)

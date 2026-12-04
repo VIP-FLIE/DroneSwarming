@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+if (( $# == 0 )) || [[ "$1" == --help || "$1" == -h ]]; then
+    printf 'Usage: %s IMAGE [--case NAME] [--seed N] [--fuzz-count N] [--timeout-sec N]\n' "${0##*/}"
+    printf 'List case names with %s IMAGE --list.\n' "${0##*/}"
+    if (( $# == 0 )); then
+        exit 2
+    fi
+    exit 0
+fi
+
+image="$1"
+shift
+repository_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+image_id="$(docker image inspect --format '{{.Id}}' -- "$image")"
+image_platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' -- "$image_id")"
+if [[ "$image_platform" != linux/arm64 ]]; then
+    printf 'Expected linux/arm64, found %s\n' "$image_platform" >&2
+    exit 1
+fi
+
+revision="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' -- "$image_id")"
+if [[ ! "$revision" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ||
+    ! git -C "$repository_root" cat-file -e "${revision}^{commit}"; then
+    printf 'The image revision must identify a commit in this checkout. Found %s\n' "$revision" >&2
+    exit 1
+fi
+
+mkdir -p -- "$repository_root/run-logs"
+artifact_dir="$(mktemp -d "$repository_root/run-logs/pi-torture-XXXXXX")"
+printf 'Test artifacts: %s\n' "$artifact_dir"
+printf '%s\n' "$image_id" >"$artifact_dir/image-id.txt"
+docker version --format '{{.Server.Arch}}' >"$artifact_dir/docker-architecture.txt"
+
+container_id="$(docker create --init --pull never --platform linux/arm64 --network none --ipc private \
+    --env ROS_DOMAIN_ID=41 --env ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
+    --env ROS_STATIC_PEERS= --env RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+    --env "DRONE_TEST_IMAGE_ID=$image_id" --env "DRONE_TEST_REVISION=$revision" \
+    --env DRONE_TEST_DIRTY=false --entrypoint bash "$image_id" -Eeo pipefail -c '
+        source /opt/ros/jazzy/setup.bash
+        source /opt/drone/px4/install/local_setup.bash
+        source /opt/drone/app/install/local_setup.bash
+        mkdir -p "$HOME/torture"
+        exec python3 -B /tmp/verification/tests/gps_torture/run.py \
+            "$@" --artifact-dir "$HOME/torture"
+    ' pi-torture "$@")"
+trap 'docker rm -f "$container_id" >/dev/null' EXIT
+
+# Copy the committed tests and sources into the disposable container via the selected engine.
+git -C "$repository_root" archive --format=tar --prefix=verification/ "$revision" src tests |
+    docker cp - "$container_id:/tmp"
+
+test_status=0
+docker start --attach "$container_id" 2>&1 | tee "$artifact_dir/console.log" || test_status=$?
+docker cp "$container_id:/home/drone/torture/." "$artifact_dir/"
+exit "$test_status"
