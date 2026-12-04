@@ -16,7 +16,7 @@ from rclpy.signals import SignalHandlerOptions
 from rclpy.task import Future
 from swarm_interfaces.action import ExecuteFlightPlan
 
-from .flight_plan import MAXIMUM_PLAN_JSON_LENGTH
+from .flight_plan import read_document
 
 SERVER_WAIT_SEC: float = 5.0
 CALLBACK_POLL_SEC: float = 0.1
@@ -49,7 +49,9 @@ def submit_plan(plan_json: str, namespace: str) -> int:
             """Display execution progress from the command-owning node."""
             feedback: ExecuteFlightPlan.Feedback = message.feedback
             print(
-                f'{feedback.status}: completed waypoints {feedback.completed_waypoints}', flush=True
+                f'{feedback.status} | run={feedback.run_id} step={feedback.current_step_id} '
+                f'completed={feedback.completed_steps}',
+                flush=True,
             )
 
         goal_future: Future = client.send_goal_async(goal, feedback_callback=show_feedback)
@@ -73,7 +75,12 @@ def submit_plan(plan_json: str, namespace: str) -> int:
         response: ExecuteFlightPlan.Impl.GetResultService.Response | None = result_future.result()
         if response is None:
             raise RuntimeError('ROS stopped without a terminal mission result')
-        print(response.result.message)
+        result: ExecuteFlightPlan.Result = response.result
+        print(
+            f'{result.message} | vehicle={result.vehicle_id} mission={result.mission_id} '
+            f'run={result.run_id} completed={result.completed_steps} failed_step={result.failed_step_id} '
+            f'outcome={result.outcome_code} validation={result.validation_code} recovery={result.recovery_code}'
+        )
         return (
             0 if response.status == GoalStatus.STATUS_SUCCEEDED and response.result.success else 1
         )
@@ -93,7 +100,7 @@ def submit_plan(plan_json: str, namespace: str) -> int:
 def main() -> int:
     """Load a bounded UTF-8 file and address the selected application namespace."""
     parser = argparse.ArgumentParser(
-        description='Submit JSON flight intent through mission execution.'
+        description='Submit a solo GeoJSON plan through mission execution.'
     )
     parser.add_argument('plan_file', type=Path)
     parser.add_argument(
@@ -101,11 +108,7 @@ def main() -> int:
     )
     arguments: argparse.Namespace = parser.parse_args()
     try:
-        with arguments.plan_file.open('rb') as plan_file:
-            encoded: bytes = plan_file.read(MAXIMUM_PLAN_JSON_LENGTH + 1)
-        if len(encoded) > MAXIMUM_PLAN_JSON_LENGTH:
-            raise ValueError('flight plan JSON exceeds 65536 bytes')
-        plan_json: str = encoded.decode('utf-8')
+        plan_json: str = read_document(arguments.plan_file)
     except (OSError, ValueError) as error:
         parser.error(f'could not read flight plan: {error}')
     return submit_plan(plan_json, arguments.namespace)

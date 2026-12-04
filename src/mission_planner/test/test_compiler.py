@@ -5,6 +5,13 @@ import math
 from dataclasses import replace
 
 import pytest
+from swarm_geometry.geography import (
+    EARTH_RADIUS_M,
+    GeographicOrigin,
+    enu_to_geographic,
+    geographic_to_enu,
+)
+
 from mission_planner.compiler import (
     HARD_MAXIMUM_DISTANCE_M,
     MissionInstructions,
@@ -13,12 +20,6 @@ from mission_planner.compiler import (
     compile_plan,
 )
 from mission_planner.flight_plan import JsonValue
-from mission_planner.geography import (
-    EARTH_RADIUS_M,
-    GeographicOrigin,
-    enu_to_geographic,
-    geographic_to_enu,
-)
 
 
 def assignment(vehicle_ids: list[str] | None = None) -> dict[str, JsonValue]:
