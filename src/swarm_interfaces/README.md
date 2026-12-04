@@ -1,6 +1,6 @@
 # swarm_interfaces
 
-Application contracts use `local_enu`: X is east, Y is north, and Z is up, in meters from PX4's local-position origin. PX4-specific message types belong in `vehicle_control` only.
+Local telemetry and standalone local actions use `local_enu`. X is east, Y is north, and Z is up, in meters from PX4's local-position origin. PX4-specific message types belong in `vehicle_control` only.
 
 The public command endpoints belong to `mission_execution`; `vehicle_control/<operation>` endpoints are internal execution contracts. Both use the existing `Takeoff`, `NavigateTo`, `FollowTrajectory`, `OrbitPoint`, and `Land` types. `ExecuteWaypointMission` retains its public endpoint and origin semantics.
 
@@ -10,9 +10,7 @@ The public command endpoints belong to `mission_execution`; `vehicle_control/<op
 
 `SearchRegion`, `TaskAssignment`, and `VictimReport` are provisional initial contracts. Refine them when coordination and perception are implemented.
 
-`ExecuteFlightPlan` carries bounded JSON content to mission execution. `PlanFlight` is a planning-only service: JSON, vehicle ID, and one captured `VehicleState` produce mission-start waypoint offsets, takeoff climb, and optional orbit instructions. Its response contains application coordinates and no flight side effects. JSON execution always lands after successful path completion. See the [schema](../mission_planner/README.md).
-
-`VehicleState.local_frame_revision` identifies changes to the local geographic reference or estimator position-reset counters. `global_reference_valid` gates `reference_latitude_deg`, `reference_longitude_deg`, and `reference_altitude_amsl_m`. These fields describe the geographic location of the local ENU origin. AMSL height is meters above mean sea level. Geographic planning requires valid reference fields and a nonzero revision. Executors abort translated missions if the revision changes.
+`VehicleState.local_frame_revision` identifies changes to the local geographic reference or estimator position-reset counters. `global_reference_valid` gates `reference_latitude_deg`, `reference_longitude_deg`, and `reference_altitude_amsl_m`. These fields describe the geographic origin of local ENU. A geographic target retains its authored WGS84 coordinates across local-frame revisions. The controller owns reprojection and checks reference continuity before resuming control.
 
 ## Geographic mission contract
 
