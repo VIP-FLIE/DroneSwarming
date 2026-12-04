@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+repository_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+if (( $# > 1 )); then
+    printf 'Usage: %s [image]\n' "$0" >&2
+    exit 2
+fi
+image="${1:-drone-swarming-pi:local}"
+image_platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' -- "$image")"
+if [[ "$image_platform" != linux/arm64 ]]; then
+    printf 'Expected linux/arm64, found %s\n' "$image_platform" >&2
+    exit 1
+fi
+
+docker image inspect --format 'Platform={{.Os}}/{{.Architecture}} Image={{.Id}} Size={{.Size}} bytes
+Image labels={{json .Config.Labels}}
+Layers={{json .RootFS.Layers}}' -- "$image"
+docker version --format 'Docker host architecture={{.Server.Arch}}'
+container_id="$(docker run -d --pull never --init --network none --platform linux/arm64 \
+    -e DRONE_NAMESPACE=/pi_smoke -e DRONE_VEHICLE_ID=uav_1 \
+    -e DRONE_PX4_TOPIC_PREFIX=/pi_smoke/fmu -e DRONE_PX4_SYSTEM_ID=7 \
+    -e ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST -- "$image")"
+
+# Preserve launcher logs and clean up the dedicated smoke container on exit.
+cleanup() {
+    docker logs "$container_id" >&2 || true
+    docker rm -f "$container_id" >/dev/null
+}
+trap cleanup EXIT
+
+timeout 60s docker exec -i "$container_id" bash -Eeo pipefail -c '
+    source /opt/ros/jazzy/setup.bash
+    source /opt/drone/px4/install/local_setup.bash
+    source /opt/drone/app/install/local_setup.bash
+    exec python3 -
+' < "$repository_root/deploy/pi/startup_probe.py"
+docker stop --time 15 "$container_id" >/dev/null
+exit_code="$(docker inspect --format '{{.State.ExitCode}}' "$container_id")"
+if [[ "$exit_code" != 0 ]]; then
+    printf 'Expected clean SIGTERM shutdown, found exit code %s\n' "$exit_code" >&2
+    exit 1
+fi
+printf 'Container exited cleanly after SIGTERM\n'

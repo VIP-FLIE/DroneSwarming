@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -Eeo pipefail
+
+# shellcheck disable=SC1091
+source /opt/ros/jazzy/setup.bash
+# shellcheck disable=SC1091
+source /opt/drone/px4/install/local_setup.bash
+# shellcheck disable=SC1091
+source /opt/drone/app/install/local_setup.bash
+
+exec ros2 launch drone_bringup single_vehicle.launch.py \
+    "namespace:=${DRONE_NAMESPACE:-/uav_1}" \
+    "vehicle_id:=${DRONE_VEHICLE_ID:-uav_1}" \
+    "px4_topic_prefix:=${DRONE_PX4_TOPIC_PREFIX:-/fmu}" \
+    "px4_system_id:=${DRONE_PX4_SYSTEM_ID:-1}" \
+    enable_flight_commands:=false
