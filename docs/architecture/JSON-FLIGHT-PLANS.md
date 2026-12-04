@@ -1,5 +1,7 @@
 # JSON flight plans
 
+This page describes the local-ENU implementation at the pre-upload baseline. The [GPS rebuild specification](../implementation/GPS-SWARM-REBUILD.md) defines the replacement file and interface contract for one vehicle application instance.
+
 ## Implemented handoff
 
 ```mermaid

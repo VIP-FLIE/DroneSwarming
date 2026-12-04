@@ -1,0 +1,7 @@
+# Agent prompt 02. Solo mission executor
+
+Read the repository instructions, [rebuild plan](../GPS-SWARM-REBUILD.md), and [agent handoffs](README.md). Start a local lane from the reviewed contract SHA. Own `src/mission_execution/`. Use the agreed `PlanFlight` service and typed standalone child actions. Develop against fake service and action peers in this lane.
+
+Extend the normal namespaced `ExecuteFlightPlan` path to admit one matching vehicle, preflight the entire response and sequence fixed geographic takeoff, goto, hold and land. Reuse the baseline command-owner gate, planner call and child ordering in `77468b6`. Keep stable run and step identity, measured completion from the controller, a mission-wide steady deadline, bounded child cancellation and priority guarded Land. Reject invalid or contradictory child outcomes. Prevent a late planner reply, pending child rejection or previous-run result from reviving expired work. Keep uncertain authority reserved. Preserve applicable standalone actions. Use the ROS application interfaces only.
+
+Add focused fake-child tests for ordered success, wrong assignment, invalid later stage, total timeout, duplicate intent, cancellation, late replies, unconfirmed child, and landing order. Run `colcon build --symlink-install --packages-up-to mission_execution`, `colcon test --packages-select mission_execution` and `colcon test-result --verbose`. Give the test owner the observed result codes and the exact command path. Integrate after planner and control so the merged run uses the real child interfaces.

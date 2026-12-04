@@ -1,5 +1,7 @@
 # Run individual flight tests
 
+This page records the pre-rebuild workflow. The [GPS solo qualification plan](../implementation/GPS-SWARM-QUALIFICATION.md) defines the DDS-only replacement campaign and evidence requirements.
+
 Each flight test sends ROS actions through `mission_execution` to `vehicle_control` in the normal PX4 SITL session. The flight
 command runs one case and records its telemetry, action results, and assertions. The existing
 simulation session runs Gazebo, PX4, the XRCE-DDS Agent, and the application. QGroundControl runs

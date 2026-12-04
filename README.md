@@ -2,9 +2,11 @@
 
 ROS 2 control software for PX4 search-and-rescue drones. The project targets Ubuntu 24.04, ROS 2 Jazzy, PX4 v1.17.0, and matching `px4_msgs` v1.17.0. Use the Docker environment for SITL and Gazebo. Use the [native Raspberry Pi guide](docs/setup/HITL-PI-SETUP.md) to build the same application packages on a 64-bit Ubuntu 24.04 companion computer.
 
-> **Do not push directly to `main`.** Create feature branches from `dev`, validate the changes, and open pull requests into `dev`. Promote `dev` to `main` through a release pull request after required validation and approval by at least two team members. `main` must build, run the documented SITL mission without a vehicle crash, and remain ready for project demos. Read the [Repository Rules](docs/REPOSITORY_RULES.md) and [Contributing](CONTRIBUTING.md) before changing the repository.
+> **Do not push directly to `main`.** For regular releases, create feature branches from `dev`, validate the changes, and open pull requests into `dev`. Promote `dev` to `main` through a release pull request after required validation and approval by at least two team members. `main` must build, run the documented SITL mission without a vehicle crash, and remain ready for project demos. The [GPS rebuild](docs/implementation/GPS-SWARM-REBUILD.md) has its own local integration base. Read the [Repository Rules](docs/REPOSITORY_RULES.md) and [Contributing](CONTRIBUTING.md) before changing the repository.
 
 ## Architecture
+
+This section describes the pre-upload baseline. The [GPS solo rebuild plan](docs/implementation/GPS-SWARM-REBUILD.md) specifies the DDS-only geographic mission path and its one-vehicle scope.
 
 | Package | Responsibility |
 | --- | --- |
@@ -66,6 +68,8 @@ Use this when inspecting ROS topics without sending flight commands. Do not run 
 The single-vehicle simulation uses the default PX4 topic prefix `/fmu`. Use a different `px4_topic_prefix` only when PX4 is configured to publish under that prefix. The application namespace and PX4 topic prefix are independent settings.
 
 ## Simulation flight procedure
+
+The procedure below records the baseline QGroundControl workflow. The GPS rebuild requires a separate [DDS-only qualification](docs/implementation/GPS-SWARM-QUALIFICATION.md).
 
 Complete the [Linux setup](docs/setup/LINUX.md), build the workspace, and install [QGroundControl](docs/setup/LINUX.md#install-qgroundcontrol) on the host. Start QGroundControl and leave it open. With its default UDP auto-connect enabled, it listens for PX4 on UDP port 14550. If no vehicle appears, check QGroundControl's [UDP auto-connect setting](https://docs.qgroundcontrol.com/master/en/qgc-user-guide/settings_view/comm_links.html). Confirm the simulated vehicle appears and its telemetry updates before starting the flight-enabled application.
 
@@ -138,6 +142,7 @@ The v1.17 Offboard topic and timestamp behavior follows the [PX4 v1.17 ROS 2 Off
 
 ## Project guides
 
+- [GPS solo rebuild and agent handoffs](docs/implementation/GPS-SWARM-REBUILD.md)
 - [Codebase tour: ROS 2 and PX4](docs/architecture/CODEBASE-TOUR.md)
 - [Native Raspberry Pi setup](docs/setup/HITL-PI-SETUP.md)
 - [Architecture diagrams](docs/architecture/README.md)
