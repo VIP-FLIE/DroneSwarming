@@ -47,3 +47,20 @@ Local evidence is in `run-logs/gps-qualification-cebc2f6/`. The directory contai
 The Pi packaging merge `8372809e1f36670cd6703bdc217f7fdbc90905a5` has the same Git tree as image build input `60432caab688b9cd07d3f6c9292060295ad10f44`. Its normal Release build with `BUILD_TESTING=OFF` installed the six application packages through `drone_bringup` on the cached amd64 underlay. The projected Jazzy runtime launched the three deployed nodes under UID 10001 in an isolated network namespace. The observer received 34 passive state messages and zero flight-output messages in three seconds. The entrypoint relayed SIGTERM through the Jazzy launcher's SIGINT shutdown path, and all three processes and the container exited cleanly.
 
 [Pi image build inputs and startup check](../setup/PI-DOCKER-DEPLOYMENT.md)
+
+### Arm64 dependency and ROS runtime checks
+
+The amd64 Docker host verified the pinned Ubuntu image under arm64 emulation. The locked native runtime layer reported `linux/arm64` at `sha256:d53c8e472a1060d784de0ea3f6d3a655b43729dc3df351e8db8480c869667119`. Its package manifest matched the installation. Python imported NumPy, YAML, Lark and psutil, and the compiler, CMake, colcon and Git executables were absent.
+
+The stripped Jazzy runtime probe reported `linux/arm64` at `sha256:a0092b0b39e3fb686dd3820d2d7082a0e63aef15603234a287b2cef17a39298e`. The non-root probe verified the package and ROS file manifests, `ros2 launch --help`, rclpy geometry type support and resolution of all 174 staged ELF files.
+
+The full application image build uses the tree-equivalent packaging commit as its revision label. The external smoke wrapper bounds the emulated ELF audit separately from node discovery, passive observation and shutdown.
+
+```sh
+docker buildx build --platform linux/arm64 --load --progress plain \
+  --build-arg APP_REVISION=60432caab688b9cd07d3f6c9292060295ad10f44 \
+  -f deploy/pi/Dockerfile -t drone-swarming-pi:gps-integrated .
+./scripts/test-pi-startup drone-swarming-pi:gps-integrated
+```
+
+Local Pi evidence is in `run-logs/gps-pi-60432ca/`.
