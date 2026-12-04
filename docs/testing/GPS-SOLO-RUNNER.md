@@ -1,38 +1,80 @@
-# Solo GPS qualification commands
+# Headless solo GPS qualification
 
-Use the Jazzy development image pinned by the repository. The test wrappers start disposable containers with private IPC, no external network, a fresh source snapshot and overlays, and one writable artifact directory. Override the installed image tag with `DRONE_TEST_IMAGE`. The wrappers do not pull images.
-
-## Synthetic DDS replay
+Run the qualification commands from the repository root. They use the local `drone-swarming:px4-v1.17.0` development image. If it is missing, build it from the pinned inputs.
 
 ```bash
-scripts/test-torture --list
-scripts/test-torture --case normal_file_cli --case dual_rejected
-scripts/test-torture --case strict_parser --seed 20261119 --fuzz-count 64
-scripts/test-torture --case strict_parser --seed 42 --fuzz-count 512
+docker compose build development
+```
+
+Use `DRONE_TEST_IMAGE` to select another locally built image with the same ROS, PX4, and message versions. `test-workspace` starts a disposable container with private IPC, loopback-only networking, ROS domain 41, and Fast DDS. It copies the checkout into a fresh build workspace, sources the Jazzy and PX4 message overlays, builds with `colcon build --symlink-install`, and sources the result. The wrapper uses the local image without pulling it. This path runs without tmux, a display, or a host GCS.
+
+## Build and run package tests
+
+```bash
+./scripts/test-workspace packages
+```
+
+The `packages` tier takes no additional arguments. It runs `colcon test` and `colcon test-result --verbose` after the build. Inspect `build.log`, `test.log`, and `test-result.log` in the directory printed by the wrapper.
+
+## Replay synthetic DDS cases
+
+```bash
+./scripts/test-torture --help
+./scripts/test-torture --list
+./scripts/test-workspace torture --case normal_file_cli --case dual_rejected
+./scripts/test-torture --case strict_parser --seed 20261119 --fuzz-count 64
+./scripts/test-torture --case strict_parser --seed 42 --fuzz-count 512
+```
+
+`test-torture` forwards scenario runs to `test-workspace torture`. Run without `--case` to replay all cases. Repeat `--case` to select a subset. The default seed is `1731`, the default fuzz count is `64`, and the default timeout is `125` seconds per case. Use `--timeout-sec` with an integer from 1 to 300 to change the case watchdog. `--fuzz-count` accepts 1 to 512 inputs. The synthetic DDS peer drives the real application nodes and records commands, setpoints, position, mode, land state, and action results. The file-client canary submits the tracked `solo.geojson` through the installed command. Its simulated motion covers the application and DDS contracts. Physical motion and firmware fallback require SITL measurements.
+
+Discovery, help, and intentional supervisor controls run on the host without ROS, using Python 3.12 or later. Run the supervisor and pose parser self-tests with the following commands.
+
+```bash
+./scripts/test-torture --control healthy
 python3 -B tests/test_torture_runner.py
 python3 -B tests/test_sitl_pose.py
-scripts/test-workspace packages
 ```
 
-Each replay uses installed application nodes and a synthetic PX4 DDS peer. The peer preserves command, setpoint, position, mode, land state and action timelines. Synthetic motion does not establish aircraft dynamics or firmware fallback performance. The CLI and typed-action cases submit the same tracked GeoJSON fixture.
+Use `--artifact-dir` with a new path to keep a host control run at a known location. The full synthetic run writes `cases/replay.json`, `cases/results.json`, `cases/junit.xml`, and each case's `result.json`, console, and event timeline. Check setup, scenario assertions, and teardown separately in each result.
 
-The supervisor writes a JUnit report, per-case verdict, case command, overlay metadata, source and fixture digests, and separate assertion, setup, runtime, teardown, and timeout outcomes. Supervisor controls execute without ROS and include intentional failures.
+## Run PX4 and Gazebo
 
-## PX4 SITL
+The syntax is `./scripts/test-workspace sitl [scenario] [calm|windy]`. Both values are positional. Defaults are `GPS-10` and `windy`. Run each case with its own wrapper invocation and start with passive startup and admission rejection.
 
 ```bash
-scripts/test-workspace sitl passive
-scripts/test-workspace sitl dual
-scripts/test-workspace sitl wrong-id
-scripts/test-workspace sitl GPS-10 calm
-scripts/test-workspace sitl GPS-10 windy
-scripts/test-workspace sitl FT-06 windy
-scripts/test-workspace sitl GPS-11 windy
+./scripts/test-workspace sitl passive
+./scripts/test-workspace sitl dual
+./scripts/test-workspace sitl wrong-id
+./scripts/test-workspace sitl GPS-10 calm
+./scripts/test-workspace sitl GPS-10 windy
 ```
 
-The SITL wrapper runs one PX4 v1.17.0 instance, the pinned XRCE-DDS agent, Gazebo and one namespaced application. The generated PX4 startup script omits the two stock MAVLink startup invocations and retains the stock health checks and failsafe parameters. The simulation records PX4 link status, UDP sockets, configured motion-loss parameters, Gazebo pose and world-stat streams, ROS action feedback, DDS commands, PX4 modes, and ULogs.
-The independent recorder selects the `x500_0` model from the Gazebo world pose stream and retains its simulator timestamps.
+| Scenario | Expected evidence |
+| --- | --- |
+| `passive` | Three application nodes, a connected DDS link, PX4 state, and zero commands, heartbeats, or setpoints with flight disabled |
+| `dual` | The installed file client rejects the two-assignment fixture with validation code 2, zero completed steps, and zero actuation |
+| `wrong-id` | The file client rejects an assignment for another vehicle with validation code 3, zero completed steps, and zero actuation |
+| `GPS-10` | The solo route reaches the outbound point, holds, returns, and lands in order, with matching Gazebo pose and PX4 state evidence |
+| `FT-06` and `GPS-11` | Diagnostic cancellation and application-loss paths after active outbound navigation. Firmware fallback requires an approved recovery profile |
+| `GPS-08` and `GPS-09` | An unsupported verdict until there are validated simulator-only delay and nonarrival injections |
 
-An active flight case requires a preflight-ready, disarmed and landed vehicle with valid geographic telemetry. The stock Gazebo x500 profile requires a GCS connection with its default `NAV_DLL_ACT=2`. Missing readiness is an infrastructure error. These runs leave the PX4 check and profile intact.
+The runner starts one PX4 instance and one application in `/solo_test`. It binds the application to `uav_1`, PX4 system ID 1, and `/fmu`. Its generated PX4 startup profile omits the two MAVLink startup invocations. PX4 preflight and failsafe settings retain their stock values.
 
-`GPS-08` and `GPS-09` record unsupported simulator injections. `GPS-11` requires a commissioned fallback profile to qualify recovery. The expected verdict and evidence for these cases are defined in the [qualification plan](../implementation/GPS-SWARM-QUALIFICATION.md).
+### Stock firmware readiness
+
+The runner requires a fresh geographic position and a landed, disarmed, preflight-ready vehicle before submitting an active flight. The stock v1.17.0 X500 profile uses `NAV_DLL_ACT=2` and requires a GCS connection. In the recorded DDS-only runs, PX4 reported `pre_flight_checks_pass=false`, `gcs_connection_lost=true`, and `Preflight Fail: No connection to the GCS`. `GPS-10`, `FT-06`, and `GPS-11` exited 2 at readiness without actuation. Preserve preflight checks and failsafes. Use `passive`, `dual`, and `wrong-id` for the supported headless smoke checks and the synthetic replay for full file ingress and action ordering. [Integrated results](../implementation/GPS-SOLO-INTEGRATION.md)
+
+### Read a run
+
+Use the directory printed as `Test artifacts` under `run-logs/`.
+
+| File | What to inspect |
+| --- | --- |
+| `run-info.txt`, `snapshot.sha256`, `scenario-inputs.sha256` | Checkout revision, image, exact command, sources, fixture, world, and firmware hashes |
+| `verdict.json`, `junit.xml`, `qualification.status` | Case outcome, wrapper exit code, and separate teardown errors |
+| `console/px4.log`, `console/file-submission.log` | Preflight checks and, when a file was submitted, its terminal action result |
+| `start-transport.json`, `finish-transport.json`, `*-udp.txt` | PX4 modes, effective parameters, XRCE connection, active link status, and UDP sockets |
+| `dds-timeline.jsonl`, `console/independent-pose.log`, `console/world-stats.log`, `px4-log/` | Application and PX4 events, Gazebo world poses and simulator time, and firmware ULogs |
+
+`PASS` exits 0. A case assertion exits 1. Infrastructure failures and unsupported scenarios exit 2 and carry their classification in the verdict. Review `cleanup_errors` before accepting a result. [Qualification criteria](../implementation/GPS-SWARM-QUALIFICATION.md)
