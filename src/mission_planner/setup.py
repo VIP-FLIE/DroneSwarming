@@ -16,13 +16,15 @@ setup(
     zip_safe=True,
     maintainer='DroneSwarming maintainers',
     maintainer_email='maintainer@example.com',
-    description='Compile high-level JSON flight intent for one vehicle or a fleet.',
+    description='Validate and compile solo geographic flight plans.',
     license='GPL-3.0-only AND BSD-3-Clause',
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
             'mission_planner_node = mission_planner.node:main',
             'submit_flight_plan = mission_planner.cli:main',
+            'validate_flight_plan = mission_planner.migration:validate_main',
+            'convert_flight_plan = mission_planner.migration:convert_main',
         ]
     },
 )

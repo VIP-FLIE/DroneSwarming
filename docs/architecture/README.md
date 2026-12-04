@@ -9,7 +9,7 @@ The [mission admission and arbitration draft](MISSION-ADMISSION-AND-ARBITRATION.
 | Diagram | Source | Description |
 | --- | --- | --- |
 | Current system | [`current-system.dot`](current-system.dot) | ROS 2 application nodes, action and state flows, PX4 integration, and simulation processes that run today. |
-| Future system | [`future-system.dot`](future-system.dot) | Implemented JSON handoff within a planned multi-vehicle fleet, plus future intent arbitration, swarm coordination, operator instructions, and perception results. |
+| Future system | [`future-system.dot`](future-system.dot) | Planned multi-vehicle intent arbitration, coordination, operator instructions, and perception results. |
 
 ## Generate diagrams
 
@@ -67,7 +67,7 @@ PX4 retains low-level control, preflight checks, and failsafes. Flight commands 
 
 ## Planned inputs and arbitration
 
-JSON flight planning is implemented. File callers submit content to `mission_execution/execute_flight_plan`. Mission execution captures fresh state and calls `mission_planner/plan_flight`; the planner selects the explicit vehicle assignment and returns translated instructions. The executor validates them and owns vehicle-action dispatch. See the [JSON handoff and extension plan](JSON-FLIGHT-PLANS.md) and [schema guide](../../src/mission_planner/README.md).
+File callers submit GeoJSON content to `mission_execution/execute_flight_plan`. The planner validates the sole matching assignment and returns typed geographic steps. The executor owns action dispatch and progress. The controller projects each fixed geographic target into the estimator frame at the setpoint boundary. [GeoJSON handoff](JSON-FLIGHT-PLANS.md) · [Schema guide](../../src/mission_planner/README.md)
 
 Swarm workload rebalances, operator special instructions, and perception/detection results that affect flight are planned inputs to mission execution. Their runtime arbitration is unimplemented.
 
@@ -83,4 +83,4 @@ operation. PX4 will retain low-level control and failsafes. The current explicit
 implements only the present command contract. It does not implement a future safety classifier or
 urgent-input arbitration.
 
-Plan replacement, equal-priority ordering, source authorization, instruction expiry, detection confidence, interrupted-route resume, and response to conflicting future inputs remain undefined. These policies belong at mission admission before those sources are implemented. Fresh valid telemetry and an unchanged frame revision are required for translated JSON missions. Swarm protocols and perception nodes remain unimplemented.
+Plan replacement, equal-priority ordering, source authorization, instruction expiry, detection confidence, interrupted-route resume, and response to conflicting future inputs remain undefined. These policies belong at mission admission before those sources are implemented. Geographic commands require fresh telemetry, coherent geometry, and valid flight authority. Swarm protocols and perception nodes remain unimplemented.

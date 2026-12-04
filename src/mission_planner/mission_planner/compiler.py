@@ -6,17 +6,22 @@ import re
 from dataclasses import dataclass
 from typing import Literal, cast
 
+from swarm_geometry.geography import (
+    GeographicOrigin,
+    enu_to_geographic,
+    geographic_to_enu,
+)
+
 from .flight_plan import (
     MAXIMUM_ACCEPTANCE_RADIUS_M,
     CircleOrbit,
     JsonValue,
-    object_fields,
-    finite_number,
-    expand_path,
     decode_document,
+    expand_path,
+    finite_number,
+    object_fields,
     parse_legacy_fields,
 )
-from .geography import GeographicOrigin, enu_to_geographic, geographic_to_enu
 from .lawnmower import MAXIMUM_MISSION_WAYPOINTS, Point
 
 MAXIMUM_ASSIGNMENTS: int = 64
@@ -27,7 +32,7 @@ MINIMUM_ORBIT_TIMEOUT_SEC: float = 60.0
 ORBIT_APPROACH_MARGIN_SEC: float = 30.0
 MAXIMUM_ORBIT_ACCELERATION_MPS2: float = 2.0
 VEHICLE_ID_PATTERN: re.Pattern[str] = re.compile(r'[A-Za-z][A-Za-z0-9_-]{0,63}\Z')
-Frame = Literal['local_enu', 'relative_enu', 'wgs84']
+Frame = Literal['local_enu', 'relative_enu', 'relative_body', 'shared_enu', 'wgs84']
 
 
 @dataclass(frozen=True)
@@ -170,8 +175,8 @@ def parse_intent(entry: dict[str, JsonValue]) -> FlightIntent:
         {'origin', 'altitude_amsl_m'},
     )
     frame_value: JsonValue = entry['frame_id']
-    if frame_value not in ('relative_enu', 'wgs84'):
-        raise ValueError('version 2 requires relative_enu or wgs84')
+    if frame_value not in ('relative_enu', 'relative_body', 'shared_enu', 'wgs84'):
+        raise ValueError('version 2 requires relative_enu, relative_body, shared_enu, or wgs84')
     # Membership validation above narrows the external string to the supported frame set.
     frame: Frame = cast(Frame, frame_value)
     altitude_m: float = finite_number(entry['takeoff_altitude_m'], 'takeoff_altitude_m', True)
@@ -188,6 +193,10 @@ def parse_intent(entry: dict[str, JsonValue]) -> FlightIntent:
         if 'altitude_amsl_m' not in entry or 'origin' in entry:
             raise ValueError('wgs84 requires altitude_amsl_m and does not accept origin')
         altitude_amsl_m = finite_number(entry['altitude_amsl_m'], 'altitude_amsl_m')
+    elif frame == 'shared_enu' and 'origin' not in entry:
+        raise ValueError('shared_enu requires an explicit geographic origin')
+    elif frame == 'relative_body' and 'origin' in entry:
+        raise ValueError('relative_body requires a supplied start and heading')
     elif 'altitude_amsl_m' in entry:
         raise ValueError('relative_enu uses altitude above its origin, not altitude_amsl_m')
     elif 'origin' in entry:
@@ -203,7 +212,9 @@ def parse_intent(entry: dict[str, JsonValue]) -> FlightIntent:
     return FlightIntent(frame, altitude_m, acceptance_m, tuple(waypoints), orbit, origin)
 
 
-def select_intent(document: dict[str, JsonValue], vehicle_id: str) -> FlightIntent:
+def select_intent(
+    document: dict[str, JsonValue], vehicle_id: str, *, require_solo: bool = False
+) -> FlightIntent:
     """Require exactly one explicit assignment for this vehicle in a fleet document."""
     if not VEHICLE_ID_PATTERN.fullmatch(vehicle_id):
         raise ValueError(
@@ -245,6 +256,10 @@ def select_intent(document: dict[str, JsonValue], vehicle_id: str) -> FlightInte
         intent: FlightIntent = parse_intent(value)
         if vehicle_id in identifiers:
             selected = intent
+    if len(assigned_ids) > MAXIMUM_ASSIGNMENTS:
+        raise ValueError('document exceeds 64 vehicles')
+    if require_solo and len(assigned_ids) != 1:
+        raise ValueError('conversion requires one assignment to the installed solo profile')
     if selected is None:
         raise ValueError(f'no mission assignment for vehicle {vehicle_id}')
     return selected
@@ -258,6 +273,8 @@ def compile_plan(
 ) -> MissionInstructions:
     """Translate the selected intent into offsets from this vehicle's captured mission start."""
     intent: FlightIntent = select_intent(decode_document(plan_json), vehicle_id)
+    if intent.frame == 'relative_body':
+        raise ValueError('body-relative geometry requires offline conversion with a heading sample')
     if intent.origin is not None and start.reference is None:
         raise ValueError('GPS or shared-origin flight requires a valid geographic reference')
     takeoff_climb_m: float = intent.takeoff_altitude_m

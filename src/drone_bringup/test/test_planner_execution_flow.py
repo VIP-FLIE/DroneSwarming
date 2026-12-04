@@ -1,9 +1,8 @@
 # Copyright 2026 DroneSwarming maintainers.
-"""Exercise real planners and executors with namespaced simulated action backends."""
+"""Exercise the installed planner and executor against typed solo child actions."""
 
-import json
-import math
-import os
+from __future__ import annotations
+
 import signal
 import subprocess
 import tempfile
@@ -15,393 +14,225 @@ from pathlib import Path
 import rclpy
 from action_msgs.msg import GoalStatus
 from ament_index_python.packages import get_package_prefix
-from rclpy.action import ActionClient, ActionServer, CancelResponse
+from rclpy.action import ActionClient, ActionServer
 from rclpy.action.server import ServerGoalHandle
-from rclpy.action.client import ClientGoalHandle
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.task import Future
-from swarm_interfaces.action import ExecuteFlightPlan, Land, NavigateTo, Takeoff
-from swarm_interfaces.msg import VehicleState
+from swarm_interfaces.action import ExecuteFlightPlan, HoldGeographic, Land, NavigateTo, Takeoff
+from swarm_interfaces.msg import GeographicPosition, VehicleState
 from swarm_interfaces.srv import PlanFlight
-from geometry_msgs.msg import Point
 
-from mission_planner.geography import GeographicOrigin, enu_to_geographic
-from mission_planner.node import MissionPlanner
-from mission_planner.flight_plan import JsonValue
+FIXTURES = Path(__file__).resolve().parents[3] / 'tests' / 'fixtures' / 'gps_mission'
+NAMESPACE = '/planner_flow'
+PAD_LATITUDE_DEG = 47.39795
+PAD_LONGITUDE_DEG = 8.546
+SAMPLE_PERIOD_SEC = 0.02
+CHILD_SAMPLE_SEC = 0.08
+CLIENT_TIMEOUT_SEC = 12.0
 
 
 class VehicleBackend(Node):
-    """Record child operations and publish independent local frame references."""
+    """Provide a coherent stationary snapshot and measured typed child completions."""
 
-    def __init__(self, namespace: str, reference: GeographicOrigin) -> None:
-        super().__init__('vehicle_backend', namespace=namespace)
-        self.state = VehicleState()
+    def __init__(self) -> None:
+        super().__init__('vehicle_backend', namespace=NAMESPACE)
+        self.state = VehicleState(
+            vehicle_id='uav_1',
+            source_epoch=1,
+            local_frame_revision=1,
+            position_valid=True,
+            velocity_valid=True,
+            landed=True,
+            global_reference_valid=True,
+            global_position_valid=True,
+            reference_latitude_deg=PAD_LATITUDE_DEG,
+            reference_longitude_deg=PAD_LONGITUDE_DEG,
+            global_position=GeographicPosition(
+                latitude_deg=PAD_LATITUDE_DEG,
+                longitude_deg=PAD_LONGITUDE_DEG,
+            ),
+        )
         self.state.header.frame_id = 'local_enu'
-        self.state.position_valid = True
-        self.state.yaw_valid = True
-        self.state.landed = True
-        self.state.global_reference_valid = True
-        self.state.local_frame_revision = 1
-        self.state.reference_latitude_deg = reference.latitude_deg
-        self.state.reference_longitude_deg = reference.longitude_deg
-        self.state.reference_altitude_amsl_m = reference.altitude_amsl_m
-        self.navigation_targets: list[tuple[float, float, float]] = []
-        self.should_hold_navigation = False
-        self.navigation_started = threading.Event()
-        self.navigation_cancellations = 0
-        self.takeoffs = 0
-        self.landings = 0
+        self.operations: list[tuple[str, GeographicPosition]] = []
         self.lock = threading.Lock()
         self.publisher = self.create_publisher(VehicleState, 'vehicle_state', 10)
-        self.timer = self.create_timer(0.02, self.publish_state)
+        self.timer = self.create_timer(SAMPLE_PERIOD_SEC, self.publish_state)
         group = ReentrantCallbackGroup()
         self.servers: list[ActionServer] = [
+            ActionServer(self, Takeoff, 'vehicle_control/takeoff', self.takeoff, callback_group=group),
             ActionServer(
-                self, Takeoff, 'vehicle_control/takeoff', self.takeoff, callback_group=group
+                self, NavigateTo, 'vehicle_control/navigate_to', self.navigate, callback_group=group
             ),
             ActionServer(
-                self,
-                NavigateTo,
-                'vehicle_control/navigate_to',
-                self.navigate,
-                cancel_callback=lambda handle: CancelResponse.ACCEPT,
+                self, HoldGeographic, 'vehicle_control/hold_geographic', self.hold,
                 callback_group=group,
             ),
             ActionServer(self, Land, 'vehicle_control/land', self.land, callback_group=group),
         ]
 
     def publish_state(self) -> None:
+        """Publish an advancing observation with no estimator frame changes."""
         with self.lock:
             self.state.header.stamp = self.get_clock().now().to_msg()
-            self.state.setpoint_publication_count += 1
+            self.state.source_sample_time_usec = time.monotonic_ns() // 1000
             self.publisher.publish(self.state)
 
-    def takeoff(self, handle: ServerGoalHandle) -> Takeoff.Result:
+    def observe_target(self, stage: str, target: GeographicPosition) -> VehicleState:
+        """Apply a geographic child target to the fake vehicle's settled observation."""
         with self.lock:
-            self.takeoffs += 1
-            self.state.armed = True
-            self.state.landed = False
-            self.state.offboard = True
-            self.state.position.z += handle.request.altitude_m
-        time.sleep(0.06)
+            self.operations.append((stage, target))
+            self.state.global_position = target
+            self.state.position.y = (target.latitude_deg - PAD_LATITUDE_DEG) * 111_194.93
+            self.state.position.z = target.altitude_amsl_m
+            self.state.armed = self.state.offboard = stage != 'land'
+            self.state.landed = stage == 'land'
+        time.sleep(CHILD_SAMPLE_SEC)
+        with self.lock:
+            return VehicleState(**{
+                key: getattr(self.state, key) for key in self.state.get_fields_and_field_types()
+            })
+
+    def takeoff(self, handle: ServerGoalHandle) -> Takeoff.Result:
+        """Confirm a climb to the fixed geographic altitude."""
+        if not handle.request.use_geographic_target:
+            handle.abort()
+            return Takeoff.Result(message='Expected a geographic takeoff')
+        position = self.observe_target('takeoff', handle.request.geographic_target)
         handle.succeed()
-        return Takeoff.Result(success=True, message='Simulated takeoff complete')
+        return Takeoff.Result(success=True, geographic_completion_valid=True, final_state=position)
 
     def navigate(self, handle: ServerGoalHandle) -> NavigateTo.Result:
-        with self.lock:
-            target = handle.request.target_position
-            self.navigation_targets.append((target.x, target.y, target.z))
-            self.navigation_started.set()
-        while self.should_hold_navigation and rclpy.ok():
-            if handle.is_cancel_requested:
-                with self.lock:
-                    self.navigation_cancellations += 1
-                handle.canceled()
-                return NavigateTo.Result(success=False, message='Simulated hold established')
-            time.sleep(0.01)
-        with self.lock:
-            self.state.position = handle.request.target_position
-        time.sleep(0.06)
+        """Confirm arrival at a fixed geographic waypoint."""
+        if not handle.request.use_geographic_target:
+            handle.abort()
+            return NavigateTo.Result(message='Expected geographic navigation')
+        position = self.observe_target('goto', handle.request.geographic_target)
         handle.succeed()
-        return NavigateTo.Result(success=True, final_distance_m=0.0, final_yaw_error_rad=math.nan)
+        return NavigateTo.Result(success=True, geographic_completion_valid=True, final_state=position)
+
+    def hold(self, handle: ServerGoalHandle) -> HoldGeographic.Result:
+        """Confirm that the hold target stays settled for its requested duration."""
+        time.sleep(handle.request.duration_sec)
+        position = self.observe_target('hold', handle.request.geographic_target)
+        handle.succeed()
+        return HoldGeographic.Result(
+            success=True, geographic_completion_valid=True, final_state=position
+        )
 
     def land(self, handle: ServerGoalHandle) -> Land.Result:
-        with self.lock:
-            self.landings += 1
-            self.state.armed = False
-            self.state.offboard = False
-            self.state.landed = True
-            self.state.position.z = 0.0
+        """Confirm a guarded geographic touchdown and disarm observation."""
+        if not handle.request.use_geographic_target:
+            handle.abort()
+            return Land.Result(message='Expected geographic landing')
+        position = self.observe_target('land', handle.request.geographic_target)
         handle.succeed()
-        return Land.Result(success=True, landed=True, message='Simulated landing complete')
+        return Land.Result(
+            success=True, landed=True, geographic_completion_valid=True, final_state=position
+        )
+
+
+def stop_node(process: subprocess.Popen[bytes]) -> None:
+    """Reap a node while keeping failure to shut down visible to the test."""
+    if process.poll() is None:
+        process.send_signal(signal.SIGINT)
+        try:
+            process.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=3.0)
+            raise
+    if process.returncode:
+        raise RuntimeError(f'Application process {process.pid} exited with {process.returncode}')
 
 
 class PlannerExecutionFlow(unittest.TestCase):
-    """Check the JSON ingress, pure planner handoff, and per-vehicle execution boundary."""
+    """Verify that only one configured vehicle can dispatch a fully validated plan."""
 
     def setUp(self) -> None:
         rclpy.init()
-        self.executor = MultiThreadedExecutor(num_threads=8)
-        self.peer = Node('planner_flow_client')
+        self.addCleanup(rclpy.shutdown)
+        self.backend = VehicleBackend()
+        self.addCleanup(self.backend.destroy_node)
+        self.peer = Node('planner_flow_client', namespace=NAMESPACE)
+        self.addCleanup(self.peer.destroy_node)
+        self.executor = MultiThreadedExecutor(num_threads=4)
+        self.executor.add_node(self.backend)
         self.executor.add_node(self.peer)
-        reference = GeographicOrigin(47.0, 8.0, 500.0)
-        references: list[GeographicOrigin] = [reference, enu_to_geographic(30, 0, 0, reference)]
-        self.backends: list[VehicleBackend] = []
-        self.planners: list[MissionPlanner] = []
-        self.clients: list[ActionClient] = []
-        self.processes: list[subprocess.Popen[bytes]] = []
+        self.thread = threading.Thread(target=self.executor.spin)
+        self.thread.start()
+        self.addCleanup(self.stop_executor)
         self.logs = tempfile.TemporaryFile(mode='w+')
-        executable = (
-            Path(get_package_prefix('mission_execution'))
-            / 'lib/mission_execution/mission_execution_node'
-        )
-        for index, origin in enumerate(references, start=1):
-            namespace = f'/planner_flow/uav_{index}'
-            backend = VehicleBackend(namespace, origin)
-            planner = MissionPlanner(namespace=namespace)
-            self.backends.append(backend)
-            self.planners.append(planner)
-            self.executor.add_node(backend)
-            self.executor.add_node(planner)
-            self.processes.append(
-                subprocess.Popen(
-                    [
-                        str(executable),
-                        '--ros-args',
-                        '-r',
-                        f'__ns:={namespace}',
-                        '-p',
-                        f'vehicle_id:=uav_{index}',
-                        '-p',
-                        'action_server_timeout_sec:=0.5',
-                    ],
-                    stdout=self.logs,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
+        self.addCleanup(self.logs.close)
+        self.addCleanup(self.print_logs)
+        for package in ('mission_execution', 'mission_planner'):
+            executable = Path(get_package_prefix(package)) / 'lib' / package / f'{package}_node'
+            process = subprocess.Popen(
+                [str(executable), '--ros-args', '-r', f'__ns:={NAMESPACE}', '-p', 'vehicle_id:=uav_1'],
+                stdout=self.logs,
+                stderr=subprocess.STDOUT,
             )
-            self.clients.append(
-                ActionClient(
-                    self.peer,
-                    ExecuteFlightPlan,
-                    f'{namespace}/mission_execution/execute_flight_plan',
-                )
-            )
-        self.spin_thread = threading.Thread(target=self.executor.spin)
-        self.spin_thread.start()
-        for client in self.clients:
-            self.assertTrue(client.wait_for_server(timeout_sec=5.0))
-        time.sleep(0.1)
+            self.addCleanup(stop_node, process)
+        self.client = ActionClient(self.peer, ExecuteFlightPlan, 'mission_execution/execute_flight_plan')
+        self.addCleanup(self.client.destroy)
+        self.assertTrue(self.client.wait_for_server(timeout_sec=5.0))
 
-    def tearDown(self) -> None:
-        for backend in self.backends:
-            backend.should_hold_navigation = False
-        for process in self.processes:
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGINT)
-                try:
-                    process.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait(timeout=5.0)
-        self.executor.shutdown(timeout_sec=5.0)
-        self.spin_thread.join(timeout=5.0)
-        for client in self.clients:
-            client.destroy()
-        for backend in self.backends:
-            for server in backend.servers:
-                server.destroy()
-            backend.destroy_node()
-        for planner in self.planners:
-            planner.destroy_node()
-        self.peer.destroy_node()
-        rclpy.shutdown()
+    def stop_executor(self) -> None:
+        """Stop processing ROS callbacks before disposing their nodes."""
+        self.assertTrue(self.executor.shutdown(timeout_sec=5.0))
+        self.thread.join(timeout=5.0)
+        self.assertFalse(self.thread.is_alive())
+
+    def print_logs(self) -> None:
+        """Retain the installed nodes' logs in colcon test output."""
         self.logs.seek(0)
         print(self.logs.read())
-        self.logs.close()
 
     def wait_future(self, future: Future) -> None:
-        deadline: float = time.monotonic() + 5.0
+        """Bound the ROS response wait using the monotonic clock."""
+        deadline = time.monotonic() + CLIENT_TIMEOUT_SEC
         while not future.done() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertTrue(future.done(), 'ROS operation did not complete')
+            time.sleep(SAMPLE_PERIOD_SEC)
+        self.assertTrue(future.done(), 'ROS operation timed out')
 
-    def start_plan(self, encoded: str, index: int = 0) -> ClientGoalHandle:
-        response: Future = self.clients[index].send_goal_async(
-            ExecuteFlightPlan.Goal(plan_json=encoded)
-        )
-        self.wait_future(response)
-        handle = response.result()
+    def submit(self, document: str) -> ExecuteFlightPlan.Impl.GetResultService.Response:
+        """Submit unchanged file content to the namespaced executor."""
+        future = self.client.send_goal_async(ExecuteFlightPlan.Goal(plan_json=document))
+        self.wait_future(future)
+        handle = future.result()
         self.assertTrue(handle.accepted)
-        return handle
+        final = handle.get_result_async()
+        self.wait_future(final)
+        return final.result()
 
-    def test_two_drones_select_different_relative_assignments(self) -> None:
-        missions: list[dict[str, JsonValue]] = [
-            {
-                'vehicle_ids': [f'uav_{index}'],
-                'frame_id': 'relative_enu',
-                'takeoff_altitude_m': 3,
-                'waypoint_acceptance_radius_m': 0.5,
-                'path': {'type': 'waypoints', 'points': [[east_m, 0], [east_m, 2]]},
-            }
-            for index, east_m in ((1, 3), (2, -4))
-        ]
-        encoded: str = json.dumps({'version': 2, 'missions': missions})
-        futures: list[Future] = [
-            self.start_plan(encoded, index).get_result_async() for index in range(2)
-        ]
-        for future in futures:
-            self.wait_future(future)
-            self.assertEqual(future.result().status, GoalStatus.STATUS_SUCCEEDED)
-            self.assertEqual(future.result().result.completed_waypoints, 2)
-        self.assertEqual(self.backends[0].navigation_targets, [(3, 0, 3), (3, 2, 3)])
-        self.assertEqual(self.backends[1].navigation_targets, [(-4, 0, 3), (-4, 2, 3)])
-        self.assertEqual([backend.landings for backend in self.backends], [1, 1])
-
-    def test_two_local_frames_resolve_one_absolute_gps_destination(self) -> None:
-        origin = GeographicOrigin(47, 8, 500)
-        destination = enu_to_geographic(10, 5, 3, origin)
-        encoded: str = json.dumps(
-            {
-                'version': 2,
-                'missions': [
-                    {
-                        'vehicle_ids': ['uav_1', 'uav_2'],
-                        'frame_id': 'wgs84',
-                        'takeoff_altitude_m': 3,
-                        'waypoint_acceptance_radius_m': 0.5,
-                        'altitude_amsl_m': 503,
-                        'path': {
-                            'type': 'waypoints',
-                            'points': [[destination.latitude_deg, destination.longitude_deg]],
-                        },
-                    }
-                ],
-            }
+    def test_solo_steps_execute_in_order(self) -> None:
+        """Require the valid document to execute five typed children before landing."""
+        response = self.submit((FIXTURES / 'solo.geojson').read_text(encoding='utf-8'))
+        self.assertEqual(response.status, GoalStatus.STATUS_SUCCEEDED, response.result.message)
+        self.assertTrue(response.result.success)
+        self.assertEqual(response.result.completed_steps, 5)
+        self.assertEqual(response.result.vehicle_id, 'uav_1')
+        self.assertEqual(
+            [operation for operation, _ in self.backend.operations],
+            ['takeoff', 'goto', 'hold', 'goto', 'land'],
         )
-        for index in range(2):
-            future = self.start_plan(encoded, index).get_result_async()
-            self.wait_future(future)
-            self.assertEqual(future.result().status, GoalStatus.STATUS_SUCCEEDED)
-        self.assertAlmostEqual(self.backends[0].navigation_targets[0][0], 10.0, places=6)
-        self.assertAlmostEqual(self.backends[1].navigation_targets[0][0], -20.0, places=4)
-        self.assertAlmostEqual(self.backends[0].navigation_targets[0][1], 5.0, places=6)
+        self.assertEqual(self.backend.operations[1][1], self.backend.operations[2][1])
+        self.assertEqual(self.backend.operations[-1][1].altitude_amsl_m, 0.0)
 
-    def test_invalid_json_or_assignment_never_reaches_vehicle_control(self) -> None:
-        for encoded in ('{"version":2,"version":2}', '{"version":2,"missions":[]}'):
-            result = self.start_plan(encoded).get_result_async()
-            self.wait_future(result)
-            self.assertEqual(result.result().status, GoalStatus.STATUS_ABORTED)
-        self.assertEqual(self.backends[0].takeoffs, 0)
-        self.assertEqual(self.backends[0].navigation_targets, [])
-
-    def relative_plan(self) -> str:
-        return json.dumps(
-            {
-                'version': 2,
-                'missions': [
-                    {
-                        'vehicle_ids': ['uav_1'],
-                        'frame_id': 'relative_enu',
-                        'takeoff_altitude_m': 3,
-                        'waypoint_acceptance_radius_m': 0.5,
-                        'path': {'type': 'waypoints', 'points': [[3, 0], [3, 2]]},
-                    }
-                ],
-            }
-        )
-
-    def test_parent_cancellation_drains_active_navigation(self) -> None:
-        backend = self.backends[0]
-        backend.should_hold_navigation = True
-        handle = self.start_plan(self.relative_plan())
-        self.assertTrue(backend.navigation_started.wait(timeout=5.0))
-        cancellation = handle.cancel_goal_async()
-        self.wait_future(cancellation)
-        result = handle.get_result_async()
-        self.wait_future(result)
-        self.assertEqual(result.result().status, GoalStatus.STATUS_CANCELED)
-        self.assertEqual(backend.navigation_cancellations, 1)
-        self.assertEqual(len(backend.navigation_targets), 1)
-        self.assertEqual(backend.landings, 0)
-
-    def test_coordinate_frame_reset_cancels_and_aborts_the_plan(self) -> None:
-        backend = self.backends[0]
-        backend.should_hold_navigation = True
-        handle = self.start_plan(self.relative_plan())
-        self.assertTrue(backend.navigation_started.wait(timeout=5.0))
-        with backend.lock:
-            backend.state.local_frame_revision += 1
-        result = handle.get_result_async()
-        self.wait_future(result)
-        self.assertEqual(result.result().status, GoalStatus.STATUS_ABORTED)
-        self.assertIn('coordinate frame changed', result.result().result.message)
-        self.assertEqual(backend.navigation_cancellations, 1)
-        self.assertEqual(len(backend.navigation_targets), 1)
-
-    def test_explicit_landing_preempts_the_json_route(self) -> None:
-        backend = self.backends[0]
-        backend.should_hold_navigation = True
-        handle = self.start_plan(self.relative_plan())
-        self.assertTrue(backend.navigation_started.wait(timeout=5.0))
-        client = ActionClient(self.peer, Land, '/planner_flow/uav_1/mission_execution/land')
-        try:
-            self.assertTrue(client.wait_for_server(timeout_sec=5.0))
-            landing = client.send_goal_async(Land.Goal())
-            self.wait_future(landing)
-            result = landing.result().get_result_async()
-            self.wait_future(result)
-            self.assertEqual(result.result().status, GoalStatus.STATUS_SUCCEEDED)
-            parent_result = handle.get_result_async()
-            self.wait_future(parent_result)
-            self.assertEqual(parent_result.result().status, GoalStatus.STATUS_ABORTED)
-            self.assertEqual(backend.navigation_cancellations, 1)
-            self.assertEqual(backend.landings, 1)
-            self.assertEqual(len(backend.navigation_targets), 1)
-        finally:
-            client.destroy()
-
-    def test_unavailable_planner_cannot_start_takeoff(self) -> None:
-        self.planners[0].destroy_service(self.planners[0].planning_service)
-        result = self.start_plan(self.relative_plan()).get_result_async()
-        self.wait_future(result)
-        self.assertEqual(result.result().status, GoalStatus.STATUS_ABORTED)
-        self.assertIn('planner', result.result().result.message)
-        self.assertEqual(self.backends[0].takeoffs, 0)
-
-    def test_invalid_planner_response_cannot_start_takeoff(self) -> None:
-
-        def invalid_instructions(
-            request: PlanFlight.Request, response: PlanFlight.Response
-        ) -> PlanFlight.Response:
-            response.success = True
-            response.takeoff_altitude_m = 3.0
-            response.position_tolerance_m = 0.5
-            response.waypoint_offsets = [Point(x=10000.0, y=0.0, z=3.0)]
-            return response
-
-        self.planners[0].planning_service.callback = invalid_instructions
-        result = self.start_plan(self.relative_plan()).get_result_async()
-        self.wait_future(result)
-        self.assertEqual(result.result().status, GoalStatus.STATUS_ABORTED)
-        self.assertIn('out-of-bounds', result.result().result.message)
-        self.assertEqual(self.backends[0].takeoffs, 0)
-
-    def test_landing_during_planning_ignores_a_late_translation(self) -> None:
-        planning_started = threading.Event()
-
-        def delayed_instructions(
-            request: PlanFlight.Request, response: PlanFlight.Response
-        ) -> PlanFlight.Response:
-            planning_started.set()
-            time.sleep(1.0)
-            response.success = True
-            response.takeoff_altitude_m = 3.0
-            response.position_tolerance_m = 0.5
-            response.waypoint_offsets = [Point(x=3.0, y=0.0, z=3.0)]
-            return response
-
-        self.planners[0].planning_service.callback = delayed_instructions
-        client = ActionClient(self.peer, Land, '/planner_flow/uav_1/mission_execution/land')
-        try:
-            handle = self.start_plan(self.relative_plan())
-            self.assertTrue(planning_started.wait(timeout=5.0))
-            self.assertTrue(client.wait_for_server(timeout_sec=5.0))
-            landing = client.send_goal_async(Land.Goal())
-            self.wait_future(landing)
-            landing_result = landing.result().get_result_async()
-            self.wait_future(landing_result)
-            parent_result = handle.get_result_async()
-            self.wait_future(parent_result)
-            self.assertEqual(parent_result.result().status, GoalStatus.STATUS_ABORTED)
-            self.assertEqual(landing_result.result().status, GoalStatus.STATUS_SUCCEEDED)
-            time.sleep(1.1)
-            self.assertEqual(self.backends[0].takeoffs, 0)
-            self.assertEqual(self.backends[0].landings, 1)
-        finally:
-            client.destroy()
+    def test_dual_and_malformed_never_dispatch(self) -> None:
+        """Verify schema and admission failure before any child operation."""
+        dual = (FIXTURES / 'dual.geojson').read_text(encoding='utf-8')
+        for document, code in (
+            (dual, PlanFlight.Response.MULTI_VEHICLE_UNSUPPORTED),
+            ('{"type":1,"type":2}', PlanFlight.Response.INVALID_DOCUMENT),
+        ):
+            with self.subTest(code=code):
+                response = self.submit(document)
+                self.assertEqual(response.status, GoalStatus.STATUS_ABORTED)
+                self.assertEqual(response.result.validation_code, code)
+                self.assertEqual(response.result.completed_steps, 0)
+                self.assertEqual(self.backend.operations, [])
 
 
 if __name__ == '__main__':

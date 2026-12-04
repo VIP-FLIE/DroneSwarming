@@ -71,6 +71,7 @@ services:
       - ./px4/server.config:/opt/PX4-Autopilot/src/modules/simulation/gz_bridge/server.config:ro
       - ./px4/gz_env.sh:/opt/PX4-Autopilot/build/px4_sitl_default/rootfs/gz_env.sh:ro
       - ./worlds:/workspace/worlds:ro
+      - ./tests/fixtures/gps_mission:/workspace/tests/fixtures/gps_mission:ro
       - ./run-logs:/workspace/run-logs:rw
 
 volumes:

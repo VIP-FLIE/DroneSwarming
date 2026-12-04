@@ -12,6 +12,9 @@
 #include <type_traits>
 #include <utility>
 
+#include <swarm_geometry/site_profile.hpp>
+
+#include "mission_execution/geographic_plan.hpp"
 #include "mission_execution/geometry.hpp"
 
 namespace mission_execution
@@ -27,13 +30,10 @@ constexpr double minimum_look_at_distance_m = 0.1;
 constexpr float minimum_orbit_radius_m = 1.0F;
 constexpr std::size_t minimum_trajectory_points = 2;
 constexpr std::size_t maximum_plan_json_bytes = 65536;
-constexpr std::size_t maximum_planned_waypoints = 256;
-constexpr float maximum_planned_position_tolerance_m = 10.0F;
-constexpr float maximum_planned_orbit_speed_mps = 10.0F;
-constexpr double maximum_planned_orbit_acceleration_mps2 = 2.0;
-constexpr float maximum_planned_orbit_timeout_sec = 600.0F;
 constexpr double hard_maximum_plan_altitude_m = 120.0;
 constexpr double hard_maximum_plan_distance_m = 1000.0;
+constexpr std::chrono::milliseconds geographic_poll_interval(20);
+namespace site = swarm_geometry::solo_site;
 
 /// Stores synchronization state for one asynchronous child action.
 template<typename ActionT>
@@ -55,6 +55,8 @@ struct ChildActionOutcome
   bool succeeded{false};
   std::string message;
   bool cancellation_completed{true};
+  bool timed_out{false};
+  std::chrono::steady_clock::time_point interruption_started{};
 };
 
 /// Runs a child action and forwards its feedback.
@@ -71,21 +73,26 @@ ChildActionOutcome run_child_action(
   FeedbackCallback feedback_callback,
   const std::function<void(const typename ActionT::Result &)> & copy_result =
   [](const typename ActionT::Result &) {},
-  const std::function<std::string()> & execution_error = []() {return std::string();})
+  const std::function<std::string()> & execution_error = []() {return std::string();},
+  const bool is_geographic = false,
+  const std::optional<std::chrono::steady_clock::time_point> & cancellation_limit = std::nullopt)
 {
   using Client = rclcpp_action::Client<ActionT>;
   using GoalHandle = rclcpp_action::ClientGoalHandle<ActionT>;
   using WrappedResult = typename GoalHandle::WrappedResult;
   using Feedback = typename ActionT::Feedback;
 
+  const std::chrono::milliseconds poll_interval =
+    is_geographic ? geographic_poll_interval : callback_poll_interval;
   while (std::chrono::steady_clock::now() < response_deadline && rclcpp::ok()) {
     if (parent_is_canceling()) {
       return {false, "Command interrupted before starting the child action"};
     }
-    if (!child_pending->load() && client->wait_for_action_server(callback_poll_interval)) {
+    if (child_pending->load()) {
+      std::this_thread::sleep_for(poll_interval);
+    } else if (client->wait_for_action_server(poll_interval)) {
       break;
     }
-    std::this_thread::sleep_for(callback_poll_interval);
   }
   if (parent_is_canceling()) {
     return {false, "Command interrupted before starting the child action"};
@@ -97,8 +104,12 @@ ChildActionOutcome run_child_action(
   if (!initial_execution_error.empty()) {
     return {false, initial_execution_error, false};
   }
-  if (!client->action_server_is_ready()) {
+  if (!rclcpp::ok() || !client->action_server_is_ready()) {
     return {false, "Vehicle-control action server is unavailable"};
+  }
+  if (std::chrono::steady_clock::now() >= response_deadline) {
+    return {false, "Child action response budget expired before dispatch", true,
+      std::chrono::steady_clock::now() >= result_deadline};
   }
 
   const std::string state_failure = validate_state();
@@ -124,6 +135,7 @@ ChildActionOutcome run_child_action(
       }
       if (!accepted_goal) {
         child_pending->store(false);
+        child_state->condition.notify_all();
       } else if (should_cancel) {
         const std::shared_ptr<Client> active_client = weak_client.lock();
         if (active_client && rclcpp::ok()) {
@@ -139,22 +151,47 @@ ChildActionOutcome run_child_action(
       }
       child_state->condition.notify_all();
     };
+  if (parent_is_canceling() || std::chrono::steady_clock::now() >= response_deadline) {
+    return {false, "Child dispatch expired or was interrupted", true,
+      std::chrono::steady_clock::now() >= result_deadline};
+  }
   child_pending->store(true);
   std::shared_future<typename GoalHandle::SharedPtr> goal_response =
     client->async_send_goal(goal, options);
 
-  while (goal_response.wait_for(callback_poll_interval) != std::future_status::ready) {
-    if (std::chrono::steady_clock::now() >= response_deadline || !rclcpp::ok()) {
+  for (;;) {
+    const std::future_status status = goal_response.wait_for(poll_interval);
+    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+    const bool response_expired = now >= response_deadline;
+    const bool interrupted = is_geographic &&
+      (parent_is_canceling() || !execution_error().empty());
+    if (response_expired || interrupted || !rclcpp::ok()) {
       typename GoalHandle::SharedPtr late_goal;
       {
         std::lock_guard<std::mutex> lock(child_state->mutex);
         child_state->cancel_on_response = true;
         late_goal = child_state->accepted_goal;
       }
-      if (late_goal) {
+      if (late_goal && rclcpp::ok()) {
         client->async_cancel_goal(late_goal);
       }
-      return {false, "Timed out waiting for the child goal response; late acceptance will be canceled", false};
+      if (is_geographic) {
+        const std::chrono::steady_clock::time_point drain_deadline = std::min(
+          now + cancellation_grace_period, cancellation_limit.value_or(
+            std::chrono::steady_clock::time_point::max()));
+        std::unique_lock<std::mutex> lock(child_state->mutex);
+        while (child_pending->load() && rclcpp::ok() &&
+          std::chrono::steady_clock::now() < drain_deadline)
+        {
+          child_state->condition.wait_for(lock, poll_interval);
+        }
+      }
+      return {false, response_expired ?
+        "Timed out waiting for the child goal response" : "Interrupted while awaiting the child goal",
+        !child_pending->load(), response_expired, now};
+    }
+    if (status == std::future_status::ready) {
+      break;
     }
   }
   typename GoalHandle::SharedPtr child_goal = goal_response.get();
@@ -166,6 +203,7 @@ ChildActionOutcome run_child_action(
   bool child_timed_out = false;
   std::string execution_failure;
   std::chrono::steady_clock::time_point cancel_deadline = result_deadline;
+  std::chrono::steady_clock::time_point interruption_started{};
   for (;;) {
     const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
     if (!cancellation_sent) {
@@ -176,11 +214,15 @@ ChildActionOutcome run_child_action(
     {
       client->async_cancel_goal(child_goal);
       cancellation_sent = true;
+      interruption_started = now;
       child_timed_out = now >= result_deadline;
       // PX4 landing can reject cancellation after committing to descent.
       cancel_deadline = std::is_same_v<ActionT, swarm_interfaces::action::Land> ?
         std::max(result_deadline, now + cancellation_grace_period) :
         now + cancellation_grace_period;
+      if (cancellation_limit) {
+        cancel_deadline = std::min(cancel_deadline, *cancellation_limit);
+      }
     }
 
     {
@@ -191,31 +233,32 @@ ChildActionOutcome run_child_action(
           copy_result(*result.result);
         }
         if (!execution_failure.empty()) {
-          return {false, execution_failure, false};
+          return {false, execution_failure, false, child_timed_out, interruption_started};
         }
         if (child_timed_out) {
-          return {false, "Child action exceeded its result deadline", false};
+          return {false, "Child action exceeded its result deadline", false, true, interruption_started};
         }
         if (result.code == rclcpp_action::ResultCode::CANCELED) {
           return {false, result.result && !result.result->message.empty() ?
-            result.result->message : "Active child action was canceled"};
+            result.result->message : "Active child action was canceled", true, false, interruption_started};
         }
         if (result.code == rclcpp_action::ResultCode::SUCCEEDED && result.result &&
           result.result->success)
         {
           if (parent_is_canceling()) {
-            return {false, "Command interrupted; active child action finished"};
+            return {false, "Command interrupted; active child action finished", true, false, interruption_started};
           }
           return {true, result.result->message};
         }
         return {false, result.result ? result.result->message :
-          "Child action returned no result", false};
+          "Child action returned no result", false, false, interruption_started};
       }
-      child_state->condition.wait_for(lock, callback_poll_interval);
+      child_state->condition.wait_for(lock, poll_interval);
     }
 
     if (cancellation_sent && std::chrono::steady_clock::now() >= cancel_deadline) {
-      return {false, "Child cancellation has no confirmed terminal result; further dispatch is blocked", false};
+      return {false, "Child cancellation has no confirmed terminal result; further dispatch is blocked",
+        false, child_timed_out, interruption_started};
     }
     if (!rclcpp::ok()) {
       return {false, "ROS shutdown interrupted the command", false};
@@ -252,13 +295,14 @@ bool is_finite_point(const geometry_msgs::msg::Point & point)
 /// Validates public operation fields; vehicle control applies its execution limits again.
 bool is_valid_goal(const swarm_interfaces::action::Takeoff::Goal & goal)
 {
-  return std::isfinite(goal.altitude_m) && goal.altitude_m > 0.0F;
+  return !goal.use_geographic_target && std::isfinite(goal.altitude_m) && goal.altitude_m > 0.0F;
 }
 
 /// Validates the absolute navigation contract and optional look-at position.
 bool is_valid_goal(const swarm_interfaces::action::NavigateTo::Goal & goal)
 {
-  return goal.frame_id == "local_enu" && is_finite_point(goal.target_position) &&
+  return !goal.use_geographic_target && goal.frame_id == "local_enu" &&
+         is_finite_point(goal.target_position) &&
          is_valid_timeout(goal.position_tolerance_m) && is_valid_timeout(goal.timeout_sec) &&
          (!goal.look_at_target || (is_finite_point(goal.look_at_position) &&
          std::hypot(goal.look_at_position.x - goal.target_position.x,
@@ -303,7 +347,17 @@ bool is_valid_goal(const swarm_interfaces::action::OrbitPoint::Goal & goal)
 /// Rejects invalid landing requests before they can interrupt ordinary flight.
 bool is_valid_goal(const swarm_interfaces::action::Land::Goal & goal)
 {
-  return is_valid_timeout(goal.timeout_sec);
+  return !goal.use_geographic_target && is_valid_timeout(goal.timeout_sec);
+}
+
+/// Converts a positive hold to at least one source-clock microsecond without shortening it.
+float child_hold_duration_sec(const double authored_sec)
+{
+  constexpr double source_time_resolution_sec = 1.0e-6;
+  const double duration_sec = std::max(authored_sec, source_time_resolution_sec);
+  const float converted_sec = static_cast<float>(duration_sec);
+  return static_cast<double>(converted_sec) < duration_sec ?
+         std::nextafter(converted_sec, std::numeric_limits<float>::infinity()) : converted_sec;
 }
 
 /// Builds a steady-clock deadline duration_sec into the future.
@@ -330,6 +384,10 @@ MissionExecutionNode::MissionExecutionNode(const rclcpp::NodeOptions & options)
   default_waypoint_timeout_sec_ = declare_parameter<double>("default_waypoint_timeout_sec", 30.0);
   maximum_plan_altitude_m_ = declare_parameter<double>("maximum_plan_altitude_m", 30.0);
   maximum_plan_distance_m_ = declare_parameter<double>("maximum_plan_distance_m", 100.0);
+  site_profile_ = declare_parameter<std::string>("site_profile", std::string(site::site_profile));
+  if (site_profile_ != site::site_profile) {
+    throw std::invalid_argument("site_profile must name the installed solo operating profile");
+  }
   vehicle_id_ = declare_parameter<std::string>("vehicle_id", "");
   if (vehicle_id_.empty()) {
     vehicle_id_ = get_namespace() == std::string("/") ? "uav_1" :
@@ -363,6 +421,8 @@ MissionExecutionNode::MissionExecutionNode(const rclcpp::NodeOptions & options)
   orbit_client_ = rclcpp_action::create_client<swarm_interfaces::action::OrbitPoint>(
     this, "vehicle_control/orbit_point");
   land_client_ = rclcpp_action::create_client<swarm_interfaces::action::Land>(this, "vehicle_control/land");
+  hold_client_ = rclcpp_action::create_client<swarm_interfaces::action::HoldGeographic>(
+    this, "vehicle_control/hold_geographic");
   trajectory_client_ = rclcpp_action::create_client<swarm_interfaces::action::FollowTrajectory>(
     this, "vehicle_control/follow_trajectory");
   takeoff_server_ = create_operation_server<swarm_interfaces::action::Takeoff>(
@@ -377,15 +437,7 @@ MissionExecutionNode::MissionExecutionNode(const rclcpp::NodeOptions & options)
     "mission_execution/land", land_client_, true);
   state_subscription_ = create_subscription<swarm_interfaces::msg::VehicleState>(
     "vehicle_state", 10,
-    [this](const swarm_interfaces::msg::VehicleState & message) {
-      {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        latest_vehicle_state_ = message;
-        has_vehicle_state_ = true;
-        vehicle_state_received_ = std::chrono::steady_clock::now();
-      }
-      state_condition_.notify_all();
-    });
+    [this](const VehicleState & message) {receive_state(message);});
 
   mission_server_ = rclcpp_action::create_server<Mission>(
     this, "execute_waypoint_mission",
@@ -418,7 +470,7 @@ MissionExecutionNode::MissionExecutionNode(const rclcpp::NodeOptions & options)
     },
     [](const std::shared_ptr<MissionHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
     [this](const std::shared_ptr<MissionHandle> handle) {
-      enqueue([this, handle]() {execute_mission<Mission>(handle, handle->get_goal());});
+      enqueue([this, handle]() {execute_mission(handle, handle->get_goal());});
     });
 
   planner_client_ = create_client<PlanFlight>("mission_planner/plan_flight");
@@ -426,7 +478,7 @@ MissionExecutionNode::MissionExecutionNode(const rclcpp::NodeOptions & options)
     this, "mission_execution/execute_flight_plan",
     [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const FlightPlan::Goal> goal) {
       return reserve_command(!goal->plan_json.empty() && goal->plan_json.size() <=
-        maximum_plan_json_bytes) ? rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE :
+        maximum_plan_json_bytes, false, true) ? rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE :
         rclcpp_action::GoalResponse::REJECT;
     },
     [](const std::shared_ptr<FlightPlanHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
@@ -450,19 +502,27 @@ MissionExecutionNode::~MissionExecutionNode()
   }
 }
 
-bool MissionExecutionNode::reserve_command(const bool is_goal_valid, const bool is_landing)
+bool MissionExecutionNode::reserve_command(
+  const bool is_goal_valid, const bool is_landing, const bool is_geographic_mission)
 {
   if (!is_goal_valid) {
     RCLCPP_WARN(get_logger(), "Rejecting command: goal fields are invalid");
     return false;
   }
   std::lock_guard<std::mutex> lock(command_mutex_);
-  if (stopping_.load() || landing_pending_ || (command_active_ && !is_landing)) {
+  if (stopping_.load() || landing_pending_ ||
+    (!is_landing && (command_active_ || geographic_authority_epoch_ != 0U)))
+  {
     RCLCPP_WARN(get_logger(), "Rejecting command: another command or landing is active");
     return false;
   }
   command_active_ = true;
-  landing_pending_ = is_landing;
+  if (is_landing) {
+    landing_requires_geographic_guard_ = geographic_command_active_ || geographic_authority_epoch_ != 0U;
+    landing_pending_ = true;
+  } else {
+    geographic_command_active_ = is_geographic_mission;
+  }
   return true;
 }
 
@@ -538,6 +598,11 @@ void MissionExecutionNode::execute_operation(
   }
   const std::shared_ptr<const typename ActionT::Goal> goal = goal_handle->get_goal();
   try {
+    if constexpr (std::is_same_v<ActionT, Land>) {
+      if (execute_priority_geographic_landing(goal_handle)) {
+        return;
+      }
+    }
     const std::function<bool()> is_interrupted = [this, goal_handle, is_landing]() {
         return goal_handle->is_canceling() || stopping_.load() || !rclcpp::ok() ||
                (!is_landing && command_is_interrupted());
@@ -601,6 +666,9 @@ void MissionExecutionNode::enqueue(std::function<void()> job, const bool is_land
       std::lock_guard<std::mutex> command_lock(command_mutex_);
       if (is_landing) {
         landing_pending_ = false;
+        landing_requires_geographic_guard_ = false;
+      } else {
+        geographic_command_active_ = false;
       }
       command_active_ = landing_pending_;
     });
@@ -648,133 +716,478 @@ swarm_interfaces::msg::VehicleState MissionExecutionNode::starting_state(
   throw std::runtime_error("No fresh, valid local_enu vehicle position was received");
 }
 
-std::string MissionExecutionNode::frame_error(
-  const swarm_interfaces::msg::VehicleState & captured_state)
+void MissionExecutionNode::receive_state(const VehicleState & message)
 {
-  std::lock_guard<std::mutex> lock(state_mutex_);
-  if (!has_vehicle_state_ || !latest_vehicle_state_.position_valid ||
-    latest_vehicle_state_.header.frame_id != "local_enu" ||
-    !is_finite_point(latest_vehicle_state_.position) ||
-    std::chrono::steady_clock::now() - vehicle_state_received_ >
-    std::chrono::duration<double>(telemetry_timeout_sec_))
+  const SteadyClock::time_point now = SteadyClock::now();
+  bool has_new_grounded_state = false;
   {
-    return "Vehicle position became stale or invalid during the translated mission";
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    latest_vehicle_state_ = message;
+    has_vehicle_state_ = true;
+    vehicle_state_received_ = now;
+
+    if (message.vehicle_id == vehicle_id_ && message.source_epoch != 0U &&
+      message.source_sample_time_usec != 0U &&
+      retired_source_epochs_.count(message.source_epoch) == 0U)
+    {
+      if (message.source_epoch != geographic_state_.source_epoch) {
+        if (geographic_state_.source_epoch != 0U) {
+          retired_source_epochs_.insert(geographic_state_.source_epoch);
+        }
+        geographic_state_ = message;
+        geographic_state_received_ = now;
+        has_advancing_geographic_state_ = false;
+      } else if (message.source_sample_time_usec > geographic_state_.source_sample_time_usec) {
+        geographic_state_ = message;
+        geographic_state_received_ = now;
+        has_advancing_geographic_state_ = true;
+        has_new_grounded_state = message.landed && !message.armed && !message.offboard;
+      } else if (message.source_sample_time_usec == geographic_state_.source_sample_time_usec &&
+        (!message.global_position_valid || !message.position_valid || !message.velocity_valid ||
+        !message.global_reference_valid || message.armed != geographic_state_.armed ||
+        message.offboard != geographic_state_.offboard || message.landed != geographic_state_.landed))
+      {
+        // Accept invalidation without giving a repeated observation a new receive time.
+        geographic_state_.global_position_valid = false;
+      }
+    }
   }
-  if (latest_vehicle_state_.local_frame_revision != captured_state.local_frame_revision ||
-    (captured_state.global_reference_valid && !latest_vehicle_state_.global_reference_valid))
-  {
-    return "Local coordinate frame changed; translated mission targets are no longer valid";
+  if (has_new_grounded_state) {
+    std::lock_guard<std::mutex> lock(command_mutex_);
+    if (!command_active_ && !child_pending_->load() &&
+      geographic_authority_epoch_ != 0U && is_grounded_at_pad(message))
+    {
+      geographic_authority_epoch_ = 0U;
+    }
   }
-  return {};
+  state_condition_.notify_all();
 }
 
-void MissionExecutionNode::execute_flight_plan(
-  const std::shared_ptr<FlightPlanHandle> & goal_handle)
+std::optional<MissionExecutionNode::VehicleState> MissionExecutionNode::fresh_geographic_state()
 {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  const double freshness_sec = std::min(telemetry_timeout_sec_, site::maximum_position_sample_gap_sec);
+  if (!has_advancing_geographic_state_ ||
+    SteadyClock::now() - geographic_state_received_ > std::chrono::duration<double>(freshness_sec) ||
+    !is_coherent_geographic_state(geographic_state_))
+  {
+    return std::nullopt;
+  }
+  return geographic_state_;
+}
+
+MissionExecutionNode::PlanFlight::Response::SharedPtr MissionExecutionNode::request_geographic_plan(
+  const std::string & plan_json, const VehicleState & starting_state,
+  const SteadyClock::time_point deadline, const std::function<bool()> & is_interrupted)
+{
+  while (!planner_client_->service_is_ready()) {
+    if (is_interrupted() || SteadyClock::now() >= deadline) {
+      throw std::runtime_error("Mission planner unavailable within admission budget");
+    }
+    planner_client_->wait_for_service(geographic_poll_interval);
+  }
+  if (is_interrupted() || SteadyClock::now() >= deadline) {
+    throw std::runtime_error("Geographic mission interrupted before requesting a plan");
+  }
+  std::shared_ptr<PlanFlight::Request> request = std::make_shared<PlanFlight::Request>();
+  request->plan_json = plan_json;
+  request->vehicle_id = vehicle_id_;
+  request->site_profile = site_profile_;
+  request->starting_state = starting_state;
+  rclcpp::Client<PlanFlight>::FutureAndRequestId pending = planner_client_->async_send_request(request);
+  do {
+    if (is_interrupted() || SteadyClock::now() >= deadline) {
+      planner_client_->remove_pending_request(pending);
+      throw std::runtime_error("Geographic planning interrupted or timed out");
+    }
+  } while (pending.wait_for(geographic_poll_interval) != std::future_status::ready);
+  if (is_interrupted() || SteadyClock::now() >= deadline) {
+    throw std::runtime_error("Geographic plan response arrived after admission expired");
+  }
+  return pending.get();
+}
+
+MissionExecutionNode::GeographicStageOutcome MissionExecutionNode::execute_geographic_stage(
+  const GeographicStep & step, const std::uint64_t epoch, const SteadyClock::time_point deadline,
+  const std::function<bool()> & is_interrupted,
+  const std::optional<SteadyClock::time_point> cancellation_deadline)
+{
+  const std::optional<VehicleState> initial = fresh_geographic_state();
+  if (!initial || initial->source_epoch != epoch) {
+    return {std::nullopt, "Geographic state became stale or changed source epoch",
+      FlightPlan::Result::AUTHORITY_LOST};
+  }
+  const double remaining_sec = std::chrono::duration<double>(deadline - SteadyClock::now()).count();
+  if (remaining_sec <= 0.0) {
+    return {std::nullopt, "No remaining geographic stage budget", FlightPlan::Result::DEADLINE_EXCEEDED};
+  }
+
+  bool has_authority_loss = false;
+  std::uint64_t dispatch_sample_usec = 0;
+  SteadyClock::time_point dispatched_at{};
+  const std::function<std::string()> execution_error =
+    [this, &step, epoch, &has_authority_loss]() {
+      const std::optional<VehicleState> current = fresh_geographic_state();
+      const bool requires_offboard = step.action == GeographicStep::GOTO ||
+        step.action == GeographicStep::HOLD;
+      has_authority_loss = !current || current->source_epoch != epoch ||
+        (requires_offboard && (!current->armed || !current->offboard || current->landed));
+      return has_authority_loss ? "Geographic telemetry or Offboard authority was lost" : "";
+    };
+  const std::function<std::string()> validate_dispatch =
+    [this, &step, epoch, &dispatch_sample_usec, &dispatched_at]() {
+      const std::optional<VehicleState> current = fresh_geographic_state();
+      if (!current || current->source_epoch != epoch) {
+        return std::string("Active geographic source is unavailable");
+      }
+      if (step.action == GeographicStep::TAKEOFF && !is_grounded_at_pad(*current)) {
+        return std::string("Takeoff requires a settled start at the commissioned pad");
+      }
+      if (step.action == GeographicStep::LAND &&
+        (!is_above_landing_pad(*current) || !is_settled_geographic_state(*current)))
+      {
+        return std::string("Landing requires the commissioned approach and Offboard authority");
+      }
+      dispatch_sample_usec = current->source_sample_time_usec;
+      dispatched_at = SteadyClock::now();
+      return std::string();
+    };
+  std::optional<VehicleState> observed;
+  const SteadyClock::time_point response_deadline =
+    std::min(deadline, deadline_after(action_server_timeout_sec_));
+  const float timeout_sec = static_cast<float>(remaining_sec);
+
+  // ROS result observation is copied only from the terminal response to this child.
+  const auto run = [&, this](auto action_type, const auto & client, const auto & goal) -> ChildActionOutcome {
+      using Action = decltype(action_type);
+      return run_child_action<Action>(
+        client, child_pending_, goal, response_deadline, deadline, is_interrupted,
+        validate_dispatch, [](const typename Action::Feedback &) {},
+        [&observed, &dispatch_sample_usec, &step, this, epoch](const typename Action::Result & result) {
+          if constexpr (std::is_same_v<Action, Land>) {
+            if (!result.landed) {
+              return;
+            }
+          }
+          const VehicleState & state = result.final_state;
+          if (!result.geographic_completion_valid || state.vehicle_id != vehicle_id_ ||
+            state.source_epoch != epoch || state.source_sample_time_usec <= dispatch_sample_usec ||
+            !confirms_geographic_stage(state, step))
+          {
+            return;
+          }
+          if constexpr (std::is_same_v<Action, swarm_interfaces::action::NavigateTo>) {
+            const std::optional<swarm_geometry::Position> error = swarm_geometry::global_to_enu(
+              swarm_geometry::from_message(state.global_position), swarm_geometry::from_message(step.target));
+            if (!error || !std::isfinite(result.final_distance_m) || result.final_distance_m < 0.0F ||
+              std::abs(static_cast<double>(result.final_distance_m) -
+              std::hypot((*error)[0], (*error)[1], (*error)[2])) > swarm_geometry::projection_tolerance_m)
+            {
+              return;
+            }
+          }
+          observed = state;
+        }, execution_error, true, cancellation_deadline);
+    };
+
+  ChildActionOutcome outcome;
+  switch (step.action) {
+    case GeographicStep::TAKEOFF:
+    {
+      swarm_interfaces::action::Takeoff::Goal goal;
+      goal.use_geographic_target = true;
+      goal.geographic_target = step.target;
+      goal.timeout_sec = timeout_sec;
+      outcome = run(swarm_interfaces::action::Takeoff(), takeoff_client_, goal);
+      break;
+    }
+    case GeographicStep::GOTO:
+    {
+      swarm_interfaces::action::NavigateTo::Goal goal;
+      goal.use_geographic_target = true;
+      goal.geographic_target = step.target;
+      goal.timeout_sec = timeout_sec;
+      outcome = run(swarm_interfaces::action::NavigateTo(), navigation_client_, goal);
+      break;
+    }
+    case GeographicStep::HOLD:
+    {
+      swarm_interfaces::action::HoldGeographic::Goal goal;
+      goal.geographic_target = step.target;
+      goal.duration_sec = child_hold_duration_sec(step.hold_duration_sec);
+      goal.timeout_sec = timeout_sec;
+      outcome = run(swarm_interfaces::action::HoldGeographic(), hold_client_, goal);
+      break;
+    }
+    case GeographicStep::LAND:
+    {
+      Land::Goal goal;
+      goal.use_geographic_target = true;
+      goal.geographic_target = step.target;
+      goal.timeout_sec = timeout_sec;
+      outcome = run(Land(), land_client_, goal);
+      break;
+    }
+    default:
+      return {std::nullopt, "Unknown geographic stage", FlightPlan::Result::INVALID_PLANNER_RESPONSE};
+  }
+
+  if (!outcome.succeeded) {
+    const std::uint8_t code = is_interrupted() ? FlightPlan::Result::CANCELED :
+      (has_authority_loss ? FlightPlan::Result::AUTHORITY_LOST :
+      (outcome.timed_out ? FlightPlan::Result::DEADLINE_EXCEEDED : FlightPlan::Result::CHILD_FAILED));
+    return {std::nullopt, outcome.message, code, outcome.interruption_started};
+  }
+  if (!observed || (step.action == GeographicStep::HOLD &&
+    SteadyClock::now() - dispatched_at < std::chrono::duration<double>(step.hold_duration_sec)))
+  {
+    return {std::nullopt, "Child reported success without a valid geographic completion observation"};
+  }
+
+  const SteadyClock::time_point observation_deadline =
+    std::min(deadline, deadline_after(site::maximum_position_sample_gap_sec));
+  while (SteadyClock::now() < observation_deadline && !is_interrupted()) {
+    const std::optional<VehicleState> current = fresh_geographic_state();
+    if (current && current->source_epoch == epoch &&
+      current->source_sample_time_usec >= observed->source_sample_time_usec &&
+      confirms_geographic_stage(*current, step))
+    {
+      return {observed, outcome.message, FlightPlan::Result::SUCCEEDED};
+    }
+    std::this_thread::sleep_for(geographic_poll_interval);
+  }
+  if (is_interrupted()) {
+    return {std::nullopt, "Mission interrupted while confirming the geographic result",
+      FlightPlan::Result::CANCELED};
+  }
+  if (SteadyClock::now() >= deadline) {
+    return {std::nullopt, "Geographic stage deadline expired while confirming its result",
+      FlightPlan::Result::DEADLINE_EXCEEDED};
+  }
+  return {std::nullopt, "Geographic result was not corroborated by fresh vehicle state",
+    FlightPlan::Result::AUTHORITY_LOST};
+}
+
+std::optional<MissionExecutionNode::VehicleState> MissionExecutionNode::recover_geographic_flight(
+  const std::uint64_t epoch, const SteadyClock::time_point deadline)
+{
+  const std::function<bool()> stopping = [this]() {return stopping_.load() || !rclcpp::ok();};
+  GeographicStep land;
+  land.action = GeographicStep::LAND;
+  land.target = swarm_geometry::to_message(landing_pad());
+  std::uint64_t settled_since_usec = 0;
+  SteadyClock::time_point settled_since{};
+  const std::chrono::duration<double> settling_duration(site::settling_duration_sec);
+  while (SteadyClock::now() < deadline && !stopping()) {
+    const std::optional<VehicleState> current = fresh_geographic_state();
+    if (child_pending_->load() || !current || (epoch != 0U && current->source_epoch != epoch)) {
+      return std::nullopt;
+    }
+    if (confirms_geographic_stage(*current, land)) {
+      return current;
+    }
+    if (epoch == 0U || !current->armed || !current->offboard || current->landed) {
+      return std::nullopt;
+    }
+
+    if (!is_settled_geographic_state(*current)) {
+      settled_since_usec = 0;
+    } else if (settled_since_usec == 0U) {
+      settled_since_usec = current->source_sample_time_usec;
+      settled_since = SteadyClock::now();
+    } else {
+      const std::chrono::duration<double, std::micro> source_elapsed(
+        static_cast<double>(current->source_sample_time_usec - settled_since_usec));
+      if (source_elapsed >= settling_duration && SteadyClock::now() - settled_since >= settling_duration) {
+        if (!is_above_landing_pad(*current)) {
+          return std::nullopt;
+        }
+        return execute_geographic_stage(land, epoch, deadline, stopping, deadline).final_state;
+      }
+    }
+    std::this_thread::sleep_for(geographic_poll_interval);
+  }
+  return std::nullopt;
+}
+
+bool MissionExecutionNode::execute_priority_geographic_landing(
+  const std::shared_ptr<rclcpp_action::ServerGoalHandle<Land>> & goal_handle)
+{
+  std::uint64_t epoch = 0;
+  {
+    std::lock_guard<std::mutex> lock(command_mutex_);
+    if (!landing_requires_geographic_guard_) {
+      return false;
+    }
+    epoch = geographic_authority_epoch_;
+  }
+  const double requested_sec = static_cast<double>(goal_handle->get_goal()->timeout_sec);
+  const double timeout_sec = requested_sec > 0.0 ?
+    std::min(requested_sec, site::recovery_timeout_sec) : site::recovery_timeout_sec;
+  const std::optional<VehicleState> state = recover_geographic_flight(epoch, deadline_after(timeout_sec));
+  std::shared_ptr<Land::Result> result = std::make_shared<Land::Result>();
+  if (!state) {
+    result->message = "Guarded landing has no confirmed touchdown";
+    goal_handle->abort(result);
+    return true;
+  }
+  {
+    std::lock_guard<std::mutex> lock(command_mutex_);
+    geographic_authority_epoch_ = 0U;
+  }
+  result->success = true;
+  result->landed = true;
+  result->geographic_completion_valid = true;
+  result->final_state = *state;
+  result->message = "Guarded landing confirmed touchdown";
+  goal_handle->succeed(result);
+  return true;
+}
+
+void MissionExecutionNode::execute_flight_plan(const std::shared_ptr<FlightPlanHandle> & goal_handle)
+{
+  const SteadyClock::time_point admitted_at = SteadyClock::now();
   const std::function<bool()> is_interrupted = [this, goal_handle]() {
       return goal_handle->is_canceling() || command_is_interrupted();
     };
+  const std::shared_ptr<FlightPlan::Result> result = std::make_shared<FlightPlan::Result>();
+  result->vehicle_id = vehicle_id_;
+  result->outcome_code = FlightPlan::Result::PLANNER_UNAVAILABLE;
+  result->run_id = rclcpp_action::to_string(goal_handle->get_goal_id());
+  result->run_id.erase(std::remove(result->run_id.begin(), result->run_id.end(), '-'), result->run_id.end());
+  const std::function<void(const std::string &, const std::string &)> publish_feedback =
+    [&result, &goal_handle](const std::string & current_step_id, const std::string & status) {
+      std::shared_ptr<FlightPlan::Feedback> feedback = std::make_shared<FlightPlan::Feedback>();
+      feedback->vehicle_id = result->vehicle_id;
+      feedback->mission_id = result->mission_id;
+      feedback->run_id = result->run_id;
+      feedback->current_step_id = current_step_id;
+      feedback->completed_steps = result->completed_steps;
+      feedback->completed_waypoints = result->completed_waypoints;
+      feedback->status = status;
+      if (goal_handle->is_active()) {
+        goal_handle->publish_feedback(feedback);
+      }
+    };
+  std::uint64_t epoch = 0;
+  SteadyClock::time_point recovery_started{};
   try {
-    const swarm_interfaces::msg::VehicleState initial_state = starting_state(is_interrupted);
-    const std::string state_failure = state_error(true, false, false);
-    if (!state_failure.empty()) {
-      throw std::runtime_error(state_failure);
+    const SteadyClock::time_point start_wait = std::min(
+      deadline_after(starting_position_timeout_sec_), deadline_after(site::maximum_mission_timeout_sec));
+    std::optional<VehicleState> captured = fresh_geographic_state();
+    while (!captured && SteadyClock::now() < start_wait && !is_interrupted()) {
+      std::this_thread::sleep_for(geographic_poll_interval);
+      captured = fresh_geographic_state();
     }
-    std::shared_ptr<FlightPlan::Feedback> feedback = std::make_shared<FlightPlan::Feedback>();
-    feedback->status = "Compiling JSON flight intent for " + vehicle_id_;
-    goal_handle->publish_feedback(feedback);
-    const std::chrono::steady_clock::time_point deadline = deadline_after(action_server_timeout_sec_);
-    while (!planner_client_->wait_for_service(callback_poll_interval)) {
-      if (is_interrupted()) {
-        throw std::runtime_error("JSON mission interrupted before planning");
+
+    publish_feedback("", "Validating geographic mission");
+    const SteadyClock::time_point hard_deadline = admitted_at +
+      std::chrono::duration_cast<SteadyClock::duration>(
+      std::chrono::duration<double>(site::maximum_mission_timeout_sec));
+    const PlanFlight::Response::SharedPtr plan = request_geographic_plan(
+      goal_handle->get_goal()->plan_json, captured.value_or(VehicleState()),
+      std::min(deadline_after(action_server_timeout_sec_), hard_deadline), is_interrupted);
+    if (!plan->success) {
+      if (plan->validation_code == PlanFlight::Response::OK ||
+        plan->validation_code > PlanFlight::Response::INVALID_ROUTE || !plan->steps.empty())
+      {
+        result->outcome_code = FlightPlan::Result::INVALID_PLANNER_RESPONSE;
+        throw std::runtime_error("Planner returned inconsistent geographic rejection");
       }
-      if (std::chrono::steady_clock::now() >= deadline) {
-        throw std::runtime_error("Mission planner service is unavailable");
-      }
+      result->outcome_code = plan->validation_code == PlanFlight::Response::START_UNAVAILABLE ?
+        FlightPlan::Result::STATE_UNAVAILABLE : FlightPlan::Result::PLAN_REJECTED;
+      result->validation_code = plan->validation_code;
+      throw std::runtime_error("Flight plan rejected: " + plan->message);
     }
+    const std::optional<VehicleState> ready = fresh_geographic_state();
+    if (!captured || !ready || captured->source_epoch != ready->source_epoch ||
+      !is_grounded_at_pad(*captured) || !is_grounded_at_pad(*ready))
+    {
+      result->outcome_code = FlightPlan::Result::STATE_UNAVAILABLE;
+      throw std::runtime_error("Geographic execution requires fresh settled telemetry at the pad");
+    }
+    if (!is_valid_geographic_plan(
+        *plan, *captured, vehicle_id_, site_profile_, goal_handle->get_goal()->plan_json,
+        maximum_plan_altitude_m_,
+        maximum_plan_distance_m_))
+    {
+      result->outcome_code = FlightPlan::Result::INVALID_PLANNER_RESPONSE;
+      throw std::runtime_error("Planner returned invalid geographic mission stages");
+    }
+    result->mission_id = plan->mission_id;
+    const SteadyClock::time_point mission_deadline = admitted_at +
+      std::chrono::duration_cast<SteadyClock::duration>(
+      std::chrono::duration<double>(plan->mission_timeout_sec));
+    if (SteadyClock::now() >= mission_deadline || is_interrupted()) {
+      result->outcome_code = FlightPlan::Result::DEADLINE_EXCEEDED;
+      throw std::runtime_error("Geographic mission expired before actuation");
+    }
+    epoch = ready->source_epoch;
+    {
+      std::lock_guard<std::mutex> lock(command_mutex_);
+      geographic_authority_epoch_ = epoch;
+    }
+    for (const GeographicStep & step : plan->steps) {
+      result->failed_step_id = step.feature_id;
+      result->outcome_code = FlightPlan::Result::CHILD_FAILED;
+      publish_feedback(step.feature_id, "Executing " + step.feature_id);
+      const GeographicStageOutcome outcome = execute_geographic_stage(
+        step, epoch, std::min(deadline_after(step.timeout_sec), mission_deadline), is_interrupted);
+      if (!outcome.final_state) {
+        result->outcome_code = outcome.failure_code;
+        recovery_started = outcome.interruption_started;
+        throw std::runtime_error("Stage " + step.feature_id + " failed: " + outcome.message);
+      }
+      ++result->completed_steps;
+      if (step.action == GeographicStep::GOTO) {
+        ++result->completed_waypoints;
+      }
+      publish_feedback(step.feature_id, "Confirmed " + step.feature_id);
+    }
+    result->failed_step_id.clear();
     if (is_interrupted()) {
-      throw std::runtime_error("JSON mission interrupted before planning");
+      throw std::runtime_error("Geographic mission interrupted at touchdown");
     }
-    std::shared_ptr<PlanFlight::Request> request = std::make_shared<PlanFlight::Request>();
-    request->plan_json = goal_handle->get_goal()->plan_json;
-    request->vehicle_id = vehicle_id_;
-    request->starting_state = initial_state;
-    rclcpp::Client<PlanFlight>::FutureAndRequestId pending = planner_client_->async_send_request(request);
-    while (pending.wait_for(callback_poll_interval) != std::future_status::ready) {
-      if (is_interrupted() || std::chrono::steady_clock::now() >= deadline) {
-        planner_client_->remove_pending_request(pending);
-        throw std::runtime_error(is_interrupted() ? "JSON mission interrupted during planning" :
-                "Mission planner response timed out");
-      }
+    {
+      std::lock_guard<std::mutex> lock(command_mutex_);
+      geographic_authority_epoch_ = 0U;
     }
-    const PlanFlight::Response::SharedPtr planned = pending.get();
-    if (!planned->success) {
-      throw std::runtime_error("Flight plan rejected: " + planned->message);
-    }
-    if (is_interrupted()) {
-      throw std::runtime_error("JSON mission interrupted after planning");
-    }
-    const std::string frame_failure = frame_error(initial_state);
-    if (!frame_failure.empty()) {
-      throw std::runtime_error(frame_failure);
-    }
-    const std::function<bool(const geometry_msgs::msg::Point &, double)> is_bounded =
-      [this](const geometry_msgs::msg::Point & offset, const double radius_m) {
-        return is_finite_point(offset) && offset.z > 0.0 &&
-               offset.z <= maximum_plan_altitude_m_ &&
-               std::hypot(offset.x, offset.y) + radius_m <= maximum_plan_distance_m_;
-      };
-    bool is_valid = std::isfinite(planned->takeoff_altitude_m) &&
-      planned->takeoff_altitude_m > 0.0F &&
-      static_cast<double>(planned->takeoff_altitude_m) <= maximum_plan_altitude_m_ &&
-      std::isfinite(planned->position_tolerance_m) && planned->position_tolerance_m > 0.0F &&
-      planned->position_tolerance_m <= maximum_planned_position_tolerance_m &&
-      planned->waypoint_offsets.size() <= maximum_planned_waypoints &&
-      (!planned->waypoint_offsets.empty() || planned->orbit_after_waypoints);
-    for (const geometry_msgs::msg::Point & offset : planned->waypoint_offsets) {
-      is_valid = is_valid && is_bounded(offset, 0.0);
-    }
-    if (planned->orbit_after_waypoints) {
-      is_valid = is_valid && std::isfinite(planned->orbit_radius_m) &&
-        planned->orbit_radius_m >= minimum_orbit_radius_m &&
-        is_bounded(planned->orbit_center_offset, static_cast<double>(planned->orbit_radius_m)) &&
-        std::isfinite(planned->orbit_tangential_speed_mps) &&
-        planned->orbit_tangential_speed_mps > 0.0F &&
-        planned->orbit_tangential_speed_mps <= maximum_planned_orbit_speed_mps &&
-        std::pow(static_cast<double>(planned->orbit_tangential_speed_mps), 2.0) /
-        static_cast<double>(planned->orbit_radius_m) < maximum_planned_orbit_acceleration_mps2 &&
-        planned->orbit_revolutions == 1.0F && std::isfinite(planned->orbit_timeout_sec) &&
-        planned->orbit_timeout_sec > 0.0F && planned->orbit_timeout_sec <= maximum_planned_orbit_timeout_sec;
-    }
-    if (!is_valid) {
-      throw std::runtime_error("Mission planner returned invalid or out-of-bounds instructions");
-    }
-    std::shared_ptr<Mission::Goal> mission = std::make_shared<Mission::Goal>();
-    mission->takeoff_altitude_m = planned->takeoff_altitude_m;
-    mission->waypoint_offsets = planned->waypoint_offsets;
-    mission->position_tolerance_m = planned->position_tolerance_m;
-    mission->land_after_waypoints = true;
-    mission->orbit_after_waypoints = planned->orbit_after_waypoints;
-    mission->orbit_center_offset = planned->orbit_center_offset;
-    mission->orbit_radius_m = planned->orbit_radius_m;
-    mission->orbit_tangential_speed_mps = planned->orbit_tangential_speed_mps;
-    mission->orbit_revolutions = planned->orbit_revolutions;
-    mission->orbit_timeout_sec = planned->orbit_timeout_sec;
-    execute_mission<FlightPlan>(goal_handle, mission, initial_state);
+    result->success = true;
+    result->outcome_code = FlightPlan::Result::SUCCEEDED;
+    result->message = "Geographic mission completed with guarded touchdown";
+    goal_handle->succeed(result);
   } catch (const std::exception & exception) {
-    std::shared_ptr<FlightPlan::Result> result = std::make_shared<FlightPlan::Result>();
+    if (is_interrupted()) {
+      result->outcome_code = FlightPlan::Result::CANCELED;
+    }
     result->message = exception.what();
-    finish_unsuccessful<FlightPlan>(goal_handle, result);
+    if (epoch != 0U) {
+      const SteadyClock::time_point recovery_deadline = recovery_started == SteadyClock::time_point() ?
+        deadline_after(site::recovery_timeout_sec) : recovery_started +
+        std::chrono::duration_cast<SteadyClock::duration>(
+        std::chrono::duration<double>(site::recovery_timeout_sec));
+      result->recovery_code = FlightPlan::Result::RECOVERY_UNCONFIRMED;
+      try {
+        if (recover_geographic_flight(epoch, recovery_deadline)) {
+          result->recovery_code = FlightPlan::Result::RECOVERY_LANDED;
+          std::lock_guard<std::mutex> lock(command_mutex_);
+          geographic_authority_epoch_ = 0U;
+        }
+      } catch (const std::exception & recovery_error) {
+        result->message += ". Guarded recovery failed: ";
+        result->message += recovery_error.what();
+      }
+    }
+    finish_unsuccessful<FlightPlan>(goal_handle, result, !child_pending_->load());
   }
 }
 
-template<typename ActionT>
 void MissionExecutionNode::execute_mission(
-  const std::shared_ptr<rclcpp_action::ServerGoalHandle<ActionT>> & goal_handle,
-  const std::shared_ptr<const Mission::Goal> & goal,
-  const std::optional<swarm_interfaces::msg::VehicleState> & captured_state)
+  const std::shared_ptr<MissionHandle> & goal_handle,
+  const std::shared_ptr<const Mission::Goal> & goal)
 {
-  std::shared_ptr<typename ActionT::Result> result = std::make_shared<typename ActionT::Result>();
+  using ActionT = Mission;
+  std::shared_ptr<ActionT::Result> result = std::make_shared<ActionT::Result>();
   result->completed_waypoints = 0;
   result->orbit_completed = false;
   const std::function<bool()> parent_is_canceling = [this, goal_handle]() {
@@ -815,11 +1228,7 @@ void MissionExecutionNode::execute_mission(
     goal->land_after_waypoints ? "enabled" : "disabled");
 
   try {
-    const swarm_interfaces::msg::VehicleState initial_state = captured_state ?
-      *captured_state : starting_state(parent_is_canceling);
-    const std::function<std::string()> execution_error = [this, captured_state]() {
-        return captured_state ? frame_error(*captured_state) : std::string();
-      };
+    const VehicleState initial_state = starting_state(parent_is_canceling);
     const geometry_msgs::msg::Point mission_origin = initial_state.position;
 
     const std::string takeoff_state_error = state_error(true, false, false);
@@ -837,7 +1246,7 @@ void MissionExecutionNode::execute_mission(
       [publish_feedback](const swarm_interfaces::action::Takeoff::Feedback & feedback) {
         publish_feedback(
           0, std::abs(feedback.target_altitude_m - feedback.current_altitude_m), "Taking off");
-      }, [](const swarm_interfaces::action::Takeoff::Result &) {}, execution_error);
+      });
     if (!takeoff_outcome.succeeded) {
       result->message = "Takeoff failed or was interrupted: " + takeoff_outcome.message;
       finish_unsuccessful<ActionT>(goal_handle, result, takeoff_outcome.cancellation_completed);
@@ -882,7 +1291,7 @@ void MissionExecutionNode::execute_mission(
           const swarm_interfaces::action::NavigateTo::Feedback & feedback) {
           publish_feedback(
             current_waypoint, feedback.distance_to_target_m, "Navigating to waypoint");
-        }, [](const swarm_interfaces::action::NavigateTo::Result &) {}, execution_error);
+        });
       if (!navigation_outcome.succeeded) {
         result->message = "Waypoint " + std::to_string(current_waypoint) + " failed: " +
           navigation_outcome.message;
@@ -918,7 +1327,7 @@ void MissionExecutionNode::execute_mission(
         [publish_orbit_feedback](const swarm_interfaces::action::OrbitPoint::Feedback & feedback) {
           publish_orbit_feedback(
             feedback.completed_revolutions, feedback.status);
-        }, [](const swarm_interfaces::action::OrbitPoint::Result &) {}, execution_error);
+        });
       if (!orbit_outcome.succeeded) {
         result->message = "Orbit failed: " + orbit_outcome.message;
         RCLCPP_ERROR(get_logger(), "%s", result->message.c_str());
@@ -944,7 +1353,7 @@ void MissionExecutionNode::execute_mission(
         [this]() {return state_error(false, true, false);},
         [publish_feedback](const swarm_interfaces::action::Land::Feedback & feedback) {
           publish_feedback(0, 0.0F, feedback.status);
-        }, [](const swarm_interfaces::action::Land::Result &) {}, execution_error);
+        });
       if (!land_outcome.succeeded) {
         result->message = "Landing failed: " + land_outcome.message;
         finish_unsuccessful<ActionT>(goal_handle, result, land_outcome.cancellation_completed);

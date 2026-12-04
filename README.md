@@ -6,12 +6,13 @@ ROS 2 control software for PX4 search-and-rescue drones. The project targets Ubu
 
 ## Architecture
 
-This section describes the pre-upload baseline. The [GPS solo rebuild plan](docs/implementation/GPS-SWARM-REBUILD.md) specifies the DDS-only geographic mission path and its one-vehicle scope.
+One application instance launches the planner, executor, and controller for one PX4 vehicle. Geographic missions use ROS 2 actions and PX4 DDS Offboard.
 
 | Package | Responsibility |
 | --- | --- |
-| `swarm_interfaces` | Application messages, actions, and planning service. Execution positions use `local_enu`. |
-| `mission_planner` | Decodes versioned JSON fleet assignments and translates relative or GPS paths into per-vehicle instructions. |
+| `swarm_interfaces` | Application messages, actions, and planning service. Geographic targets use WGS84 and explicit AMSL altitude. |
+| `swarm_geometry` | Geographic projection and the installed solo site profile. |
+| `mission_planner` | Validates the complete GeoJSON route and returns typed geographic steps. |
 | `vehicle_control` | PX4 adapter, state publication, frame conversion, and execution of internal vehicle operations. |
 | `mission_execution` | Sole application command authority. Admits intent, checks state, serializes operations, preempts for landing, and executes waypoint missions. |
 | `flight_test` | Sends all flight-test intent through mission execution and records read-only vehicle telemetry. |
@@ -20,7 +21,7 @@ This section describes the pre-upload baseline. The [GPS solo rebuild plan](docs
 
 PX4 retains low-level flight control, preflight checks, and failsafes. `vehicle_control` sends position setpoints in Offboard mode. `mission_execution` uses ROS 2 actions and does not depend on PX4 messages.
 
-Callers use `/execute_waypoint_mission` or `/mission_execution/{takeoff,navigate_to,follow_trajectory,orbit_point,land}`. Only mission execution calls `/vehicle_control/<operation>`. An explicit `/mission_execution/land` request interrupts an active route and waits for child termination before landing. JSON file callers use `/mission_execution/execute_flight_plan`. The executor calls the planning-only service and executes its translated instructions. The [JSON schema guide](src/mission_planner/README.md) documents fleet assignments, relative coordinates, GPS/AMSL coordinates, and file submission. Swarm coordination, operator arbitration, and perception inputs remain planned.
+Callers use `/execute_waypoint_mission` or `/mission_execution/{takeoff,navigate_to,follow_trajectory,orbit_point,land}`. Only mission execution calls `/vehicle_control/<operation>`. An explicit `/mission_execution/land` request interrupts an active route and waits for child termination before landing. GeoJSON file callers use `/mission_execution/execute_flight_plan` under the vehicle namespace. The executor calls the planning service, validates its geographic steps, and dispatches each step after the previous action confirms completion. [File contract](src/mission_planner/README.md) Swarm coordination, operator arbitration, and perception inputs remain planned.
 
 Position actions leave yaw uncontrolled unless the caller requests `NavigateTo.look_at_target`, `FollowTrajectory.control_yaw`, or `OrbitPoint.face_center`. `vehicle_control` checks yaw telemetry and target error for requested yaw control. PX4 receives an unspecified yaw setpoint for ordinary Offboard position commands.
 
@@ -57,9 +58,9 @@ colcon test-result --verbose
 
 The project Dockerfile builds PX4 and matching `px4_msgs` from v1.17.0. `drone_bringup` does not start PX4 or a simulator.
 
-## Optional: launch the application without flight commands
+## Passive application startup
 
-Use this when inspecting ROS topics without sending flight commands. Do not run it before or during the flight procedure below; that procedure starts its own application process with flight commands enabled.
+Launch the application with flight commands disabled to inspect ROS interfaces. The launch requires zero simulator processes and zero telemetry inputs.
 
 ```bash
 ./scripts/sim-shell ros2 launch drone_bringup single_vehicle.launch.py enable_flight_commands:=false
@@ -67,55 +68,26 @@ Use this when inspecting ROS topics without sending flight commands. Do not run 
 
 The single-vehicle simulation uses the default PX4 topic prefix `/fmu`. Use a different `px4_topic_prefix` only when PX4 is configured to publish under that prefix. The application namespace and PX4 topic prefix are independent settings.
 
-## Simulation flight procedure
+## Solo GeoJSON mission
 
-The procedure below records the baseline QGroundControl workflow. The GPS rebuild requires a separate [DDS-only qualification](docs/implementation/GPS-SWARM-QUALIFICATION.md).
+The executable example uses the `vip_windy_solo_v1` site profile and vehicle ID `uav_1`. It climbs to 3 m AMSL over the pad, reaches the north waypoint, holds for five seconds after settling, returns above the pad, and requests guarded landing. The two-vehicle example is a schema fixture. The solo execution path rejects it before dispatch. [Shared fixtures](tests/fixtures/gps_mission)
 
-Complete the [Linux setup](docs/setup/LINUX.md), build the workspace, and install [QGroundControl](docs/setup/LINUX.md#install-qgroundcontrol) on the host. Start QGroundControl and leave it open. With its default UDP auto-connect enabled, it listens for PX4 on UDP port 14550. If no vehicle appears, check QGroundControl's [UDP auto-connect setting](https://docs.qgroundcontrol.com/master/en/qgc-user-guide/settings_view/comm_links.html). Confirm the simulated vehicle appears and its telemetry updates before starting the flight-enabled application.
-
-Start the tmux simulation session from a host terminal:
+The [DDS-only SITL qualification procedure](docs/implementation/GPS-SWARM-QUALIFICATION.md) defines the simulator, pose, transport, and readiness checks. Flight-enabled launch requires the isolated SITL setup with the commissioned pad and PX4 preflight conditions satisfied.
 
 ```bash
-./scripts/tmux-session start
+ros2 launch drone_bringup single_vehicle.launch.py \
+  namespace:=uav_1 vehicle_id:=uav_1 site_profile:=vip_windy_solo_v1 \
+  enable_flight_commands:=true
 ```
 
-The session starts the XRCE-DDS Agent and PX4 SITL with Gazebo Harmonic. It opens a sourced container shell for the application in pane 2 and a sourced ROS 2 CLI shell in pane 3. Confirm that the simulated vehicle and telemetry appear in QGroundControl before starting the flight-enabled application.
-PX4 uses the flat `vip_windy` world and project-owned `vip_x500` model by default. The world has a textured grid, a cloudy sky, and 5 m/s wind with no aerial obstacles. Set `PX4_GZ_WORLD` or `PX4_GZ_MODEL` before launch to choose another world or PX4-supported model; see [Gazebo worlds](worlds/README.md).
-Run `./scripts/tmux-session` to build the workspace and open sourced container Bash shells in all
-four panes. Start the Agent and PX4 manually with `./scripts/xrce-agent` and `./scripts/px4-sitl` in
-their respective panes. Pane 3 accepts ROS 2 CLI commands and `./scripts/test-flights` commands.
-
-In pane 2, start the application with flight actions enabled for SITL:
-
-```bash
-ros2 launch drone_bringup single_vehicle.launch.py enable_flight_commands:=true
-```
-
-In pane 3, check one vehicle-state message and confirm the mission action is available, then send the mission:
-
-```bash
-ros2 topic echo --once /vehicle_state
-ros2 action list
-ros2 action send_goal /execute_waypoint_mission \
-  swarm_interfaces/action/ExecuteWaypointMission \
-  "{takeoff_altitude_m: 3.0, waypoint_offsets: [{x: 3.0, y: 0.0, z: 3.0}, {x: 3.0, y: 3.0, z: 3.0}, {x: 0.0, y: 3.0, z: 3.0}, {x: 0.0, y: 0.0, z: 3.0}], position_tolerance_m: 0.5, waypoint_timeout_sec: 30.0, land_after_waypoints: true}" \
-  --feedback
-```
-
-The mission climbs 3 m, flies a 3 m square at 3 m relative to the position captured at mission start, then requests PX4 auto-land. Each waypoint offset is added to that same mission origin. The mission executor converts each offset to an absolute `local_enu` target, and `vehicle_control` converts it to PX4 NED setpoints.
-
-Press `Ctrl-b`, then `d` to detach from tmux. Run `tmux attach-session -t drone-swarming` to return to the session.
-
-## JSON flight plans
-
-With the controlled simulation and flight-enabled application running, submit a version 2 fleet file:
+Submit the file from the same built workspace after readiness is confirmed.
 
 ```bash
 ros2 run mission_planner submit_flight_plan \
-  /workspace/src/mission_planner/examples/relative-fleet.json
+  /workspace/tests/fixtures/gps_mission/solo.geojson --namespace /uav_1
 ```
 
-The root executor selects `uav_1`, flies its relative square, and lands. Use `--namespace /uav_2` to submit the same file to a second configured vehicle. Fleet files contain explicit per-vehicle assignments; delivery, synchronized starts, and collision avoidance are outside the implemented planner. See the [schema and examples](src/mission_planner/README.md).
+The namespace addresses the ROS endpoints. The configured vehicle ID binds the file assignment, and the PX4 topic prefix and system ID address the controller independently.
 
 ## Run logs
 
