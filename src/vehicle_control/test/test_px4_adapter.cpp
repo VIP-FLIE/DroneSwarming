@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 #include <px4_msgs/msg/vehicle_command.hpp>
 #include <px4_msgs/msg/vehicle_local_position.hpp>
+#include <px4_msgs/msg/vehicle_status.hpp>
 #include <px4_msgs/msg/vehicle_command_ack.hpp>
 #include <px4_msgs/msg/trajectory_setpoint.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -102,6 +103,7 @@ TEST(Px4Adapter, AcceptsAcknowledgementWithoutExternalFlagForMatchingClient)
     ASSERT_EQ(1U, acknowledgement_publisher->get_subscription_count());
 
     px4_msgs::msg::VehicleCommandAck acknowledgement{};
+    acknowledgement.timestamp = 10U;
     acknowledgement.command = command;
     acknowledgement.result = px4_msgs::msg::VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED;
     acknowledgement.result_param1 = 3U;
@@ -140,6 +142,15 @@ TEST(Px4Adapter, AcceptsAcknowledgementWithoutExternalFlagForMatchingClient)
       received_acknowledgement->result);
     EXPECT_EQ(3U, received_acknowledgement->result_parameter_1);
     EXPECT_EQ(-17, received_acknowledgement->result_parameter_2);
+
+    acknowledgement_publisher->publish(acknowledgement);
+    const std::chrono::steady_clock::time_point replay_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    while (std::chrono::steady_clock::now() < replay_deadline) {
+      executor.spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_FALSE(adapter.acknowledgement_after(command, received_acknowledgement->generation));
     executor.remove_node(node);
   }
   rclcpp::shutdown();
@@ -236,6 +247,8 @@ TEST(Px4Adapter, RevisesTheLocalFrameOnlyWhenItsReferenceOrResetChanges)
     position.ref_timestamp = 1;
     const std::function<void(float)> publish_and_wait = [&](const float north_m) {
         position.x = north_m;
+        position.timestamp += 10000U;
+        position.timestamp_sample = position.timestamp;
         publisher->publish(position);
         const std::chrono::steady_clock::time_point deadline =
           std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -260,6 +273,90 @@ TEST(Px4Adapter, RevisesTheLocalFrameOnlyWhenItsReferenceOrResetChanges)
     publish_and_wait(4.0F);
     EXPECT_EQ(adapter.telemetry().local_frame_revision, initial_revision + 2U);
     EXPECT_DOUBLE_EQ(adapter.telemetry().reference_longitude_deg, position.ref_lon);
+
+    const VehicleTelemetry last = adapter.telemetry();
+    position.x = 50.0F;
+    ++position.timestamp;
+    publisher->publish(position);
+    const std::chrono::steady_clock::time_point replay_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    while (std::chrono::steady_clock::now() < replay_deadline) {
+      executor.spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(adapter.telemetry().source_sample_time_usec, last.source_sample_time_usec);
+    EXPECT_EQ(adapter.telemetry().position_received, last.position_received);
+    EXPECT_DOUBLE_EQ(adapter.telemetry().position_enu[1], 4.0);
+    EXPECT_TRUE(geographic_position(last).has_value());
+    executor.remove_node(node);
+  }
+  rclcpp::shutdown();
+}
+
+TEST(Px4Adapter, ConfirmsMatchingStatusAndFencesAStaleSourceEpoch)
+{
+  using Status = px4_msgs::msg::VehicleStatus;
+  using Clock = std::chrono::steady_clock;
+
+  rclcpp::init(0, nullptr);
+  {
+    const std::shared_ptr<rclcpp::Node> node = std::make_shared<rclcpp::Node>("status_epoch_test");
+    Px4Adapter adapter(*node, "/epoch/fmu", 7, std::chrono::milliseconds(300));
+    const rclcpp::Publisher<Status>::SharedPtr publisher = node->create_publisher<Status>(
+      "/epoch/fmu/out/vehicle_status_v1",
+      rclcpp::QoS(rclcpp::KeepLast(1)).best_effort().transient_local());
+    rclcpp::executors::SingleThreadedExecutor executor;
+    executor.add_node(node);
+    const std::function<void(std::chrono::milliseconds)> poll =
+      [&executor](const std::chrono::milliseconds period) {
+        const Clock::time_point deadline = Clock::now() + period;
+        while (Clock::now() < deadline) {
+          executor.spin_some();
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+      };
+    const Clock::time_point connection_deadline = Clock::now() + std::chrono::seconds(2);
+    while (publisher->get_subscription_count() == 0U && Clock::now() < connection_deadline) {
+      poll(std::chrono::milliseconds(20));
+    }
+
+    ASSERT_EQ(publisher->get_subscription_count(), 1U);
+    Status status{};
+    status.pre_flight_checks_pass = true;
+    status.arming_state = Status::ARMING_STATE_DISARMED;
+    status.nav_state = Status::NAVIGATION_STATE_MANUAL;
+    status.system_id = 1U;
+    status.component_id = 1U;
+    status.timestamp = 100000U;
+    publisher->publish(status);
+    poll(std::chrono::milliseconds(40));
+    EXPECT_FALSE(adapter.telemetry().has_status);
+
+    status.system_id = 7U;
+    publisher->publish(status);
+    poll(std::chrono::milliseconds(40));
+    EXPECT_FALSE(adapter.telemetry().has_status);
+
+    status.timestamp += 40000U;
+    publisher->publish(status);
+    poll(std::chrono::milliseconds(40));
+    const VehicleTelemetry established = adapter.telemetry();
+    ASSERT_TRUE(established.has_status);
+    EXPECT_TRUE(established.preflight_checks_pass);
+    EXPECT_NE(established.source_epoch, 0U);
+
+    poll(std::chrono::milliseconds(350));
+    status.timestamp = 40000U;
+    publisher->publish(status);
+    poll(std::chrono::milliseconds(40));
+    EXPECT_EQ(adapter.telemetry().source_epoch, established.source_epoch);
+
+    status.timestamp += 40000U;
+    publisher->publish(status);
+    poll(std::chrono::milliseconds(40));
+    EXPECT_GT(adapter.telemetry().source_epoch, established.source_epoch);
+    EXPECT_FALSE(adapter.telemetry().has_land_state);
+    EXPECT_FALSE(adapter.telemetry().has_position);
     executor.remove_node(node);
   }
   rclcpp::shutdown();

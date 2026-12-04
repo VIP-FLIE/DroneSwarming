@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -13,6 +14,8 @@
 #include <px4_msgs/msg/vehicle_command.hpp>
 #include <px4_msgs/msg/vehicle_command_ack.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
+
+#include <swarm_geometry/site_profile.hpp>
 
 #include "vehicle_control/orbit_progress.hpp"
 
@@ -27,7 +30,11 @@ constexpr std::chrono::milliseconds worker_poll_interval(50);
 constexpr std::chrono::milliseconds feedback_interval(200);
 constexpr double minimum_setpoint_rate_hz = 2.0;
 constexpr double maximum_setpoint_rate_hz = 100.0;
-constexpr double prestream_duration_sec = 1.0;
+constexpr double prestream_duration_sec = 1.1;
+constexpr double minimum_land_freshness_sec = 2.0;
+constexpr double minimum_telemetry_timeout_sec = 0.05;
+constexpr double maximum_telemetry_timeout_sec = 5.0;
+constexpr double maximum_transition_wait_sec = 60.0;
 constexpr double minimum_trajectory_settle_duration_sec = 0.5;
 constexpr double minimum_navigation_yaw_settle_duration_sec = 0.5;
 constexpr double minimum_look_at_distance_m = 0.1;
@@ -130,6 +137,20 @@ VehicleControlNode::VehicleControlNode()
   enable_flight_commands_ = declare_parameter<bool>("enable_flight_commands", false);
   const std::string topic_prefix = declare_parameter<std::string>("px4_topic_prefix", "/fmu");
   const std::int64_t configured_system_id = declare_parameter<std::int64_t>("px4_system_id", 1);
+  vehicle_id_ = declare_parameter<std::string>("vehicle_id", "");
+  if (vehicle_id_.empty()) {
+    vehicle_id_ = get_namespace() == std::string("/") ? "uav_1" :
+      std::string(get_namespace()).substr(1);
+    std::replace(vehicle_id_.begin(), vehicle_id_.end(), '/', '_');
+  }
+  if (!std::regex_match(vehicle_id_, std::regex("[A-Za-z][A-Za-z0-9_-]{0,63}"))) {
+    throw std::invalid_argument("invalid application vehicle_id");
+  }
+  const std::string site_profile = declare_parameter<std::string>(
+    "site_profile", std::string(swarm_geometry::solo_site::site_profile));
+  if (site_profile != swarm_geometry::solo_site::site_profile) {
+    throw std::invalid_argument("unrecognized geographic site_profile: " + site_profile);
+  }
   setpoint_rate_hz_ = declare_parameter<double>("setpoint_rate_hz", 20.0);
   telemetry_timeout_sec_ = declare_parameter<double>("telemetry_timeout_sec", 1.0);
   default_navigation_timeout_sec_ = declare_parameter<double>(
@@ -152,21 +173,30 @@ VehicleControlNode::VehicleControlNode()
   {
     throw std::invalid_argument("setpoint_rate_hz must be between 2 and 100");
   }
-  if (!std::isfinite(telemetry_timeout_sec_) || telemetry_timeout_sec_ <= 0.0 ||
-    !std::isfinite(default_navigation_timeout_sec_) || default_navigation_timeout_sec_ <= 0.0 ||
+  if (!std::isfinite(telemetry_timeout_sec_) ||
+    telemetry_timeout_sec_ < minimum_telemetry_timeout_sec ||
+    telemetry_timeout_sec_ > maximum_telemetry_timeout_sec)
+  {
+    throw std::invalid_argument("telemetry_timeout_sec must be between 0.05 and 5 seconds");
+  }
+  if (!std::isfinite(default_navigation_timeout_sec_) || default_navigation_timeout_sec_ <= 0.0 ||
     !std::isfinite(default_position_tolerance_m_) || default_position_tolerance_m_ <= 0.0 ||
     !std::isfinite(max_orbit_radius_m_) || max_orbit_radius_m_ < 1.0 ||
     !std::isfinite(max_orbit_speed_mps_) || max_orbit_speed_mps_ <= 0.0 ||
     !std::isfinite(max_orbit_center_distance_m_) || max_orbit_center_distance_m_ <= 0.0 ||
     !std::isfinite(command_ack_timeout_sec_) || command_ack_timeout_sec_ <= 0.0 ||
+    command_ack_timeout_sec_ > maximum_transition_wait_sec ||
     !std::isfinite(transition_timeout_sec_) || transition_timeout_sec_ <= 0.0 ||
+    transition_timeout_sec_ > maximum_transition_wait_sec ||
     !std::isfinite(takeoff_timeout_sec_) || takeoff_timeout_sec_ <= 0.0)
   {
     throw std::invalid_argument(
-            "vehicle-control timeouts and default tolerance must be positive and finite");
+            "vehicle-control timeouts and tolerance must be positive and finite; "
+            "command acknowledgement and transition timeouts may not exceed 60 seconds");
   }
 
-  px4_adapter_ = std::make_shared<Px4Adapter>(*this, topic_prefix, px4_system_id_);
+  px4_adapter_ = std::make_shared<Px4Adapter>(
+    *this, topic_prefix, px4_system_id_, std::chrono::duration<double>(telemetry_timeout_sec_));
   state_publisher_ = create_publisher<swarm_interfaces::msg::VehicleState>("vehicle_state", 10);
   control_timer_ = create_wall_timer(
     std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -178,6 +208,14 @@ VehicleControlNode::VehicleControlNode()
   takeoff_server_ = rclcpp_action::create_server<Takeoff>(
     this, "vehicle_control/takeoff",
     [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const Takeoff::Goal> goal) {
+      if (goal->use_geographic_target) {
+        const bool is_valid = std::isfinite(goal->timeout_sec) && goal->timeout_sec > 0.0F &&
+          static_cast<double>(goal->timeout_sec) <=
+          swarm_geometry::solo_site::maximum_takeoff_timeout_sec;
+        return is_valid && reserve_goal(
+          GoalKind::Takeoff, false, swarm_geometry::from_message(goal->geographic_target)) ?
+          rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE : rclcpp_action::GoalResponse::REJECT;
+      }
       if (!std::isfinite(goal->altitude_m) || goal->altitude_m <= 0.0F) {
         RCLCPP_WARN(
           get_logger(), "Rejecting takeoff: altitude must be finite and positive "
@@ -194,12 +232,26 @@ VehicleControlNode::VehicleControlNode()
         target_position_ = reserved_start_position_;
         stream_requested_ = true;
       }
-      enqueue([this, handle]() {execute_takeoff(handle);});
+      enqueue([this, handle]() {
+        if (handle->get_goal()->use_geographic_target) {
+          execute_geographic_takeoff(handle);
+        } else {
+          execute_takeoff(handle);
+        }
+      });
     });
 
   navigation_server_ = rclcpp_action::create_server<NavigateTo>(
     this, "vehicle_control/navigate_to",
     [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const NavigateTo::Goal> goal) {
+      if (goal->use_geographic_target) {
+        const bool is_valid = !goal->look_at_target && std::isfinite(goal->timeout_sec) &&
+          goal->timeout_sec > 0.0F && static_cast<double>(goal->timeout_sec) <=
+          swarm_geometry::solo_site::maximum_goto_timeout_sec;
+        return is_valid && reserve_goal(
+          GoalKind::Navigate, false, swarm_geometry::from_message(goal->geographic_target)) ?
+          rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE : rclcpp_action::GoalResponse::REJECT;
+      }
       const Position target_position{
         goal->target_position.x, goal->target_position.y, goal->target_position.z};
       const Position look_at_position{
@@ -231,6 +283,10 @@ VehicleControlNode::VehicleControlNode()
     [](const std::shared_ptr<NavigateHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
     [this](const std::shared_ptr<NavigateHandle> handle) {
       const std::shared_ptr<const NavigateTo::Goal> goal = handle->get_goal();
+      if (goal->use_geographic_target) {
+        enqueue([this, handle]() {execute_geographic_navigation(handle);});
+        return;
+      }
       {
         std::lock_guard<std::mutex> lock(control_mutex_);
         target_position_ = {
@@ -356,9 +412,34 @@ VehicleControlNode::VehicleControlNode()
       enqueue([this, handle]() {execute_orbit(handle);});
     });
 
+  hold_server_ = rclcpp_action::create_server<HoldGeographic>(
+    this, "vehicle_control/hold_geographic",
+    [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const HoldGeographic::Goal> goal) {
+      const double duration_sec = static_cast<double>(goal->duration_sec);
+      const double timeout_sec = static_cast<double>(goal->timeout_sec);
+      const bool is_valid = std::isfinite(duration_sec) && duration_sec > 0.0 &&
+        std::isfinite(timeout_sec) &&
+        timeout_sec >= duration_sec + swarm_geometry::solo_site::settling_duration_sec &&
+        timeout_sec <= swarm_geometry::solo_site::maximum_hold_timeout_sec;
+      return is_valid && reserve_goal(
+        GoalKind::Hold, false, swarm_geometry::from_message(goal->geographic_target)) ?
+        rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE : rclcpp_action::GoalResponse::REJECT;
+    },
+    [](const std::shared_ptr<HoldHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
+    [this](const std::shared_ptr<HoldHandle> handle) {
+      enqueue([this, handle]() {execute_geographic_hold(handle);});
+    });
+
   land_server_ = rclcpp_action::create_server<Land>(
     this, "vehicle_control/land",
     [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const Land::Goal> goal) {
+      if (goal->use_geographic_target) {
+        const bool is_valid = std::isfinite(goal->timeout_sec) && goal->timeout_sec > 0.0F &&
+          static_cast<double>(goal->timeout_sec) <= swarm_geometry::solo_site::maximum_land_timeout_sec;
+        return is_valid && reserve_goal(
+          GoalKind::Land, false, swarm_geometry::from_message(goal->geographic_target)) ?
+          rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE : rclcpp_action::GoalResponse::REJECT;
+      }
       if (!std::isfinite(goal->timeout_sec) || goal->timeout_sec < 0.0F) {
         RCLCPP_WARN(
           get_logger(), "Rejecting landing: timeout must be finite and nonnegative "
@@ -374,7 +455,13 @@ VehicleControlNode::VehicleControlNode()
         rclcpp_action::CancelResponse::ACCEPT;
     },
     [this](const std::shared_ptr<LandHandle> handle) {
-      enqueue([this, handle]() {execute_land(handle);});
+      enqueue([this, handle]() {
+        if (handle->get_goal()->use_geographic_target) {
+          execute_geographic_land(handle);
+        } else {
+          execute_land(handle);
+        }
+      });
     });
 
   worker_thread_ = std::thread(&VehicleControlNode::worker_loop, this);
@@ -397,7 +484,7 @@ VehicleControlNode::~VehicleControlNode()
 }
 
 bool VehicleControlNode::reserve_goal(
-  const GoalKind kind, const bool require_yaw)
+  const GoalKind kind, const bool require_yaw, const std::optional<GlobalPosition> target)
 {
   [[maybe_unused]] const char * goal_name = "flight";
   switch (kind) {
@@ -412,6 +499,9 @@ bool VehicleControlNode::reserve_goal(
       break;
     case GoalKind::Orbit:
       goal_name = "orbit";
+      break;
+    case GoalKind::Hold:
+      goal_name = "geographic hold";
       break;
     case GoalKind::Land:
       goal_name = "landing";
@@ -471,6 +561,14 @@ bool VehicleControlNode::reserve_goal(
     RCLCPP_WARN(get_logger(), "Rejecting %s goal: another flight goal is active", goal_name);
     return false;
   }
+  if ((target && !can_reserve_geographic(kind, *target, telemetry)) ||
+    (!target && geographic_motion_) ||
+    (kind != GoalKind::Takeoff && kind != GoalKind::Land && !stream_requested_))
+  {
+    RCLCPP_WARN(get_logger(), "Rejecting %s: incompatible command ownership or geographic envelope",
+      goal_name);
+    return false;
+  }
   if ((kind == GoalKind::Takeoff && (telemetry.armed || !telemetry.landed)) ||
     (kind == GoalKind::Navigate && (!telemetry.armed || !telemetry.offboard)) ||
     (kind == GoalKind::FollowTrajectory &&
@@ -489,13 +587,28 @@ bool VehicleControlNode::reserve_goal(
     return false;
   }
 
+  if (target && kind == GoalKind::Takeoff) {
+    const GlobalPosition start = *geographic_position(telemetry);
+    const Position position_site = *swarm_geometry::global_to_enu(
+      start, GlobalPosition{
+        swarm_geometry::solo_site::pad_latitude_deg, swarm_geometry::solo_site::pad_longitude_deg,
+        swarm_geometry::solo_site::pad_altitude_amsl_m});
+    geographic_motion_ = GeographicMotion{
+      start, position_site, {}, start, telemetry.source_sample_time_usec, telemetry.source_epoch,
+      std::chrono::steady_clock::now(), telemetry.navigation_state, false, false};
+  }
   goal_active_ = true;
+  reserved_source_epoch_ = telemetry.source_epoch;
+  if (kind == GoalKind::Takeoff) {
+    stream_source_epoch_ = telemetry.source_epoch;
+    stream_seen_armed_ = false;
+  }
   reserved_start_position_ = telemetry.position_enu;
   reserved_start_yaw_rad_ = telemetry.yaw_enu_rad;
   look_at_position_enu_.reset();
   look_at_setpoint_updated_at_ = std::chrono::steady_clock::time_point{};
   target_yaw_rad_.reset();
-  if (telemetry.offboard) {
+  if (telemetry.offboard && stream_requested_) {
     stream_mode_established_ = true;
   }
   RCLCPP_INFO(
@@ -512,17 +625,18 @@ bool VehicleControlNode::has_fresh_control_telemetry(
   const VehicleTelemetry & telemetry, const bool require_land_state) const
 {
   const std::chrono::steady_clock::time_point current_time = std::chrono::steady_clock::now();
-  const std::function<bool(const std::chrono::steady_clock::time_point &)> is_recent =
-    [this, &current_time](
-      const std::chrono::steady_clock::time_point & received) {
+  const std::function<bool(const std::chrono::steady_clock::time_point &, double)> is_recent =
+    [&current_time](
+      const std::chrono::steady_clock::time_point & received, const double timeout_sec) {
       const std::chrono::steady_clock::duration age = current_time - received;
       return age >= std::chrono::steady_clock::duration::zero() &&
-             age <= std::chrono::duration<double>(telemetry_timeout_sec_);
+             age <= std::chrono::duration<double>(timeout_sec);
     };
   return has_fresh_position(telemetry) && telemetry.has_status &&
-         is_recent(telemetry.status_received) &&
+         is_recent(telemetry.status_received, telemetry_timeout_sec_) &&
          (!require_land_state ||
-         (telemetry.has_land_state && is_recent(telemetry.land_state_received)));
+         (telemetry.has_land_state && is_recent(
+           telemetry.land_state_received, std::max(telemetry_timeout_sec_, minimum_land_freshness_sec))));
 }
 
 bool VehicleControlNode::has_fresh_position(const VehicleTelemetry & telemetry) const
@@ -612,12 +726,17 @@ bool VehicleControlNode::request_transition(
   const std::string & transition_name, const std::uint32_t command,
   const float parameter_1, const float parameter_2, const float parameter_3,
   const std::function<bool(const VehicleTelemetry &)> & predicate,
-  const std::function<bool()> & is_cancelled, std::string & failure_message)
+  const std::function<bool()> & is_cancelled, std::string & failure_message,
+  const std::chrono::steady_clock::time_point deadline)
 {
   RCLCPP_INFO(
     get_logger(), "Requesting PX4 %s transition (command=%u, max_attempts=%d)",
     transition_name.c_str(), static_cast<unsigned int>(command), maximum_command_attempts);
   for (int attempt = 0; attempt < maximum_command_attempts; ++attempt) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      failure_message = "goal deadline elapsed before PX4 " + transition_name;
+      return false;
+    }
     if (is_cancelled()) {
       failure_message = "goal canceled before requesting PX4 " + transition_name + " transition";
       return false;
@@ -629,7 +748,7 @@ bool VehicleControlNode::request_transition(
     const std::uint64_t generation = px4_adapter_->publish_vehicle_command(
       command, parameter_1, parameter_2, parameter_3, timestamp_us);
     const std::chrono::steady_clock::time_point acknowledgement_deadline =
-      deadline_after(command_ack_timeout_sec_);
+      std::min(deadline, deadline_after(command_ack_timeout_sec_));
     if (!wait_for_command_acknowledgement(
         command, generation, acknowledgement_deadline, is_cancelled, failure_message))
     {
@@ -663,7 +782,7 @@ bool VehicleControlNode::request_transition(
       maximum_command_attempts);
 
     const std::chrono::steady_clock::time_point transition_deadline =
-      deadline_after(transition_timeout_sec_);
+      std::min(deadline, deadline_after(transition_timeout_sec_));
     if (wait_until(predicate, transition_deadline, is_cancelled, false, failure_message)) {
       RCLCPP_INFO(
         get_logger(), "PX4 confirmed %s transition (command=%u)", transition_name.c_str(),
@@ -730,6 +849,11 @@ void VehicleControlNode::hold_current_position()
 void VehicleControlNode::publish_state()
 {
   const VehicleTelemetry telemetry = px4_adapter_->telemetry();
+  state_publisher_->publish(make_state(telemetry));
+}
+
+swarm_interfaces::msg::VehicleState VehicleControlNode::make_state(const VehicleTelemetry & telemetry)
+{
   swarm_interfaces::msg::VehicleState state{};
   state.header.stamp = now();
   state.header.frame_id = "local_enu";
@@ -745,12 +869,14 @@ void VehicleControlNode::publish_state()
   state.yaw_valid = telemetry.yaw_valid && state.position_valid;
   state.setpoint_publication_count = telemetry.setpoint_publication_count;
   state.local_frame_revision = telemetry.local_frame_revision;
-  state.global_reference_valid = state.position_valid && telemetry.xy_global && telemetry.z_global &&
-    std::isfinite(telemetry.reference_latitude_deg) &&
-    std::isfinite(telemetry.reference_longitude_deg) &&
-    std::isfinite(telemetry.reference_altitude_amsl_m) &&
-    telemetry.reference_latitude_deg >= -90.0 && telemetry.reference_latitude_deg <= 90.0 &&
-    telemetry.reference_longitude_deg >= -180.0 && telemetry.reference_longitude_deg <= 180.0;
+  state.vehicle_id = vehicle_id_;
+  state.source_epoch = telemetry.source_epoch;
+  state.source_sample_time_usec = telemetry.source_sample_time_usec;
+  state.global_reference_valid = state.position_valid && geographic_reference(telemetry).has_value();
+  if (has_fresh_geographic_state(telemetry)) {
+    state.global_position_valid = true;
+    state.global_position = swarm_geometry::to_message(*geographic_position(telemetry));
+  }
   state.reference_latitude_deg = telemetry.reference_latitude_deg;
   state.reference_longitude_deg = telemetry.reference_longitude_deg;
   state.reference_altitude_amsl_m = telemetry.reference_altitude_amsl_m;
@@ -760,37 +886,61 @@ void VehicleControlNode::publish_state()
   const std::chrono::duration<double> freshness(telemetry_timeout_sec_);
   state.armed = telemetry.has_status && status_age <= freshness && telemetry.armed;
   state.offboard = telemetry.has_status && status_age <= freshness && telemetry.offboard;
-  state.landed = telemetry.has_land_state && land_age <= freshness && telemetry.landed;
+  const std::chrono::duration<double> land_freshness(
+    std::max(telemetry_timeout_sec_, minimum_land_freshness_sec));
+  state.landed = telemetry.has_land_state && land_age <= land_freshness && telemetry.landed;
   state.battery_available = telemetry.battery_available;
   state.battery_percentage = telemetry.battery_percentage;
-  state_publisher_->publish(state);
+  return state;
 }
 
 void VehicleControlNode::publish_control_setpoint()
 {
   const VehicleTelemetry telemetry = px4_adapter_->telemetry();
-  const bool landed_and_disarmed = telemetry.has_land_state && telemetry.landed &&
-    telemetry.has_status && !telemetry.armed;
   Position position{};
   std::optional<double> yaw_enu_rad;
-  bool should_publish = false;
   {
     std::lock_guard<std::mutex> lock(control_mutex_);
-    if (stream_requested_ && telemetry.offboard) {
-      stream_mode_established_ = true;
+    if (!enable_flight_commands_ || !stream_requested_ || is_stopping()) {
+      return;
     }
-    if (landing_command_started_ && landed_and_disarmed) {
-      stream_requested_ = false;
-      stream_mode_established_ = false;
-    }
-    if (stream_requested_ && stream_mode_established_ && telemetry.has_status &&
-      telemetry.offboard == false && has_fresh_control_telemetry(telemetry, false))
+    if (!has_fresh_control_telemetry(telemetry, false) || telemetry.failsafe ||
+      telemetry.source_epoch != stream_source_epoch_ ||
+      (stream_mode_established_ && !telemetry.offboard) ||
+      (stream_seen_armed_ && !telemetry.armed))
     {
-      stream_requested_ = false;
-      stream_mode_established_ = false;
+      RCLCPP_WARN(get_logger(), "Withdrawing Offboard stream after loss of telemetry or authority");
+      revoke_stream();
+      return;
     }
-    should_publish = stream_requested_ || (telemetry.offboard && !landed_and_disarmed);
+    stream_seen_armed_ = stream_seen_armed_ || telemetry.armed;
     position = target_position_;
+    if (geographic_motion_) {
+      GeographicMotion & motion = *geographic_motion_;
+      if (!stream_mode_established_ &&
+        telemetry.navigation_state != motion.initial_navigation_state &&
+        (!motion.offboard_entry_requested || !telemetry.offboard))
+      {
+        RCLCPP_WARN(get_logger(), "PX4 changed mode during geographic prestream");
+        revoke_stream();
+        return;
+      }
+      if (telemetry.armed && !motion.arming_requested) {
+        RCLCPP_WARN(get_logger(), "PX4 armed before the geographic startup requested arming");
+        revoke_stream();
+        return;
+      }
+      stream_mode_established_ = stream_mode_established_ ||
+        (motion.offboard_entry_requested && telemetry.offboard);
+      const std::optional<Position> paced = geographic_setpoint(telemetry);
+      if (!paced) {
+        RCLCPP_WARN(
+          get_logger(), "Withdrawing Offboard stream after invalid geographic projection or motion");
+        revoke_stream();
+        return;
+      }
+      position = *paced;
+    }
     if (look_at_position_enu_.has_value() && has_fresh_position(telemetry) &&
       is_finite_position(telemetry.position_enu))
     {
@@ -812,8 +962,6 @@ void VehicleControlNode::publish_control_setpoint()
       }
     }
     yaw_enu_rad = target_yaw_rad_;
-  }
-  if (should_publish) {
     const std::int64_t timestamp_us = get_clock()->now().nanoseconds() / 1000;
     px4_adapter_->publish_position_setpoint(position, timestamp_us, yaw_enu_rad);
   }
@@ -827,12 +975,16 @@ void VehicleControlNode::finish_goal()
   landing_command_started_ = false;
   target_yaw_rad_.reset();
   look_at_position_enu_.reset();
-  if (telemetry.has_status && telemetry.offboard == false &&
-    has_fresh_control_telemetry(telemetry, false))
+  if (!has_fresh_control_telemetry(telemetry, false) || !telemetry.offboard ||
+    !telemetry.armed || telemetry.failsafe)
   {
-    stream_requested_ = false;
-    stream_mode_established_ = false;
+    revoke_stream();
   }
+}
+
+bool VehicleControlNode::is_stopping() const
+{
+  return worker_stopping_.load() || !rclcpp::ok();
 }
 
 void VehicleControlNode::enqueue(std::function<void()> job)
@@ -871,7 +1023,7 @@ void VehicleControlNode::execute_takeoff(const std::shared_ptr<TakeoffHandle> & 
   std::shared_ptr<Takeoff::Result> result = std::make_shared<Takeoff::Result>();
   const std::shared_ptr<const Takeoff::Goal> goal = goal_handle->get_goal();
   const std::function<bool()> is_cancelled =
-    [goal_handle]() {return goal_handle->is_canceling() || !rclcpp::ok();};
+    [this, goal_handle]() {return goal_handle->is_canceling() || is_stopping();};
   const std::chrono::steady_clock::time_point goal_deadline = deadline_after(takeoff_timeout_sec_);
   std::string failure_message;
   Position start_position{};
@@ -1011,7 +1163,7 @@ void VehicleControlNode::execute_navigation(const std::shared_ptr<NavigateHandle
     goal->look_at_position.x, goal->look_at_position.y, goal->look_at_position.z};
   const std::chrono::steady_clock::time_point deadline = deadline_after(timeout);
   const std::function<bool()> is_cancelled =
-    [goal_handle]() {return goal_handle->is_canceling() || !rclcpp::ok();};
+    [this, goal_handle]() {return goal_handle->is_canceling() || is_stopping();};
   std::chrono::steady_clock::time_point last_feedback = std::chrono::steady_clock::now();
   std::chrono::steady_clock::time_point yaw_settled_since{};
   std::string failure_message;
@@ -1177,7 +1329,7 @@ void VehicleControlNode::execute_follow_trajectory(
   const std::chrono::steady_clock::time_point started_at = std::chrono::steady_clock::now();
   const std::chrono::steady_clock::time_point deadline = deadline_after(timeout_sec);
   const std::function<bool()> is_cancelled =
-    [goal_handle]() {return goal_handle->is_canceling() || !rclcpp::ok();};
+    [this, goal_handle]() {return goal_handle->is_canceling() || is_stopping();};
   std::chrono::steady_clock::time_point last_feedback = started_at;
   std::chrono::steady_clock::time_point stable_since{};
   std::string failure_message;
@@ -1352,8 +1504,8 @@ void VehicleControlNode::execute_land(const std::shared_ptr<LandHandle> & goal_h
     transition_timeout_sec_ * 6.0 : static_cast<double>(goal->timeout_sec);
   const std::chrono::steady_clock::time_point deadline = deadline_after(timeout);
   const std::function<bool()> is_cancelled =
-    [goal_handle]() {return goal_handle->is_canceling() || !rclcpp::ok();};
-  const std::function<bool()> is_shutdown = []() {return !rclcpp::ok();};
+    [this, goal_handle]() {return goal_handle->is_canceling() || is_stopping();};
+  const std::function<bool()> is_shutdown = [this]() {return is_stopping();};
   std::string failure_message;
   RCLCPP_INFO(get_logger(), "Starting landing action (timeout=%.1f s)", timeout);
 
@@ -1482,7 +1634,7 @@ void VehicleControlNode::execute_land(const std::shared_ptr<LandHandle> & goal_h
 
 bool VehicleControlNode::restore_offboard_after_orbit(std::string & failure_message)
 {
-  const std::function<bool()> is_shutdown = []() {return !rclcpp::ok();};
+  const std::function<bool()> is_shutdown = [this]() {return is_stopping();};
   VehicleTelemetry telemetry = px4_adapter_->telemetry();
   if (!has_fresh_control_telemetry(telemetry, false) || !telemetry.armed || telemetry.landed) {
     failure_message = "cannot restore Offboard hold because PX4 telemetry is stale or vehicle is not airborne";
@@ -1501,6 +1653,7 @@ bool VehicleControlNode::restore_offboard_after_orbit(std::string & failure_mess
   {
     std::lock_guard<std::mutex> lock(control_mutex_);
     target_position_ = hold_position;
+    stream_source_epoch_ = telemetry.source_epoch;
     stream_requested_ = true;
     stream_mode_established_ = telemetry.offboard;
   }
@@ -1582,7 +1735,7 @@ void VehicleControlNode::execute_orbit(const std::shared_ptr<OrbitHandle> & goal
     orbit_altitude_tolerance_m);
   const std::chrono::steady_clock::time_point goal_deadline = deadline_after(timeout_sec);
   const std::function<bool()> is_cancelled =
-    [goal_handle]() {return goal_handle->is_canceling() || !rclcpp::ok();};
+    [this, goal_handle]() {return goal_handle->is_canceling() || is_stopping();};
   std::string failure_message;
   bool recovery_attempted = false;
   bool recovery_confirmed = false;
