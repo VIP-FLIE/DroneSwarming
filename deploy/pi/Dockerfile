@@ -1,4 +1,6 @@
-FROM ubuntu:24.04@sha256:261d8cb462e9e7dba34577fd5e443220b1d9cc650157958bbab4523a5c5124e2 AS runtime-deps
+FROM ubuntu:24.04@sha256:261d8cb462e9e7dba34577fd5e443220b1d9cc650157958bbab4523a5c5124e2 AS ubuntu-base
+
+FROM ubuntu-base AS runtime-deps
 
 ENV ROS_DISTRO=jazzy LANG=C.UTF-8 LC_ALL=C.UTF-8
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -31,7 +33,7 @@ install -d /usr/share/drone-swarming/build
 dpkg-query -W -f='${binary:Package}\t${Version}\n' > /usr/share/drone-swarming/build/runtime-packages.tsv
 BASH
 
-FROM runtime-deps AS builder
+FROM runtime-deps AS px4-builder
 
 ENV CC=gcc CXX=g++ CMAKE_BUILD_PARALLEL_LEVEL=2
 RUN <<'BASH'
@@ -61,6 +63,8 @@ source /opt/ros/jazzy/setup.bash
 colcon build --executor sequential --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
 BASH
 
+FROM px4-builder AS builder
+
 WORKDIR /opt/drone/app
 COPY src/ src/
 RUN <<'BASH'
@@ -71,16 +75,44 @@ colcon build --packages-up-to drone_bringup --executor sequential \
     --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DDRONE_LOG_MIN_SEVERITY=DEBUG
 BASH
 
-FROM runtime-deps AS runtime
+FROM runtime-deps AS ros-runtime-files
+
+COPY deploy/pi/stage_ros_runtime.py deploy/pi/ros-runtime-packages.tsv /tmp/
+RUN python3 /tmp/stage_ros_runtime.py
+
+FROM ubuntu-base AS native-runtime
+
+ENV ROS_DISTRO=jazzy LANG=C.UTF-8 LC_ALL=C.UTF-8
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+RUN --mount=type=bind,source=deploy/pi/ubuntu-runtime-packages.tsv,target=/tmp/runtime-lock.tsv <<'BASH'
+set -Eeuo pipefail
+export DEBIAN_FRONTEND=noninteractive
+mapfile -t runtime_packages < <(awk '{ print $1 "=" $2 }' /tmp/runtime-lock.tsv)
+test "${#runtime_packages[@]}" -gt 0
+apt-get update -o APT::Update::Error-Mode=any
+apt-get install -y --no-install-recommends "${runtime_packages[@]}"
+rm -rf /var/lib/apt/lists/*
+install -d /usr/share/drone-swarming/build
+dpkg-query -W -f='${binary:Package}\t${Version}\n' > /usr/share/drone-swarming/build/runtime-packages.tsv
+BASH
+
+FROM native-runtime AS runtime
 
 ARG APP_REVISION
 LABEL org.opencontainers.image.revision="${APP_REVISION}" \
     org.opencontainers.image.base.name="docker.io/library/ubuntu:24.04" \
     org.opencontainers.image.base.digest="sha256:0441d7a15b4d567b3e581c598cea45bd2f38cb2834c3b706550c8bebf075064f"
 
+COPY --from=ros-runtime-files /staged/ /
 COPY --from=builder /opt/drone/px4/install/ /opt/drone/px4/install/
 COPY --from=builder /opt/drone/app/install/ /opt/drone/app/install/
-COPY --from=builder /usr/share/drone-swarming/build/ /usr/share/drone-swarming/build/
+COPY --from=builder /usr/share/drone-swarming/build/builder-packages.tsv \
+    /usr/share/drone-swarming/build/compiler.txt \
+    /usr/share/drone-swarming/build/px4-msgs.tsv /usr/share/drone-swarming/build/
+COPY --from=runtime-deps /usr/share/drone-swarming/build/runtime-packages.tsv \
+    /usr/share/drone-swarming/build/source-packages.tsv
+COPY deploy/pi/ubuntu-runtime-packages.tsv /usr/share/drone-swarming/build/
 COPY --chmod=0755 deploy/pi/entrypoint /usr/local/bin/drone-pi-entrypoint
 
 RUN groupadd --gid 10001 drone \

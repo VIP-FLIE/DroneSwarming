@@ -1,6 +1,6 @@
 # Raspberry Pi runtime image
 
-`deploy/pi/Dockerfile` builds one ROS 2 Jazzy application instance for 64-bit Ubuntu 24.04 on Raspberry Pi. The entrypoint runs the planner, executor and vehicle control under one namespace as UID 10001. It passes `enable_flight_commands:=false` and submits no mission. The XRCE-DDS agent and PX4 run outside the image.
+`deploy/pi/Dockerfile` builds one ROS 2 Jazzy application instance for 64-bit Ubuntu 24.04 on Raspberry Pi. The entrypoint runs the planner, executor and vehicle control under one namespace as UID 10001. It passes `enable_flight_commands:=false` and submits no mission. It relays container SIGTERM as SIGINT to the Jazzy launcher and waits for its exit. SIGINT triggers the launcher’s child shutdown. The XRCE-DDS agent and PX4 run outside the image.
 
 ## Build
 
@@ -19,10 +19,12 @@ docker buildx build --platform linux/arm64 --load \
 | Ubuntu arm64 manifest | `sha256:0441d7a15b4d567b3e581c598cea45bd2f38cb2834c3b706550c8bebf075064f` |
 | Noble ROS apt source | `ros2-apt-source` 1.3.0, SHA-256 `f31d84adf5054c7d60ded0e82c0f776a77ea33af53d08f40b9ad7c94cca55296` |
 | PX4 ROS interfaces | v1.17.0, Git `86d8239e962f6939e05c3737784f60c02fa884db` |
-| Compiler and builder and runtime packages | `/usr/share/drone-swarming/build/` in the finished image |
+| Compiler and package manifests | `/usr/share/drone-swarming/build/` in the finished image |
 | Application commit | OCI label `org.opencontainers.image.revision` from `APP_REVISION` |
 
-The builder compiles the PX4 interfaces first, then the application dependency closure through `drone_bringup`. Both colcon builds are sequential Release builds with `BUILD_TESTING=OFF` and copied installs. The runtime contains the installed Jazzy dependencies, the two colcon overlays and build metadata.
+The builder compiles the PX4 interfaces first, then the application dependency closure through `drone_bringup`. Both colcon builds are sequential Release builds with `BUILD_TESTING=OFF` and copied installs.
+
+The runtime uses a fresh copy of the pinned Ubuntu image. `ubuntu-runtime-packages.tsv` pins its direct OS runtime packages. `ros-runtime-packages.tsv` fixes the resolved versions that supply the Jazzy launch and middleware files. The build copies the selected ROS shared libraries, launch commands, Python modules and resources into the final image with their original paths. `ros-files.sha256` records those files. The two colcon overlays supply the application and PX4 message types.
 
 ## Check passive startup
 
@@ -37,7 +39,7 @@ Extract build metadata without starting ROS.
 ```bash
 docker run --rm --network none --platform linux/arm64 \
   --entrypoint cat drone-swarming-pi:local \
-  /usr/share/drone-swarming/build/{runtime-packages.tsv,builder-packages.tsv,compiler.txt,px4-msgs.tsv}
+  /usr/share/drone-swarming/build/{compiler.txt,px4-msgs.tsv,source-packages.tsv,builder-packages.tsv,runtime-packages.tsv,ros-runtime-packages.tsv,ros-files.sha256}
 ```
 
 ## Startup configuration

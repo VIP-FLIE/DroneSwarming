@@ -10,3 +10,5 @@ src/**/.ruff_cache
 !deploy/
 !deploy/pi/
 !deploy/pi/entrypoint
+!deploy/pi/stage_ros_runtime.py
+!deploy/pi/*-runtime-packages.tsv

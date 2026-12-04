@@ -8,9 +8,38 @@ source /opt/drone/px4/install/local_setup.bash
 # shellcheck disable=SC1091
 source /opt/drone/app/install/local_setup.bash
 
-exec ros2 launch drone_bringup single_vehicle.launch.py \
-    "namespace:=${DRONE_NAMESPACE:-/uav_1}" \
-    "vehicle_id:=${DRONE_VEHICLE_ID:-uav_1}" \
-    "px4_topic_prefix:=${DRONE_PX4_TOPIC_PREFIX:-/fmu}" \
-    "px4_system_id:=${DRONE_PX4_SYSTEM_ID:-1}" \
-    enable_flight_commands:=false
+launch_pid=
+shutdown_requested=false
+wait_interrupted=false
+
+# Jazzy launch shuts down its child nodes through SIGINT.
+shutdown_launcher() {
+    shutdown_requested=true
+    wait_interrupted=true
+    if [[ -n "$launch_pid" ]]; then
+        kill -INT "$launch_pid" 2>/dev/null || true
+    fi
+}
+trap shutdown_launcher TERM INT
+
+(
+    exec env --default-signal=INT,TERM ros2 launch drone_bringup single_vehicle.launch.py \
+        "namespace:=${DRONE_NAMESPACE:-/uav_1}" \
+        "vehicle_id:=${DRONE_VEHICLE_ID:-uav_1}" \
+        "px4_topic_prefix:=${DRONE_PX4_TOPIC_PREFIX:-/fmu}" \
+        "px4_system_id:=${DRONE_PX4_SYSTEM_ID:-1}" \
+        enable_flight_commands:=false
+) &
+launch_pid=$!
+if [[ "$shutdown_requested" == true ]]; then
+    shutdown_launcher
+fi
+
+while true; do
+    wait_interrupted=false
+    wait "$launch_pid" && exit 0
+    launch_status=$?
+    if [[ "$wait_interrupted" == false ]]; then
+        exit "$launch_status"
+    fi
+done

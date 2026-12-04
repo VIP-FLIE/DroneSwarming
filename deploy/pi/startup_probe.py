@@ -18,7 +18,11 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from swarm_interfaces.msg import VehicleState
 
 METADATA = Path('/usr/share/drone-swarming/build')
-OVERLAYS = (Path('/opt/drone/px4/install'), Path('/opt/drone/app/install'))
+RUNTIME_PREFIXES = (
+    Path('/opt/ros/jazzy'),
+    Path('/opt/drone/px4/install'),
+    Path('/opt/drone/app/install'),
+)
 APPLICATION_NODES = {'mission_execution', 'mission_planner', 'vehicle_control'}
 APPLICATION_PACKAGES = APPLICATION_NODES | {
     'drone_bringup',
@@ -53,8 +57,12 @@ def audit_install() -> None:
     )
     if installed_packages != (METADATA / 'runtime-packages.tsv').read_text():
         raise RuntimeError('Installed packages differ from the image runtime manifest')
-    if FORBIDDEN_PACKAGE.search(installed_packages):
+    if FORBIDDEN_PACKAGE.search(installed_packages) or 'python3-pytest\t' in installed_packages:
         raise RuntimeError('Excluded packages occur in the runtime manifest')
+    subprocess.run(
+        ['sha256sum', '--check', '--status', str(METADATA / 'ros-files.sha256')],
+        check=True,
+    )
     excluded_tools = [name for name in FORBIDDEN_EXECUTABLES if shutil.which(name)]
     if excluded_tools:
         raise RuntimeError(f'Excluded tools are installed: {excluded_tools}')
@@ -65,8 +73,10 @@ def audit_install() -> None:
         raise RuntimeError(f'Unexpected ROS overlay packages. Missing packages: {missing_packages}')
 
     checked_files = 0
-    for overlay in OVERLAYS:
-        for path in overlay.rglob('*'):
+    for prefix in RUNTIME_PREFIXES:
+        for path in prefix.rglob('*'):
+            if FORBIDDEN_PACKAGE.search(path.name):
+                raise RuntimeError(f'Excluded file in the runtime image: {path}')
             if path.is_symlink() or not path.is_file():
                 continue
             with path.open('rb') as candidate:
@@ -77,8 +87,8 @@ def audit_install() -> None:
                 raise RuntimeError(f'Unexpected libraries for {path}\n{library_resolution}')
             checked_files += 1
     if not checked_files:
-        raise RuntimeError('No application ELF files were inspected')
-    print(f'Inspected {checked_files} application ELF files and the installed package manifest')
+        raise RuntimeError('No runtime ELF files were inspected')
+    print(f'Verified {checked_files} runtime ELF files and the package and file manifests')
 
 
 def require_parameters(
