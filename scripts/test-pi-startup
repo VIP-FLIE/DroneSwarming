@@ -29,11 +29,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-timeout 60s docker exec -i "$container_id" bash -Eeo pipefail -c '
+# The audit invokes the arm64 dynamic loader for every runtime ELF under emulation.
+timeout 300s docker exec -i "$container_id" bash -Eeo pipefail -c '
     source /opt/ros/jazzy/setup.bash
     source /opt/drone/px4/install/local_setup.bash
     source /opt/drone/app/install/local_setup.bash
-    exec python3 -
+    exec python3 -u -
 ' < "$repository_root/deploy/pi/startup_probe.py"
 docker stop --time 15 "$container_id" >/dev/null
 exit_code="$(docker inspect --format '{{.State.ExitCode}}' "$container_id")"
