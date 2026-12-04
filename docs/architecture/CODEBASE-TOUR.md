@@ -45,7 +45,7 @@ The [current system graph](current-system.dot) shows the application and simulat
 | Bringup | Starts application nodes and assigns parameters and ROS namespace | [single_vehicle.launch.py, lines 10-130](../../src/drone_bringup/launch/single_vehicle.launch.py#L10) |
 | Application contracts | Defines messages and long-running action request/result/feedback types | [swarm_interfaces CMakeLists, lines 9-22](../../src/swarm_interfaces/CMakeLists.txt#L9) |
 | Mission authority | Admits intent, checks state, serializes requests, preempts for landing, and preserves one mission origin | [mission_execution_node.cpp](../../src/mission_execution/src/mission_execution_node.cpp) |
-| JSON planner | Validates fleet assignments and expands relative or GPS path geometry | [compiler](../../src/mission_planner/mission_planner/compiler.py), [schema](../../src/mission_planner/README.md) |
+| JSON planner | Validates typed geographic routes for one configured assignment | [compiler](../../src/mission_planner/mission_planner/compiler.py), [schema](../../src/mission_planner/README.md) |
 | Vehicle behavior | Validates goals, streams setpoints, checks PX4 telemetry, and reports action results | [vehicle_control_node.cpp, lines 127-198](../../src/vehicle_control/src/vehicle_control_node.cpp#L127) |
 | PX4 adapter | Owns PX4-specific topics, messages, acknowledgments, and frame conversion | [px4_adapter.cpp, lines 38-169](../../src/vehicle_control/src/px4_adapter.cpp#L38) |
 | Autopilot | Executes PX4 flight modes and low-level control | PX4 v1.17 [ROS 2 Offboard control](https://docs.px4.io/v1.17/en/ros2/offboard_control) |
@@ -60,11 +60,11 @@ A ROS 2 node is a named participant in the ROS graph. Here, vehicle_control and 
 | Topic | A stream of messages for ongoing state | vehicle_control publishes VehicleState every 100 ms; mission_execution subscribes to it |
 | Message | A typed data record sent on a topic or embedded in an action | VehicleState includes position, velocity, validity flags, armed/offboard/landed state, and battery |
 | Action | A request that may take time and provides feedback, a terminal result, and cancellation | ExecuteWaypointMission and NavigateTo are defined as .action files |
-| Service | A bounded request and response | PlanFlight translates JSON using a supplied start snapshot and vehicle ID |
+| Service | A bounded request and response | PlanFlight validates GeoJSON using a supplied start snapshot and vehicle ID |
 | Parameter | A value supplied when the node starts | enable_flight_commands, px4_topic_prefix, telemetry_timeout_sec, and setpoint_rate_hz |
 | Executor callback | A ROS-managed function invoked for a subscription, timer, or action event | PX4 telemetry subscription callbacks update adapter state |
 
-The package builds .msg, .action, and .srv source files into generated ROS interfaces. The planner validates JSON content carried inside ExecuteFlightPlan and PlanFlight; execution uses the generated typed instructions. The action separator lines divide goal fields, result fields, and feedback fields. For example, [NavigateTo.action, lines 1-20](../../src/swarm_interfaces/action/NavigateTo.action#L1) defines an absolute local_enu destination as the goal, final success and error fields as the result, and distance-to-target as feedback.
+The package builds .msg, .action, and .srv source files into generated ROS interfaces. The planner validates JSON content carried inside ExecuteFlightPlan and PlanFlight; execution uses the generated typed instructions. The action separator lines divide goal fields, result fields, and feedback fields. For example, [NavigateTo.action, lines 1-20](../../src/swarm_interfaces/action/NavigateTo.action#L1) defines either an absolute local ENU destination or a fixed geographic target and reports measured arrival.
 
 Actions fit takeoff, navigation, landing, trajectory following, orbiting, and mission execution because those operations can last seconds or minutes. A topic carries the changing vehicle state; an action tracks one requested operation. The application exposes both endpoints in the [VehicleState and action definitions](../../src/swarm_interfaces/msg/VehicleState.msg#L1).
 
@@ -241,7 +241,7 @@ Land sends PX4's NAV_LAND command and waits for land-detected telemetry. After P
 | swarm_interfaces | Application ROS messages and actions | [messages](../../src/swarm_interfaces/msg), [actions](../../src/swarm_interfaces/action), [package build](../../src/swarm_interfaces/CMakeLists.txt#L9) |
 | vehicle_control | PX4 adapter, telemetry, coordinate conversion, setpoint stream, and flight actions | [node](../../src/vehicle_control/src/vehicle_control_node.cpp#L127), [adapter](../../src/vehicle_control/src/px4_adapter.cpp#L38), [package guide](../../src/vehicle_control/README.md) |
 | mission_execution | Sole command authority, public actions, state admission, landing preemption, and mission sequencing | [node](../../src/mission_execution/src/mission_execution_node.cpp), [package guide](../../src/mission_execution/README.md) |
-| mission_planner | JSON validation, fleet assignment selection, geometry expansion, and geographic projection | [package guide](../../src/mission_planner/README.md), [compiler](../../src/mission_planner/mission_planner/compiler.py) |
+| mission_planner | GeoJSON validation, solo assignment checks, and offline legacy conversion | [package guide](../../src/mission_planner/README.md), [compiler](../../src/mission_planner/mission_planner/compiler.py) |
 | drone_bringup | Application launch and ROS parameters | [launch file](../../src/drone_bringup/launch/single_vehicle.launch.py#L10), [package guide](../../src/drone_bringup/README.md) |
 | flight_test | SITL action client, state recorder, and outcome metrics | [runner](../../src/flight_test/flight_test/runner.py#L114), [test cases and artifacts](../../src/flight_test/README.md) |
 | swarm_coordination | Empty scaffold for future coordination behavior | [package README](../../src/swarm_coordination/README.md) |
