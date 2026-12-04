@@ -46,7 +46,7 @@ export LIBGL_ALWAYS_SOFTWARE=1 QT_QPA_PLATFORM=offscreen
 export PX4_GZ_WORLD=vip_windy PX4_SIM_MODEL=gz_x500 PX4_GZ_STANDALONE=1 PX4_PARAM_SDLOG_MODE=2
 export PX4_GZ_MODELS="$repository_root/worlds/models/px4-vip-x500"
 export PX4_GZ_MODEL_POSE=-12.324384,-2.3414997,0.16
-export GZ_SIM_RESOURCE_PATH="$repository_root/worlds:$PX4_GZ_MODELS:$px4_root/Tools/simulation/gz/models"
+export GZ_SIM_RESOURCE_PATH="$repository_root/worlds:$repository_root/worlds/models:$PX4_GZ_MODELS:$px4_root/Tools/simulation/gz/models"
 export GZ_SIM_SYSTEM_PLUGIN_PATH="$px4_build/src/modules/simulation/gz_plugins"
 export GZ_SIM_SERVER_CONFIG_PATH="$repository_root/px4/server.config"
 env | sort | awk '/^(DRONE_TEST_|GZ_|HEADLESS=|LIBGL_|PX4_|QT_|RMW_|ROS_)/' > /artifacts/sitl-env.txt

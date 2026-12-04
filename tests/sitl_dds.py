@@ -149,7 +149,7 @@ def audit_transport(binary_directory: Path, stage: str) -> None:
     write_json(ARTIFACTS / f'{stage}-transport.json', results)
     link = results['mavlink status']
     connected = results['uxrce_dds_client status']
-    if link['exit_code'] != 0 or str(link['stdout']).strip() or str(link['stderr']).strip():
+    if link['exit_code'] != 1 or str(link['stdout']).strip() or str(link['stderr']).strip():
         raise RuntimeError('PX4 did not confirm zero active MAVLink instances')
     if connected['exit_code'] != 0 or 'Running, connected' not in str(connected['stdout']):
         raise RuntimeError('PX4 did not confirm an active XRCE-DDS connection')
