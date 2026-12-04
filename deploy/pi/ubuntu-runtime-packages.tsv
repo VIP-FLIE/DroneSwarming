@@ -1,0 +1,16 @@
+libfmt9	9.1.0+ds1-2
+liblttng-ust1t64	2.13.7-1.1ubuntu2
+libpython3.12t64	3.12.3-1ubuntu0.18
+libspdlog1.12	1:1.12.0+ds-2build1
+libssl3t64	3.0.13-0ubuntu3.18
+libtinyxml2-10	10.0.0+dfsg-2
+libyaml-0-2	0.2.5-1build1
+python3	3.12.3-0ubuntu2.1
+python3-argcomplete	3.1.4-1ubuntu0.1
+python3-importlib-metadata	4.12.0-1
+python3-lark	1.1.9-1
+python3-numpy	1:1.26.4+ds-6ubuntu1
+python3-packaging	24.0-1
+python3-pkg-resources	68.1.2-2ubuntu1.2
+python3-psutil	5.9.8-2build2
+python3-yaml	6.0.1-2build2
