@@ -1,0 +1,8 @@
+#pragma once
+
+#include <string_view>
+
+namespace swarm_geometry::solo_site
+{
+@profile_fields@
+}  // namespace swarm_geometry::solo_site

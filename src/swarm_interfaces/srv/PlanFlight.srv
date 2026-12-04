@@ -3,6 +3,8 @@ string plan_json
 string vehicle_id
 # One fresh snapshot captured by mission execution before planning.
 swarm_interfaces/VehicleState starting_state
+# Empty selects the launch-configured profile for geographic plans.
+string site_profile
 ---
 bool success
 string message
@@ -16,3 +18,20 @@ float32 orbit_radius_m
 float32 orbit_tangential_speed_mps
 float32 orbit_revolutions
 float32 orbit_timeout_sec
+uint8 OK=0
+uint8 INVALID_DOCUMENT=1
+uint8 MULTI_VEHICLE_UNSUPPORTED=2
+uint8 WRONG_VEHICLE=3
+uint8 PROFILE_MISMATCH=4
+uint8 START_UNAVAILABLE=5
+uint8 OUTSIDE_VOLUME=6
+uint8 INFEASIBLE_TIMING=7
+uint8 INVALID_ROUTE=8
+uint8 validation_code
+string mission_id
+string vehicle_id
+string site_profile
+# SHA-256 of the exact UTF-8 input bytes as lowercase hexadecimal.
+string plan_sha256
+float64 mission_timeout_sec
+swarm_interfaces/GeographicStep[] steps

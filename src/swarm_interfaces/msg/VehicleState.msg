@@ -21,3 +21,12 @@ bool global_reference_valid
 float64 reference_latitude_deg
 float64 reference_longitude_deg
 float64 reference_altitude_amsl_m
+# Stable application identity. Empty is reserved for legacy publishers.
+string vehicle_id
+# Nonzero source epoch and advancing position sample time from the controller in microseconds.
+# Source time is compared only within an epoch and is independent of the ROS header time.
+uint64 source_epoch
+uint64 source_sample_time_usec
+# True only while current geography and its local reference are fresh and coherent.
+bool global_position_valid
+swarm_interfaces/GeographicPosition global_position

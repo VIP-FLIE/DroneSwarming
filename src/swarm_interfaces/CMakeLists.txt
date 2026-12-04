@@ -7,6 +7,8 @@ find_package(geometry_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 
 rosidl_generate_interfaces(${PROJECT_NAME}
+  "msg/GeographicPosition.msg"
+  "msg/GeographicStep.msg"
   "msg/VehicleState.msg"
   "msg/TrajectoryPoint.msg"
   "msg/SearchRegion.msg"
@@ -15,6 +17,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "action/Takeoff.action"
   "action/NavigateTo.action"
   "action/Land.action"
+  "action/HoldGeographic.action"
   "action/OrbitPoint.action"
   "action/ExecuteWaypointMission.action"
   "action/FollowTrajectory.action"
