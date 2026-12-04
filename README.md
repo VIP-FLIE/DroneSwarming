@@ -102,7 +102,7 @@ export DRONE_RUN_ID="$(./scripts/new-run)"
 printf 'export DRONE_RUN_ID=%q\n' "$DRONE_RUN_ID"
 ```
 
-Run `./scripts/xrce-agent`, `./scripts/px4-sitl`, and `./scripts/sim-shell` with the same exported value. Remove a run directory manually to reclaim host disk space.
+Use the same exported value in each simulator and ROS CLI shell. Remove a run directory manually to reclaim host disk space.
 
 `ros2 launch drone_bringup single_vehicle.launch.py` defaults to runtime log threshold `info`. Use `log_level:=debug` to enable runtime debug messages when the build includes them. Set `DRONE_LOG_MIN_SEVERITY` in `.env` and rebuild the image with `./scripts/sim build simulation` to change the compile-time minimum. Valid values are `DEBUG`, `INFO`, `WARN`, `ERROR`, `FATAL`, and `NONE`.
 
@@ -115,6 +115,8 @@ The v1.17 Offboard topic and timestamp behavior follows the [PX4 v1.17 ROS 2 Off
 ## Project guides
 
 - [GPS solo rebuild and agent handoffs](docs/implementation/GPS-SWARM-REBUILD.md)
+- [Solo rebuild integration and qualification record](docs/implementation/GPS-SOLO-INTEGRATION.md)
+- [Raspberry Pi runtime image](docs/setup/PI-DOCKER-DEPLOYMENT.md)
 - [Codebase tour: ROS 2 and PX4](docs/architecture/CODEBASE-TOUR.md)
 - [Native Raspberry Pi setup](docs/setup/HITL-PI-SETUP.md)
 - [Architecture diagrams](docs/architecture/README.md)
