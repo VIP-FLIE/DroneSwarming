@@ -4,14 +4,17 @@ The planner validates a solo GeoJSON route and returns typed geographic steps to
 
 ## Submit a solo mission
 
-Build and source the workspace. Launch one application instance in the commissioned [DDS-only simulation](../../docs/implementation/GPS-SWARM-QUALIFICATION.md) and wait for flight readiness.
+Build and source the workspace. Use `ros2 run mission_planner submit_flight_plan --help` for the file-client arguments. The filename is positional. Set `--namespace` to the namespace used in `single_vehicle.launch.py`. The configured `vehicle_id` must match the file's one assignment, independently of the namespace. [Complete Docker and command walkthrough](../../docs/usage/SOLO-GPS.md)
+
+After flight readiness in a commissioned simulation, use the following form.
 
 ```bash
-ros2 run mission_planner submit_flight_plan \
-  /workspace/tests/fixtures/gps_mission/solo.geojson --namespace /uav_1
+plan=/workspace/tests/fixtures/gps_mission/solo.geojson
+app_ns=/uav_1
+ros2 run mission_planner submit_flight_plan "$plan" --namespace "$app_ns"
 ```
 
-The client reads at most 65,536 UTF-8 bytes and sends the exact contents to `mission_execution/execute_flight_plan`. The namespace addresses the executor. The configured vehicle ID must match the single assigned ID in the document. The CLI prints run and step identity, confirmed progress, outcome, validation, and recovery codes. Ctrl-C requests cancellation and waits for the terminal mission result.
+The client reads at most 65,536 UTF-8 bytes and sends the exact file contents to `mission_execution/execute_flight_plan`. The result includes run and step identity and confirmed progress. Ctrl-C requests cancellation and waits for the terminal result.
 
 ## GeoJSON validation
 
@@ -61,6 +64,24 @@ ros2 run mission_planner convert_flight_plan legacy.json \
 | Version 2 `relative_body` | Forward and left in the gravity-level start frame. The converter rotates these by the start heading. | `start_position`, its positive `sample_time_usec`, and a `heading` object. |
 | Version 2 `shared_enu` | East, north and route height relative to the document's `origin`. | `start_position` for takeoff. |
 | Version 2 `wgs84` | Latitude first. `altitude_amsl_m` supplies one path altitude. | `start_position` for takeoff. |
+
+### Work through a relative ENU conversion
+
+In the sourced Docker shell, create a small legacy route and its start context. This example places the first waypoint one meter north of the captured pad, then adds one meter east for the second waypoint. The converter creates a return approach and applies the profile's altitude and timing limits.
+
+```bash
+cat > /tmp/legacy-solo.json <<'JSON'
+{"version":2,"missions":[{"vehicle_ids":["uav_1"],"frame_id":"relative_enu","takeoff_altitude_m":3,"waypoint_acceptance_radius_m":0.5,"path":{"type":"waypoints","points":[[0,1],[1,1]]}}]}
+JSON
+cat > /tmp/solo-origin.json <<'JSON'
+{"vehicle_id":"uav_1","altitude_datum":"vip_windy_sitl_amsl","start_position":{"latitude_deg":47.39795,"longitude_deg":8.546,"altitude_amsl_m":0}}
+JSON
+ros2 run mission_planner convert_flight_plan /tmp/legacy-solo.json \
+  --context /tmp/solo-origin.json --mission-id converted_practice > /tmp/converted-solo.geojson
+ros2 run mission_planner validate_flight_plan /tmp/converted-solo.geojson
+```
+
+The positional filename selects the input, `--context` supplies its datum and start pose, and `--mission-id` sets the output document ID. Choose a new output filename for a new conversion. Inspect the generated takeoff, approach, and landing points before using a converted route.
 
 The heading object carries `frame_id: "local_enu"`, `valid: true`, `yaw_deg` in `[-180, 180]` counterclockwise from east, and `sample_time_usec` from the same clock as the start sample. Its timestamp must be within the site's sample-gap limit of the start timestamp. Only the frozen geographic targets appear in the output.
 

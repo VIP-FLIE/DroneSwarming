@@ -1,5 +1,7 @@
 # Command architecture validation
 
+This historical record describes the pre-rebuild implementation. [Current solo GPS verification](../implementation/GPS-SOLO-INTEGRATION.md)
+
 Validation date: November 9, 2026. Branch: `learn`. Changes remain local.
 
 ## Command contract

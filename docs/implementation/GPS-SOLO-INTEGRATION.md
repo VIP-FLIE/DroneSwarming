@@ -64,3 +64,5 @@ docker buildx build --platform linux/arm64 --load --progress plain \
 ```
 
 Local Pi evidence is in `run-logs/gps-pi-60432ca/`.
+
+The full build was interrupted at the user’s direction. Docker Buildx exited 130 during PX4 interface generation and did not export the application image. The completed arm64 layers, probe images and logs were retained. The full arm64 startup smoke and native Pi startup remain pending. [Agent verification prompt](agents/06-PI-STARTUP-VERIFICATION.md)

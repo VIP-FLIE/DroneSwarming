@@ -22,3 +22,5 @@ git worktree add -b "codex/gps-solo-${lane}" "../DroneSwarming-${lane}" "$contra
 ```
 
 Integrate planner and vehicle control first, then executor, qualification, and Pi packaging. The planner may run with local fixtures, the executor with fake typed children and the adapter with a synthetic PX4 DDS peer. Use the integrated path for single-vehicle flight and the final Pi image smoke. The integration lead checks one combined clean build and records test and image evidence at the merged SHA. Pushes and pull requests require user authorization.
+
+Use the [Pi startup verification prompt](06-PI-STARTUP-VERIFICATION.md) to continue the pending arm64 application-image smoke.

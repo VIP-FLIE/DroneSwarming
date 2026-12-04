@@ -1,106 +1,42 @@
 # Linux setup
 
-The primary workflow targets Ubuntu 24.04. ROS 2 Jazzy, PX4 SITL, Gazebo Harmonic, the XRCE-DDS Agent, and `px4_msgs` run inside the project container. QGroundControl runs on the host.
-
-The native companion-computer workflow targets 64-bit Raspberry Pi systems running Ubuntu 24.04. Follow [HITL-PI-SETUP.md](HITL-PI-SETUP.md) to install the pinned ROS 2 and PX4 message toolchain without Docker.
-
-## Requirements
-
-- Ubuntu 24.04 desktop
-- Docker Engine and the Docker Compose plugin
-- The `script` command from `util-linux` for host terminal transcripts
-- NVIDIA Container Toolkit configured for Docker
-- QGroundControl
-- An X11 desktop session, or a Wayland session with XWayland enabled
-
-The simulation container uses the host NVIDIA GPU for Gazebo rendering. Install the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html), then configure Docker and restart its daemon:
-
-```bash
-sudo nvidia-ctk runtime configure --runtime=docker
-sudo systemctl restart docker
-```
-
-The NVIDIA display driver remains installed on the host; ROS 2, PX4, Gazebo, and the XRCE-DDS Agent run in the container.
-
-Install Docker Engine with the [Ubuntu instructions](https://docs.docker.com/engine/install/ubuntu/). The host does not need ROS 2 or PX4.
-
-Install `util-linux` if the `script` command is missing:
-
-```bash
-sudo apt install util-linux
-```
-
-## Install QGroundControl
-
-QGroundControl runs on the Ubuntu host and receives simulated PX4 telemetry over MAVLink UDP port 14550. Download the stable Linux AppImage for your architecture from the [official QGroundControl installation guide](https://docs.qgroundcontrol.com/Stable_V5.1/en/qgc-user-guide/getting_started/download_and_install.html).
-
-Install the AppImage runtime dependencies listed by QGroundControl:
-
-```bash
-sudo apt install libfuse2 libxcb-xinerama0 libxkbcommon-x11-0 libxcb-cursor0
-```
-
-Save the downloaded file as `~/Downloads/QGroundControl.AppImage`, then make it executable and run it:
-
-```bash
-chmod +x ~/Downloads/QGroundControl.AppImage
-~/Downloads/QGroundControl.AppImage
-```
-
-For USB or serial telemetry on a physical vehicle, follow the guide's additional serial-port and ModemManager instructions.
-
-## Enable Gazebo display access
-
-Gazebo Harmonic uses Qt's `xcb` backend to display its GUI. On Wayland, the GUI connects through XWayland. This uses the same container setup on Wayland and X11 sessions. Gazebo documents `xcb` as the workaround for Wayland GUI issues ([Gazebo Harmonic troubleshooting](https://gazebosim.org/docs/harmonic/troubleshooting/#wayland-issues)).
-
-The container runs as root. `scripts/sim` grants the root user display access before starting the container and revokes it after `stop` or `down`. It queries the X access list after each change to confirm the `SI:localuser:root` entry. If X access control is disabled, the script reports that display access remains open to all clients. Use `scripts/sim` for container lifecycle commands. Direct Docker or Docker Compose stop and removal commands bypass the display access cleanup.
-
-The script uses `xhost` from Ubuntu's `x11-xserver-utils` package. Install the package if `xhost` is missing:
-
-```bash
-sudo apt install x11-xserver-utils
-```
+The development environment targets Ubuntu 24.04 with Docker Engine and the Docker Compose plugin. The image contains ROS 2 Jazzy, PX4 SITL and matching `px4_msgs` v1.17.0, Gazebo Harmonic, and Micro XRCE-DDS Agent v2.4.3. Install Docker Engine and Compose on the host. [Docker Ubuntu installation guide](https://docs.docker.com/engine/install/ubuntu/)
 
 ## Build the image
 
-The shell and process wrappers start the simulation service and build its image when the image is missing. They do not rebuild an existing image automatically. To rebuild after Dockerfile or container dependency changes, run this from the repository root:
+Run commands from the repository root. Build the `development` service to create the project image using the pins in `.env`. Both Compose services use that same image.
 
 ```bash
-./scripts/sim up --build -d simulation
+docker compose build development
 ```
 
-### Optional useful flags
+Use `docker compose up -d development` to start a persistent shell service. `up` creates or starts the named service, and `-d` returns control to the host terminal. The `development` service mounts the checkout at `/workspace` and keeps build, install, and log directories in Compose volumes. Use `docker compose exec development bash` to open another shell in that service. Replace `bash` with a command to execute one program there. [Build and launch the passive app](../usage/SOLO-GPS.md#start-docker-and-inspect-a-passive-app)
 
-- `--progress=plain` prints full build output, including Dockerfile command traces. Example: `./scripts/sim --progress=plain up --build -d simulation`.
+Run `docker compose up --build -d development` after changing the Dockerfile or image inputs. For source-only changes, rebuild the overlay in the container with `colcon build --symlink-install` and source `/workspace/install/setup.bash` before restarting the nodes.
 
-The build uses PX4's Ubuntu 24.04, ROS 2 Jazzy, and Gazebo Harmonic toolchain image, pinned by OCI digest. It builds PX4 SITL from the stable `v1.17.0` source tag and uses its `bin/px4` executable directly. It builds `px4_msgs` from the matching `v1.17.0` tag, then builds the repository packages with `colcon`.
+## Select a Linux workflow
 
-The container is named `swarm-sim`.
+| Workflow | Entry point | Host requirements |
+| --- | --- | --- |
+| Development and passive application startup | `docker compose up -d development` | Docker and Compose |
+| Isolated package tests, synthetic DDS, and headless SITL | `./scripts/test-workspace` and `./scripts/test-torture` | Docker and the locally built project image |
+| Interactive desktop Gazebo and tmux panes | `./scripts/tmux-session` or `./scripts/sim up -d simulation` | Linux desktop session, X11 or XWayland, NVIDIA Container Toolkit, and `xhost`. The tmux workflow also uses `tmux` and the util-linux `script` command. |
 
-Docker Compose mounts the host `src/` directory at `/workspace/src`. Edit source files with the host editor. Existing Python modules and launch files are available to new processes without rebuilding the image. Rebuild C++ packages in the container after C++ changes:
+The headless runner creates a disposable container and records the exact test inputs. [Qualification commands](../testing/GPS-SOLO-RUNNER.md)
+
+## Start the desktop container
+
+Configure the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) for Docker. Install the host shell tools with `sudo apt install tmux util-linux x11-xserver-utils`.
 
 ```bash
-colcon build --symlink-install
+./scripts/sim up -d simulation
+./scripts/sim-shell
 ```
 
-## Container lifecycle
+The `simulation` service is named `swarm-sim`. The `sim` wrapper grants root display access for the desktop container. Use it for desktop container lifecycle commands so it can verify the display grant and revoke access after shutdown.
 
-Run these commands from the repository root.
+The form is `./scripts/sim [--progress=plain] ACTION [COMPOSE-OPTIONS-AND-SERVICE]`. For example, `./scripts/sim --progress=plain up --build -d simulation` rebuilds and starts the desktop service with plain build output. `./scripts/sim ps simulation` inspects it, and `./scripts/sim stop simulation` stops it and revokes the display grant.
 
-| Action | Command | Effect |
-|---|---|---|
-| Stop | `./scripts/sim stop` | Stops the container and revokes display access. |
-| Start | `./scripts/sim start` | Starts a stopped container and grants display access. |
-| Restart | `./scripts/sim restart` | Restarts the container and grants display access. |
-| Rebuild | `./scripts/sim up --build -d simulation` | Rebuilds the image and starts the simulation container. Use after Dockerfile or container dependency changes. |
-| Shut down | `./scripts/sim down` | Stops and removes the container, then revokes display access. The image and source files remain. |
+With no arguments, `sim-shell` opens a sourced container shell. With arguments, it runs them in the sourced shell, such as `./scripts/sim-shell ros2 action list -t`. [Desktop session and panes](../development/TMUX.md)
 
-## Start the application and simulation
-
-Start QGroundControl on the host and leave it open. PX4 sends its ground-station link on UDP port 14550, and QGroundControl listens on that port by default when UDP auto-connect is enabled. If no vehicle appears, check QGroundControl's [UDP auto-connect setting](https://docs.qgroundcontrol.com/master/en/qgc-user-guide/settings_view/comm_links.html). After PX4 starts, confirm that QGroundControl shows the simulated vehicle and updating telemetry.
-
-Run `./scripts/tmux-session start` from a host terminal to build the workspace and start the simulation service, XRCE-DDS Agent, and PX4 SITL with Gazebo in the four-pane session. Run `./scripts/tmux-session` to build the workspace and open four sourced container Bash shells for manual startup. Pane 3 accepts ROS 2 CLI and flight-test commands. Each new session builds every workspace package, including `flight_test`. Follow the [tmux simulation session guide](../development/TMUX.md) for pane controls and the [simulation flight procedure](../../README.md#simulation-flight-procedure) for launch and mission commands. The container uses host networking for the PX4 MAVLink connection to QGroundControl.
-
-## Stop a flight
-
-Press Ctrl-C in the launch shell to stop the flight. Use [Container lifecycle](#container-lifecycle) to stop, restart, rebuild, or remove the container.
+The desktop `px4-sitl` wrapper uses the stock PX4 startup profile. Use the isolated runner for DDS-only qualification. [Simulation workflows](../simulation/HOW-IT-WORKS.md)
