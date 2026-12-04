@@ -40,7 +40,7 @@ exec docker run --rm --init --network none --ipc private --pull never \
     --mount "type=bind,src=$artifact_directory,dst=/artifacts" \
     --env "DRONE_TEST_REVISION=$revision" --env "DRONE_TEST_DIRTY=$dirty" \
     --env "DRONE_TEST_IMAGE_ID=$image_id" --env DRONE_TEST_SOURCE_ROOT=/test-workspace/src \
-    --env ROS_DOMAIN_ID=41 --env ROS_LOCALHOST_ONLY=1 --env ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
+    --env ROS_DOMAIN_ID=41 --env ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
     --env ROS_STATIC_PEERS= --env RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
     --env ROS_LOG_DIR=/artifacts/ros --env RCUTILS_COLORIZED_OUTPUT=0 \
     --entrypoint bash "$image_id" -c '

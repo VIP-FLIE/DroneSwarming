@@ -10,6 +10,7 @@ scripts/test-torture --case normal_file_cli --case dual_rejected
 scripts/test-torture --case strict_parser --seed 20261119 --fuzz-count 64
 scripts/test-torture --case strict_parser --seed 42 --fuzz-count 512
 python3 -B tests/test_torture_runner.py
+python3 -B tests/test_sitl_pose.py
 scripts/test-workspace packages
 ```
 
@@ -30,6 +31,7 @@ scripts/test-workspace sitl GPS-11 windy
 ```
 
 The SITL wrapper runs one PX4 v1.17.0 instance, the pinned XRCE-DDS agent, Gazebo and one namespaced application. The generated PX4 startup script omits the two stock MAVLink startup invocations and retains the stock health checks and failsafe parameters. The simulation records PX4 link status, UDP sockets, configured motion-loss parameters, Gazebo pose and world-stat streams, ROS action feedback, DDS commands, PX4 modes, and ULogs.
+The independent recorder selects the `x500_0` model from the Gazebo world pose stream and retains its simulator timestamps.
 
 An active flight case requires a preflight-ready, disarmed and landed vehicle with valid geographic telemetry. The stock Gazebo x500 profile requires a GCS connection with its default `NAV_DLL_ACT=2`. Missing readiness is an infrastructure error. These runs leave the PX4 check and profile intact.
 

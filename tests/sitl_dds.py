@@ -25,7 +25,9 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from swarm_interfaces.action import ExecuteFlightPlan
 from swarm_interfaces.msg import VehicleState
+from swarm_interfaces.srv import PlanFlight
 
+from sitl_pose import NANOSEC_PER_SEC, read_aircraft_poses
 from torture_runner import verify_isolation, write_json
 
 ARTIFACTS = Path('/artifacts')
@@ -36,9 +38,7 @@ PASSIVE_WINDOW_SEC = 3.0
 APPLICATION_NODES = {'vehicle_control', 'mission_planner', 'mission_execution'}
 FORBIDDEN_MODE = VehicleStatus.NAVIGATION_STATE_AUTO_MISSION
 UNSUPPORTED = {'GPS-08', 'GPS-09'}
-POSE_SAMPLE_PATTERN = re.compile(
-    r'position\s*\{\s*x:\s*([-+\d.eE]+)\s*y:\s*([-+\d.eE]+)\s*z:\s*([-+\d.eE]+)\s*\}'
-)
+POSE_LOG = ARTIFACTS / 'console' / 'independent-pose.log'
 
 
 class SitlObserver(Node):
@@ -181,33 +181,66 @@ def airborne(observer: SitlObserver) -> bool:
     return state is not None and state.armed and state.offboard and not state.landed
 
 
-def physical_visits() -> dict[str, int]:
-    """Score independent Gazebo positions in route order using fixture tolerances."""
+def physical_visits() -> dict[str, object]:
+    """Score model containment, timestamp continuity, ordered arrivals and hold time."""
     profile = json.loads((ARTIFACTS / 'vip_windy_solo_v1.json').read_text(encoding='utf-8'))
-    pose_log = (ARTIFACTS / 'console' / 'independent-pose.log').read_text(encoding='utf-8')
-    pose_samples = [tuple(map(float, match)) for match in POSE_SAMPLE_PATTERN.findall(pose_log)]
-    if not pose_samples:
-        raise RuntimeError('Gazebo odometry yielded no independent position samples')
+    with POSE_LOG.open(encoding='utf-8') as lines:
+        samples = list(read_aircraft_poses(lines))
+    if len(samples) < 2:
+        raise RuntimeError('Gazebo yielded fewer than two timestamped x500_0 poses')
     pad_east_m, pad_north_m, _height = map(float, os.environ['PX4_GZ_MODEL_POSE'].split(','))
-    north_leg_m = json.loads((ARTIFACTS / 'expected.json').read_text(encoding='utf-8'))['north_leg_m']
-    gates = ((0.0, 3.0), (north_leg_m, 3.0), (0.0, 3.0), (0.0, 0.0))
+    expected = json.loads((ARTIFACTS / 'expected.json').read_text(encoding='utf-8'))
+    gates = [
+        ('takeoff', 0.0, 3.0, profile['settling_duration_sec']),
+        ('outbound_hold', expected['north_leg_m'], 3.0, expected['steps'][2]['hold_duration_sec']),
+        ('return', 0.0, 3.0, profile['settling_duration_sec']),
+        ('touchdown', 0.0, 0.0, profile['settling_duration_sec']),
+    ]
     visits: dict[str, int] = {}
+    gate_start_ns: int | None = None
+    maximum_gap_sec = 0.0
     gate_index = 0
-    for sample_index, (east, north, altitude) in enumerate(pose_samples):
-        north_offset = north - pad_north_m
-        east_offset = east - pad_east_m
-        assert profile['minimum_east_m'] <= east_offset <= profile['maximum_east_m']
-        assert profile['minimum_north_m'] <= north_offset <= profile['maximum_north_m']
-        target_north, target_altitude = gates[gate_index]
+    for previous, pose in zip(samples, samples[1:], strict=False):
+        gap_sec = (pose.time_ns - previous.time_ns) / NANOSEC_PER_SEC
+        maximum_gap_sec = max(maximum_gap_sec, gap_sec)
+        east_offset_m = pose.east_m - pad_east_m
+        north_offset_m = pose.north_m - pad_north_m
+        assert profile['minimum_east_m'] <= east_offset_m <= profile['maximum_east_m'], pose
+        assert profile['minimum_north_m'] <= north_offset_m <= profile['maximum_north_m'], pose
+        assert -profile['maximum_ground_altitude_error_m'] <= pose.up_m <= profile['maximum_cruise_altitude_amsl_m'], pose
+        if gate_index == len(gates):
+            continue
+        name, target_north_m, target_altitude_m, dwell_sec = gates[gate_index]
+        horizontal_tolerance_m = (
+            profile['touchdown_radius_m'] if name == 'touchdown' else profile['horizontal_arrival_tolerance_m']
+        )
+        horizontal_speed_mps = math.hypot(pose.east_m - previous.east_m, pose.north_m - previous.north_m) / gap_sec
+        vertical_speed_mps = abs(pose.up_m - previous.up_m) / gap_sec
         if (
-            math.hypot(east_offset, north_offset - target_north) <= profile['horizontal_arrival_tolerance_m']
-            and abs(altitude - target_altitude) <= profile['vertical_arrival_tolerance_m']
+            gap_sec > profile['maximum_position_sample_gap_sec']
+            or math.hypot(east_offset_m, north_offset_m - target_north_m) > horizontal_tolerance_m
+            or abs(pose.up_m - target_altitude_m) > profile['vertical_arrival_tolerance_m']
+            or horizontal_speed_mps > profile['horizontal_settling_speed_mps']
+            or vertical_speed_mps > profile['vertical_settling_speed_mps']
         ):
-            visits[str(gate_index + 1)] = sample_index
+            gate_start_ns = None
+            continue
+        if gate_start_ns is None:
+            gate_start_ns = pose.time_ns
+        if pose.time_ns - gate_start_ns >= dwell_sec * NANOSEC_PER_SEC:
+            visits[name] = pose.time_ns
             gate_index += 1
-            if gate_index == len(gates):
-                return visits
-    raise AssertionError(f'independent route gate visits {visits}, observed {len(pose_samples)} poses')
+            gate_start_ns = None
+    evidence: dict[str, object] = {
+        'sample_count': len(samples),
+        'duration_sim_sec': (samples[-1].time_ns - samples[0].time_ns) / NANOSEC_PER_SEC,
+        'maximum_sample_gap_sec': maximum_gap_sec,
+        'arrival_sim_time_ns': visits,
+    }
+    write_json(ARTIFACTS / 'independent-visits.json', evidence)
+    assert maximum_gap_sec <= profile['maximum_position_sample_gap_sec'], evidence
+    assert gate_index == len(gates), evidence
+    return evidence
 
 
 def run_scenario(observer: SitlObserver, mode: str, application: subprocess.Popen[bytes]) -> None:
@@ -244,9 +277,12 @@ def run_scenario(observer: SitlObserver, mode: str, application: subprocess.Pope
                 raise RuntimeError('Rejection did not return within the service timeout')
             assert submission.returncode == 1
             require_passive(observer)
-            reason = (ARTIFACTS / 'console' / 'file-submission.log').read_text(encoding='utf-8').lower()
-            expected = r'multi.vehicle|multiple vehicle|one vehicle|one assignment' if mode == 'dual' else r'assign|wrong.vehicle'
-            assert re.search(expected, reason), reason
+            result_log = (ARTIFACTS / 'console' / 'file-submission.log').read_text(encoding='utf-8')
+            expected_code = (
+                PlanFlight.Response.MULTI_VEHICLE_UNSUPPORTED
+                if mode == 'dual' else PlanFlight.Response.WRONG_VEHICLE
+            )
+            assert re.search(rf'\bcompleted=0\b.*\bvalidation={expected_code}\b', result_log), result_log
             return
         if mode in {'FT-06', 'GPS-11'}:
             if not observer.spin_until(lambda: airborne(observer) and 'solo_north' in observer.steps, 40.0):
@@ -278,7 +314,7 @@ def run_scenario(observer: SitlObserver, mode: str, application: subprocess.Pope
             ),
             3.0,
         )
-        write_json(ARTIFACTS / 'independent-visits.json', physical_visits())
+        physical_visits()
         assert observer.command_systems == {1}
         assert VehicleStatus.NAVIGATION_STATE_OFFBOARD in observer.modes
         assert FORBIDDEN_MODE not in observer.modes
@@ -339,7 +375,7 @@ def main() -> int:
     except AssertionError as error:
         verdict['status'] = 'FAIL'
         verdict['message'] = str(error)
-    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         verdict['message'] = str(error)
     finally:
         write_json(ARTIFACTS / 'verdict.json', verdict)

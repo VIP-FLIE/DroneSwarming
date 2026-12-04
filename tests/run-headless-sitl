@@ -101,7 +101,7 @@ cd -- "$runtime"
 start gazebo gz sim -s -r /artifacts/vip_windy.sdf
 start xrce "$repository_root/scripts/xrce-agent"
 start px4 "$px4_build/bin/px4" -d -s /artifacts/px4-rcS-dds
-start independent-pose gz topic -e -t /model/x500_0/odometry_with_covariance
+start independent-pose gz topic -e -t /world/vip_windy/pose/info
 start world-stats gz topic -e -t /world/vip_windy/stats
 timeout --signal=TERM --kill-after=10s 235s \
     python3 -B "$repository_root/tests/sitl_dds.py" "$scenario" "${process_ids[2]}" "$px4_build/bin" \

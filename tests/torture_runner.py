@@ -110,7 +110,8 @@ def verify_isolation(domain: str) -> None:
         raise RuntimeError(message)
     if (
         os.environ.get('ROS_DOMAIN_ID') != domain
-        or os.environ.get('ROS_LOCALHOST_ONLY') != '1'
+        or os.environ.get('ROS_LOCALHOST_ONLY') not in (None, '', '0')
+        or os.environ.get('ROS_AUTOMATIC_DISCOVERY_RANGE') != 'LOCALHOST'
         or os.environ.get('RMW_IMPLEMENTATION') != 'rmw_fastrtps_cpp'
         or os.environ.get('ROS_STATIC_PEERS')
     ):
