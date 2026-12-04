@@ -10,7 +10,7 @@ The implemented vertical slice is single-vehicle control and waypoint mission ex
 
 ## Runtime architecture
 
-The launch file starts three ROS 2 nodes. The planner node decodes JSON fleet assignments and returns mission-start instructions without flight-action clients. The vehicle-control node owns the PX4 boundary. The mission-execution node admits all application intent, checks vehicle state, selects operations, and sequences waypoint missions. An external caller, such as a CLI command or the flight-test runner, sends an action goal.
+The launch file starts three ROS 2 nodes. The planner node checks one GeoJSON assignment and returns typed geographic steps. The vehicle-control node owns the PX4 boundary. The mission-execution node admits all application intent, checks vehicle state, selects operations, and sequences waypoint missions. An external caller, such as a CLI command or the flight-test runner, sends an action goal.
 
 ```mermaid
 flowchart LR
@@ -26,7 +26,7 @@ flowchart LR
 
     Caller -->|JSON, waypoint mission, or operation intent| Mission
     Mission -->|JSON and captured start state| Planner
-    Planner -->|Translated instructions| Mission
+    Planner -->|Typed geographic steps| Mission
     Mission -->|vehicle_control/* child actions| Control
     Control -->|read-only VehicleState metrics| Caller
     Control -->|VehicleState topic| Mission
@@ -106,7 +106,7 @@ The default single-vehicle application endpoints are:
 
 The corresponding internal endpoints are `/vehicle_control/{takeoff,navigate_to,follow_trajectory,orbit_point,land}`. Their sole application client is mission execution. Public operations retain child feedback and measured result fields. Conflicting ordinary requests are rejected. An explicit landing interrupts ordinary work, waits for the active child terminal result, and then selects landing. Unconfirmed child termination blocks new child dispatch and returns failure within the documented deadlines. Public landing cancellation is rejected after admission. See the [mission interface](../../src/mission_execution/README.md).
 
-The [JSON handoff](JSON-FLIGHT-PLANS.md) routes JSON content into mission execution, through the planning-only service, and back to the executor for dispatch. GPS translation uses validity-gated geographic origin fields and a frame revision from VehicleState. Frame changes invalidate the translated mission. Planned swarm and operator instructions and perception/detection results also enter mission execution. The planned priority order is safety landing, urgent special instructions, then the normal planned path. Swarm protocols, perception, arbitration, and route-resume policies remain deferred.
+The executor submits file content to the planning service and dispatches the returned takeoff, goto, hold, and land steps in order. Vehicle control projects fixed geographic targets against the current estimator reference. Fresh telemetry and continuity checks gate reprojection after a frame revision. [GeoJSON handoff](JSON-FLIGHT-PLANS.md)
 
 ## The PX4 and ROS 2 boundary
 
