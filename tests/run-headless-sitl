@@ -90,6 +90,9 @@ stop() {
         wait "$process_id" || exit_status="$?"
         printf '%s\n' "$exit_status" > "/artifacts/console/${process_names[index]}.status"
     done
+    if ! python3 -B "$repository_root/tests/sitl_report.py" "$scenario" "$result"; then
+        ((result != 0)) || result=2
+    fi
     printf '%s\n' "$result" > /artifacts/qualification.status
     exit "$result"
 }
