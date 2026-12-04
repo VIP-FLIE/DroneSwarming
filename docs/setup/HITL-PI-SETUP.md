@@ -83,8 +83,20 @@ Expect `/uav_1/vehicle_control`, `/uav_1/mission_execution`, and `/uav_1/mission
 
 ## Commission a true HITL bench
 
-Use a supported PX4 board, a simulated sensor configuration, and a propeller-free bench with propulsion isolated. Record the board and firmware build, simulator, sensor inputs, timestamp source, and recovery procedure. PX4 v1.17 documents external HITL with jMAVSim or Gazebo Classic. Their simulator link uses MAVLink HIL outside DroneSwarming and falls outside the project's DDS-only qualification. PX4 also documents Simulation-In-Hardware (SIH), which generates simulated sensor data on the flight controller and is a candidate for a DDS-only bench. This project has no qualified configuration for either hardware simulation mode. [PX4 v1.17 HITL](https://docs.px4.io/v1.17/en/simulation/hitl) · [PX4 v1.17 SIH](https://docs.px4.io/v1.17/en/sim_sih/)
+- Use a supported PX4 board and simulated sensor configuration on a propeller-free bench with propulsion isolated.
+- Record the firmware build, simulator, sensor inputs, timestamp source, and recovery procedure.
+- External HITL with jMAVSim or Gazebo Classic uses a separate MAVLink HIL sensor link. SIH generates simulated sensor data on the board and is a candidate for a DDS-only bench.
+- Both hardware simulation modes await project qualification.
 
-For a passive bench connection, the PX4 client and Pi agent must share a commissioned serial link or supported dedicated Ethernet link. Build the standalone v2.4.3 agent separately using the version pinned in `.env` and the PX4 source build instructions. For serial, derive the device name from the Pi's configured controller interface and match the configured baud rate at both ends. For Ethernet, match the destination Pi IP address and agent UDP port. Determine the ROS domain, PX4 topic prefix, and system ID from the actual bench configuration. [PX4 v1.17 uXRCE-DDS](https://docs.px4.io/v1.17/en/middleware/uxrce_dds)
+[PX4 v1.17 HITL](https://docs.px4.io/v1.17/en/simulation/hitl) · [PX4 v1.17 SIH](https://docs.px4.io/v1.17/en/sim_sih/)
+
+| Setting | Match at the bench |
+| --- | --- |
+| Agent | Build the standalone v2.4.3 agent using the pin in `.env`. |
+| Serial | Select the Pi's commissioned controller device and match the baud rate at both ends. |
+| Ethernet | Match the Pi destination address and agent UDP port on the dedicated link. |
+| ROS and PX4 identity | Use the actual ROS domain, PX4 topic prefix, and PX4 system ID. |
+
+[PX4 v1.17 uXRCE-DDS](https://docs.px4.io/v1.17/en/middleware/uxrce_dds)
 
 Keep the application launch passive. Record a single agent session, fresh advancing `/fmu/out/vehicle_status_v1` and `/fmu/out/vehicle_local_position_v1` samples under the actual prefix, expected `system_id`, and the namespaced application state. Check that the simulated sensors reach the estimator and that application command, setpoint, and heartbeat counts stay zero. Apply the [physical-flight commissioning gates](PHYSICAL-FLIGHT.md) before proposing any flight-enabled hardware procedure.

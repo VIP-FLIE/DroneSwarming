@@ -4,6 +4,14 @@ DroneSwarming installs one geographic site profile, `vip_windy_solo_v1`. Its pad
 
 ## Passive controller bench
 
+After launching the passive application on a commissioned bench, select its namespace and inspect the state.
+
+```bash
+app_ns=/uav_1
+ros2 param get "$app_ns/vehicle_control" enable_flight_commands
+ros2 topic echo --once "$app_ns/vehicle_state"
+```
+
 Use a propeller-free bench with propulsion isolated. Record the airframe and board, firmware revision, sensor and actuator configuration, Pi image or source revision, and the configured PX4 system ID. PX4 owns flight control, health checks, and failsafes. Complete the board and airframe setup using the PX4 v1.17 guidance. [PX4 standard configuration](https://docs.px4.io/v1.17/en/config/)
 
 Use the [native Pi startup](HITL-PI-SETUP.md#build-and-start-the-application) or the [Pi image startup](PI-DOCKER-DEPLOYMENT.md#startup-configuration) with flight commands disabled. A commissioned PX4 v1.17 controller uses a dedicated serial or supported Ethernet link to the external XRCE-DDS Agent. Verify the configured controller ID and versioned topic names under the actual PX4 prefix. Keep the bridge participant and ROS discovery scoped to the companion. [PX4 v1.17 uXRCE-DDS](https://docs.px4.io/v1.17/en/middleware/uxrce_dds)

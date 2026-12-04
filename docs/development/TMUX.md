@@ -30,7 +30,16 @@ Panes 2 and 3 also work without PX4 or Gazebo running. The application namespace
 
 ## Select the desktop world and model
 
-The startup defaults are `PX4_GZ_WORLD=vip_windy` and `PX4_GZ_MODEL=vip_x500`. Put environment assignments before the command to apply them for that invocation. For example, `PX4_GZ_WORLD=default PX4_GZ_MODEL=x500 ./scripts/tmux-session start` selects the stock world and model for a new session. In a manual pane, put the same assignments before `./scripts/px4-sitl`. The GeoJSON solo file uses its installed site profile and surveyed pad. Changing a desktop world or model leaves those file requirements in place. [Available world and model resources](../../worlds/README.md)
+```bash
+PX4_GZ_WORLD=default PX4_GZ_MODEL=x500 ./scripts/tmux-session start
+```
+
+Put environment assignments before the command to apply them to that invocation. Use the same form with `./scripts/px4-sitl` in a manual pane.
+
+- Defaults are `PX4_GZ_WORLD=vip_windy` and `PX4_GZ_MODEL=vip_x500`.
+- A GeoJSON mission still requires its surveyed pad and installed site profile.
+
+[Available world and model resources](../../worlds/README.md)
 
 ## Move between panes and read logs
 

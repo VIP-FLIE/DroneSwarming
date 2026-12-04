@@ -6,7 +6,9 @@ Run the qualification commands from the repository root. They use the local `dro
 docker compose build development
 ```
 
-Use `DRONE_TEST_IMAGE` to select another locally built image with the same ROS, PX4, and message versions. `test-workspace` starts a disposable container with private IPC, loopback-only networking, ROS domain 41, and Fast DDS. It copies the checkout into a fresh build workspace, sources the Jazzy and PX4 message overlays, builds with `colcon build --symlink-install`, and sources the result. The wrapper uses the local image without pulling it. This path runs without tmux, a display, or a host GCS.
+Use `DRONE_TEST_IMAGE` to select another locally built image with the same ROS, PX4, and message versions. `test-workspace` starts a disposable container with private IPC, loopback-only networking, ROS domain 41, and Fast DDS. It copies the checkout into a fresh build workspace, sources the Jazzy and PX4 message overlays, builds with `colcon build --symlink-install`, and sources the result.
+
+The wrapper uses the local image without pulling it. This path runs without tmux, a display, or a host GCS.
 
 ## Build and run package tests
 
@@ -26,7 +28,9 @@ The `packages` tier takes no additional arguments. It runs `colcon test` and `co
 ./scripts/test-torture --case strict_parser --seed 42 --fuzz-count 512
 ```
 
-`test-torture` forwards scenario runs to `test-workspace torture`. Run without `--case` to replay all cases. Repeat `--case` to select a subset. The default seed is `1731`, the default fuzz count is `64`, and the default timeout is `125` seconds per case. Use `--timeout-sec` with an integer from 1 to 300 to change the case watchdog. `--fuzz-count` accepts 1 to 512 inputs. The synthetic DDS peer drives the real application nodes and records commands, setpoints, position, mode, land state, and action results. The file-client canary submits the tracked `solo.geojson` through the installed command. Its simulated motion covers the application and DDS contracts. Physical motion and firmware fallback require SITL measurements.
+`test-torture` forwards scenario runs to `test-workspace torture`. Run without `--case` to replay all cases. Repeat `--case` to select a subset. The default seed is `1731`, the default fuzz count is `64`, and the default timeout is `125` seconds per case. Use `--timeout-sec` with an integer from 1 to 300 to change the case watchdog. `--fuzz-count` accepts 1 to 512 inputs.
+
+The synthetic DDS peer drives the real application nodes and records commands, setpoints, position, mode, land state, and action results. The file-client canary submits the tracked `solo.geojson` through the installed command. Its simulated motion covers the application and DDS contracts. Physical motion and firmware fallback require SITL measurements.
 
 Discovery, help, and intentional supervisor controls run on the host without ROS, using Python 3.12 or later. Run the supervisor and pose parser self-tests with the following commands.
 
@@ -63,7 +67,9 @@ The runner starts one PX4 instance and one application in `/solo_test`. It binds
 
 ### Stock firmware readiness
 
-The runner requires a fresh geographic position and a landed, disarmed, preflight-ready vehicle before submitting an active flight. The stock v1.17.0 X500 profile uses `NAV_DLL_ACT=2` and requires a GCS connection. In the recorded DDS-only runs, PX4 reported `pre_flight_checks_pass=false`, `gcs_connection_lost=true`, and `Preflight Fail: No connection to the GCS`. `GPS-10`, `FT-06`, and `GPS-11` exited 2 at readiness without actuation. Preserve preflight checks and failsafes. Use `passive`, `dual`, and `wrong-id` for the supported headless smoke checks and the synthetic replay for full file ingress and action ordering. [Integrated results](../implementation/GPS-SOLO-INTEGRATION.md)
+The runner requires a fresh geographic position and a landed, disarmed, preflight-ready vehicle before submitting an active flight. The stock v1.17.0 X500 profile uses `NAV_DLL_ACT=2` and requires a GCS connection. In the recorded DDS-only runs, PX4 reported `pre_flight_checks_pass=false`, `gcs_connection_lost=true`, and `Preflight Fail: No connection to the GCS`. `GPS-10`, `FT-06`, and `GPS-11` exited 2 at readiness without actuation.
+
+Preserve preflight checks and failsafes. Use `passive`, `dual`, and `wrong-id` for the supported headless smoke checks and the synthetic replay for full file ingress and action ordering. [Integrated results](../implementation/GPS-SOLO-INTEGRATION.md)
 
 ### Read a run
 

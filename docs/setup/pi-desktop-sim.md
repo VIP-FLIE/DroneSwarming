@@ -23,9 +23,20 @@ The desktop runner removes the stock simulator link startups that are outside th
 
 ## Inspect a separately commissioned desktop-to-Pi link
 
-On each host, use `ip -4 -br addr` to find its assigned address. On the desktop, run `ip route get <pi-ip>` and `ping -c 3 <pi-ip>` with the address of the Pi's interface on the dedicated test link. On the Pi, run the same checks against the desktop address. A direct Ethernet pair can use desktop `192.168.50.1/24` and Pi `192.168.50.2/24` when that subnet is unused on both hosts. Assign the link no default gateway.
+```bash
+ip -4 -br addr
+peer_ip=192.168.50.2
+ip route get "$peer_ip"
+ping -c 3 "$peer_ip"
+```
 
-The remote PX4 client targets the Pi address and the agent's UDP listening port. The default port in the PX4 v1.17 simulator is `8888`. Check the configured port with `ss -lun` on the Pi and confirm a client session in the agent logs. Allow the commissioned port only on the test interface from the expected desktop peer. Keep the Pi DDS participant local using the PX4 participant setting and `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` in the Pi ROS terminals. The Pi ROS domain must match the domain of the PX4 DDS participant. UDP XRCE transport and DDS discovery are separate settings. [PX4 v1.17 uXRCE-DDS configuration](https://docs.px4.io/v1.17/en/middleware/uxrce_dds)
+Use the Pi's assigned link address for `peer_ip` on the desktop and the desktop's assigned link address on the Pi. Example addresses on an unused direct Ethernet subnet are desktop `192.168.50.1/24` and Pi `192.168.50.2/24`. The direct link needs no default gateway.
+
+- Point the PX4 client at the Pi address and commissioned agent UDP port. The simulator default is `8888`.
+- Run `ss -lun` on the Pi and confirm the client session in the agent logs. Restrict this listener to the test interface and desktop peer.
+- Match the ROS domain to the DDS participant's domain. Use the PX4 participant setting and `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` for companion-local discovery.
+
+[PX4 v1.17 uXRCE-DDS configuration](https://docs.px4.io/v1.17/en/middleware/uxrce_dds)
 
 With the Pi overlays sourced, run `ros2 topic list` to find the PX4 topics. The full path ending in `/fmu` is the `px4_topic_prefix`. For the unnamespaced PX4 publisher, the status example is:
 

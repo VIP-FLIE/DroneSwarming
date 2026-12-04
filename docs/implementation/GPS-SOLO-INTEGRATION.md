@@ -66,3 +66,7 @@ docker buildx build --platform linux/arm64 --load --progress plain \
 Local Pi evidence is in `run-logs/gps-pi-60432ca/`.
 
 The full build was interrupted at the user’s direction. Docker Buildx exited 130 during PX4 interface generation and did not export the application image. The completed arm64 layers, probe images and logs were retained. The full arm64 startup smoke and native Pi startup remain pending. [Agent verification prompt](agents/06-PI-STARTUP-VERIFICATION.md)
+
+## Usage examples
+
+The installed CLI accepted the edited solo and dual schema examples and converted the documented legacy relative-ENU file. The documented passive launch exposed the three namespaced nodes and file-submission action. The application reported invalid position without telemetry, zero setpoints, and clean shutdown. Command output is in `run-logs/gps-integration-B1ui43/usage-cli.log` and `run-logs/gps-integration-B1ui43/usage-passive.log`.

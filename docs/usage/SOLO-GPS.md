@@ -113,7 +113,9 @@ Use the host terminal at the repository root for these commands. The headless ru
 
 [Runner commands and verdicts](../testing/GPS-SOLO-RUNNER.md)
 
-The stock DDS-only x500 profile currently blocks active flight at preflight because `NAV_DLL_ACT=2` requires a GCS connection. An active run requires a commissioned simulation profile, a confirmed pad datum, fresh landed and disarmed telemetry, and PX4 preflight readiness. Use a separate, flight-enabled launch in that qualified simulation environment. The same namespace must appear in the launch settings and the file client command.
+The stock DDS-only x500 profile currently blocks active flight at preflight because `NAV_DLL_ACT=2` requires a GCS connection.
+
+An active run requires a commissioned simulation profile, a confirmed pad datum, fresh landed and disarmed telemetry, and PX4 preflight readiness. Use a separate, flight-enabled launch in that qualified simulation environment. The same namespace must appear in the launch settings and the file client command.
 
 ```bash
 app_ns=/solo_demo

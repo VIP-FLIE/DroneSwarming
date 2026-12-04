@@ -10,7 +10,16 @@ Run commands from the repository root. Build the `development` service to create
 docker compose build development
 ```
 
-Use `docker compose up -d development` to start a persistent shell service. `up` creates or starts the named service, and `-d` returns control to the host terminal. The `development` service mounts the checkout at `/workspace` and keeps build, install, and log directories in Compose volumes. Use `docker compose exec development bash` to open another shell in that service. Replace `bash` with a command to execute one program there. [Build and launch the passive app](../usage/SOLO-GPS.md#start-docker-and-inspect-a-passive-app)
+```bash
+docker compose up -d development
+docker compose exec development bash
+```
+
+- `up` creates or starts the named service. `-d` returns to the host terminal.
+- `exec` runs a command in that service. Replace `bash` to run one program.
+- The checkout is mounted at `/workspace`. Build, install, and log directories use Compose volumes.
+
+[Build and launch the passive app](../usage/SOLO-GPS.md#start-docker-and-inspect-a-passive-app)
 
 Run `docker compose up --build -d development` after changing the Dockerfile or image inputs. For source-only changes, rebuild the overlay in the container with `colcon build --symlink-install` and source `/workspace/install/setup.bash` before restarting the nodes.
 
