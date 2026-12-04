@@ -220,6 +220,12 @@ class Peer(Node):
             self.on_heartbeat,
             self.qos,
         )
+        self.create_subscription(
+            ExecuteFlightPlan.Impl.FeedbackMessage,
+            'mission_execution/execute_flight_plan/_action/feedback',
+            self.on_mission_feedback,
+            20,
+        )
         self.create_subscription(VehicleState, 'vehicle_state', self.on_state, 10)
         self.create_timer(SAMPLE_PERIOD_SEC, self.tick)
         self.resource_sample_at: float = 0.0
@@ -598,9 +604,13 @@ class Peer(Node):
         return handle
 
     def on_feedback(self, envelope: FeedbackEnvelope) -> None:
-        if isinstance(envelope.feedback, ExecuteFlightPlan.Feedback):
-            self.mission_feedback.append(envelope.feedback)
+        """Record feedback from the request's own application action client."""
         self.message('feedback', envelope.feedback)
+
+    def on_mission_feedback(self, message: ExecuteFlightPlan.Impl.FeedbackMessage) -> None:
+        """Observe feedback for external clients, including the normal file submitter."""
+        self.mission_feedback.append(message.feedback)
+        self.message('mission_feedback', message.feedback)
 
     def outcome(
         self, handle: ClientGoalHandle, timeout_sec: float = RESPONSE_TIMEOUT_SEC

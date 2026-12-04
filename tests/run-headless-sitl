@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+if [[ ! -f /.dockerenv || ! -d /artifacts || "${ROS_DOMAIN_ID:-}" != 41 ]] ||
+    [[ "$(find /sys/class/net -mindepth 1 -maxdepth 1 -printf '%f\n')" != lo ]]; then
+    printf 'Use scripts/test-workspace sitl in an isolated Docker container.\n' >&2
+    exit 2
+fi
+scenario="${1:-GPS-10}"
+wind="${2:-windy}"
+if (($# > 2)) || [[ ! "$scenario" =~ ^(passive|dual|wrong-id|GPS-(08|09|10|11)|FT-06)$ ]] ||
+    [[ "$wind" != calm && "$wind" != windy ]]; then
+    printf 'Expected passive, dual, wrong-id, GPS-08..11 or FT-06 and optional calm or windy.\n' >&2
+    exit 2
+fi
+
+repository_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+px4_root=/opt/PX4-Autopilot
+px4_build="$px4_root/build/px4_sitl_default"
+startup="$px4_build/etc/init.d-posix/rcS"
+runtime="$(mktemp -d /tmp/drone-gps-sitl-XXXXXX)"
+export ROS_LOG_DIR=/artifacts/ros
+mkdir -p -- "$ROS_LOG_DIR" /artifacts/{console,px4-log}
+cp -- "$repository_root"/tests/fixtures/gps_mission/* /artifacts/
+cp -- "$repository_root/worlds/vip_windy.sdf" /artifacts/vip_windy.sdf
+if [[ "$wind" == calm ]]; then
+    sed -i 's@<linear_velocity>5 0 0</linear_velocity>@<linear_velocity>0 0 0</linear_velocity>@' \
+        /artifacts/vip_windy.sdf
+fi
+
+# Retain the stock PX4 startup with only the link launcher and boot notification omitted.
+if [[ "$(grep -Fxc '. px4-rc.mavlink' "$startup")" != 1 ||
+    "$(grep -Fxc 'mavlink boot_complete' "$startup")" != 1 ]]; then
+    printf 'Unrecognized PX4 startup script.\n' >&2
+    exit 2
+fi
+sed '/^\. px4-rc\.mavlink$/d; /^mavlink boot_complete$/d' "$startup" >/artifacts/px4-rcS-dds
+sha256sum "$startup" /artifacts/px4-rcS-dds "$px4_build/bin/px4" /artifacts/vip_windy.sdf \
+    /artifacts/*.json /artifacts/*.geojson > /artifacts/scenario-inputs.sha256
+git -C "$px4_root" rev-parse HEAD > /artifacts/px4-revision.txt
+git -C /opt/px4_ros2/src/px4_msgs rev-parse HEAD > /artifacts/px4-msgs-revision.txt
+ln -s -- "$px4_build/etc" "$runtime/etc"
+ln -s -- /artifacts/px4-log "$runtime/log"
+export HEADLESS=1 GZ_IP=127.0.0.1 GZ_PARTITION=drone_gps_solo
+export LIBGL_ALWAYS_SOFTWARE=1 QT_QPA_PLATFORM=offscreen
+export PX4_GZ_WORLD=vip_windy PX4_SIM_MODEL=gz_x500 PX4_GZ_STANDALONE=1 PX4_PARAM_SDLOG_MODE=2
+export PX4_GZ_MODELS="$repository_root/worlds/models/px4-vip-x500"
+export PX4_GZ_MODEL_POSE=-12.324384,-2.3414997,0.16
+export GZ_SIM_RESOURCE_PATH="$repository_root/worlds:$PX4_GZ_MODELS:$px4_root/Tools/simulation/gz/models"
+export GZ_SIM_SYSTEM_PLUGIN_PATH="$px4_build/src/modules/simulation/gz_plugins"
+export GZ_SIM_SERVER_CONFIG_PATH="$repository_root/px4/server.config"
+env | sort | awk '/^(DRONE_TEST_|GZ_|HEADLESS=|LIBGL_|PX4_|QT_|RMW_|ROS_)/' > /artifacts/sitl-env.txt
+
+declare -a process_ids=() process_names=()
+start() {
+    local name="$1"
+    shift
+    printf '%q ' "$@" > "/artifacts/console/$name.command"
+    printf '\n' >> "/artifacts/console/$name.command"
+    env --default-signal=INT,TERM,QUIT setsid "$@" > "/artifacts/console/$name.log" 2>&1 &
+    process_ids+=("$!")
+    process_names+=("$name")
+}
+stop() {
+    local result="$?"
+    trap - EXIT
+    local index process_id exit_status deadline
+    for ((index=${#process_ids[@]} - 1; index >= 0; index--)); do
+        process_id="${process_ids[index]}"
+        if ! kill -INT -- "-$process_id" 2>/dev/null; then
+            if kill -0 "$process_id" 2>/dev/null; then
+                kill -INT "$process_id"
+            else
+                printf '%s\n' "${process_names[index]}" >> /artifacts/console/early-exits.txt
+                ((result != 0)) || result=2
+            fi
+        fi
+    done
+    deadline=$((SECONDS + 12))
+    for ((index=${#process_ids[@]} - 1; index >= 0; index--)); do
+        process_id="${process_ids[index]}"
+        while kill -0 -- "-$process_id" 2>/dev/null && ((SECONDS < deadline)); do
+            sleep 0.05
+        done
+        if kill -KILL -- "-$process_id" 2>/dev/null; then
+            touch "/artifacts/console/${process_names[index]}.forced-stop"
+            ((result != 0)) || result=2
+        fi
+        exit_status=0
+        wait "$process_id" || exit_status="$?"
+        printf '%s\n' "$exit_status" > "/artifacts/console/${process_names[index]}.status"
+    done
+    printf '%s\n' "$result" > /artifacts/qualification.status
+    exit "$result"
+}
+
+trap stop EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+cd -- "$runtime"
+start gazebo gz sim -s -r /artifacts/vip_windy.sdf
+start xrce "$repository_root/scripts/xrce-agent"
+start px4 "$px4_build/bin/px4" -d -s /artifacts/px4-rcS-dds
+start independent-pose gz topic -e -t /model/x500_0/odometry_with_covariance
+start world-stats gz topic -e -t /world/vip_windy/stats
+timeout --signal=TERM --kill-after=10s 235s \
+    python3 -B "$repository_root/tests/sitl_dds.py" "$scenario" "${process_ids[2]}" "$px4_build/bin" \
+    2>&1 | tee /artifacts/console/scenario.log

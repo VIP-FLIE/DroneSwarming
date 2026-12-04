@@ -30,6 +30,7 @@ ROS_DOMAIN = '41'
 CASE_MODULE = 'gps_torture.suite'
 CASES = (
     'healthy_solo',
+    'normal_file_cli',
     'passive_disabled',
     'passive_airborne_restart',
     'dual_rejected',

@@ -6,6 +6,7 @@ import json
 import os
 import random
 import signal
+import subprocess
 import unittest
 from collections.abc import Callable
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import cast
 
 import rclpy
 from action_msgs.msg import GoalStatus
+from ament_index_python.packages import get_package_prefix
 from px4_msgs.msg import VehicleCommand
 from rclpy.action.client import ClientGoalHandle
 from swarm_interfaces.action import ExecuteFlightPlan
@@ -120,6 +122,32 @@ class GpsCases(unittest.TestCase):
         self.assertTrue(all(command.target_system == 1 for command in self.peer.commands))
         self.wait_state(lambda state: state.landed and not state.armed and not state.offboard, 'landed and disarmed')
         self.assertEqual(self.peer.counts['nonfinite_setpoint'], 0)
+
+    def test_normal_file_cli(self) -> None:
+        """Run the installed file submitter and observe ordered steps and landing independently."""
+        self.confirm_grounded_fixture()
+        self.peer.follow_setpoints = True
+        binary = Path(get_package_prefix('mission_planner')) / 'lib/mission_planner/submit_flight_plan'
+        command = [str(binary), str(FIXTURES / 'solo.geojson'), '--namespace', self.peer.namespace]
+        self.peer.event('file_submission', command=command)
+        with (self.directory / 'file-submission.log').open('wb') as log:
+            with subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT) as process:
+                try:
+                    self.peer.wait(lambda: process.poll() is not None, 'file submission', RESULT_TIMEOUT_SEC)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                self.assertEqual(process.returncode, 0)
+        expected = json.loads((FIXTURES / 'expected.json').read_text(encoding='utf-8'))['steps']
+        observed = list(dict.fromkeys(
+            item.current_step_id for item in self.peer.mission_feedback if item.current_step_id
+        ))
+        self.assertEqual(observed, [step['feature_id'] for step in expected])
+        self.wait_state(lambda state: state.landed and not state.armed and not state.offboard, 'landed')
+        self.assertEqual(sum(
+            command.command == VehicleCommand.VEHICLE_CMD_NAV_LAND
+            for command in self.peer.commands
+        ), 1)
 
     def test_passive_disabled(self) -> None:
         """Observe valid grounded telemetry while disabled startup emits no actuation."""
