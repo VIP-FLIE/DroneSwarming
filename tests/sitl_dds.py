@@ -302,7 +302,9 @@ def run_scenario(
             return
         if not observer.spin_until(lambda: submission.poll() is not None, FLIGHT_TIMEOUT_SEC):
             raise AssertionError('Solo file submission exceeded its wall-time budget')
-        assert submission.returncode == 0
+        assert submission.returncode == 0, (
+            f'Solo file client exited {submission.returncode}. See console/file-submission.log'
+        )
         expected = [step['feature_id'] for step in json.loads(
             (ARTIFACTS / 'expected.json').read_text(encoding='utf-8')
         )['steps']]

@@ -60,6 +60,7 @@ struct ChildActionOutcome
   std::chrono::steady_clock::time_point interruption_started{};
 };
 
+/// Requests cancellation while the terminal result remains authoritative.
 template<typename ActionT>
 void cancel_child_goal(
   const std::shared_ptr<rclcpp_action::Client<ActionT>> & client,

@@ -31,6 +31,11 @@ APPLICATION_PACKAGES = APPLICATION_NODES | {
     'swarm_interfaces',
 }
 FORBIDDEN_PACKAGE = re.compile(r'mavsdk|mavlink|gazebo|qgroundcontrol|xrce-dds-agent', re.I)
+PX4_MESSAGE_PREFIX = Path('/opt/drone/px4/install/px4_msgs')
+PX4_DDS_SCHEMA_FILE = re.compile(
+    r'(?:Mavlink(?:Log|Tunnel)|_?mavlink_(?:log|tunnel)(?:__\w+|_s|\.cpython-\d+)?)'
+    r'\.(?:c|cpp|h|hpp|idl|json|msg|py|pyc)'
+)
 FORBIDDEN_EXECUTABLES = (
     'cmake',
     'colcon',
@@ -75,7 +80,10 @@ def audit_install() -> None:
     checked_files = 0
     for prefix in RUNTIME_PREFIXES:
         for path in prefix.rglob('*'):
-            if FORBIDDEN_PACKAGE.search(path.name):
+            # The pinned px4_msgs overlay includes generated DDS types for these uORB schemas.
+            if FORBIDDEN_PACKAGE.search(path.name) and not (
+                path.is_relative_to(PX4_MESSAGE_PREFIX) and PX4_DDS_SCHEMA_FILE.fullmatch(path.name)
+            ):
                 raise RuntimeError(f'Excluded file in the runtime image: {path}')
             if path.is_symlink() or not path.is_file():
                 continue

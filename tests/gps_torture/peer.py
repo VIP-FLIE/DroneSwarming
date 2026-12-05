@@ -39,7 +39,6 @@ from rclpy.node import Node
 from rclpy.publisher import Publisher
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.task import Future
-from rosidl_runtime_py.convert import message_to_yaml
 from swarm_interfaces.action import (
     ExecuteFlightPlan,
     ExecuteWaypointMission,
@@ -265,9 +264,9 @@ class Peer(Node):
             raise AssertionError(f'{contract}: actual={actual!r}, expected={expected!r}')
 
     def message(self, kind: str, message: RosMessage) -> None:
-        """Preserve every field, including NaN, through the generated ROS YAML serializer."""
+        """Record the generated ROS representation, including non-finite values."""
         self.counts[kind] += 1
-        self.event(kind, ros_type=type(message).__name__, payload_yaml=message_to_yaml(message))
+        self.event(kind, ros_type=type(message).__name__, payload=repr(message))
 
     def fault(self, stream: str, fault: LinkFault) -> None:
         """Apply and record a fault before the next stream sample is scheduled."""
