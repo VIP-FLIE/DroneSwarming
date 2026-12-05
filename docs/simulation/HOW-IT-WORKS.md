@@ -8,7 +8,7 @@ docker compose build development
 ./scripts/test-workspace sitl GPS-10 sih
 ```
 
-See the [solo GPS guide](../usage/SOLO-GPS.md) for mission file validation and submission. Use the [standalone flight test workflow](../testing/README.md#standalone-actions-in-interactive-sitl) for legacy ROS actions in a desktop simulation.
+See the [solo GPS guide](../usage/SOLO-GPS.md) for mission file validation and submission. Use the [DDS qualification workflows](../testing/GPS-SOLO-RUNNER.md) to run the solo mission against synthetic PX4 traffic or real firmware in simulation.
 
 ## Processes and topics
 

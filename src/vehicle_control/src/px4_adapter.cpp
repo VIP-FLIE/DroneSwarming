@@ -446,19 +446,6 @@ void Px4Adapter::publish_position_setpoint(
   implementation_->publish_position_setpoint(position_enu, timestamp_us, yaw_enu_rad);
 }
 
-std::uint64_t Px4Adapter::publish_orbit_command(
-  const double signed_radius_m, const float tangential_speed_mps,
-  const std::uint8_t yaw_behavior, const GlobalPosition & center,
-  const std::int64_t timestamp_us)
-{
-  return implementation_->publish_vehicle_command(
-    px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_ORBIT,
-    static_cast<float>(signed_radius_m), tangential_speed_mps,
-    static_cast<float>(yaw_behavior), std::numeric_limits<float>::quiet_NaN(),
-    center.latitude_deg, center.longitude_deg,
-    static_cast<float>(center.altitude_amsl_m), timestamp_us);
-}
-
 std::uint64_t Px4Adapter::publish_land_command(const std::int64_t timestamp_us)
 {
   return implementation_->publish_vehicle_command(

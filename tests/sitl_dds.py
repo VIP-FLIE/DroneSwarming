@@ -14,11 +14,10 @@ from collections import Counter
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
-from typing import TextIO
+from typing import TextIO, cast
 
 import rclpy
 from ament_index_python.packages import get_package_prefix
-from flight_test.runner import ros_value_to_json
 from px4_msgs.msg import OffboardControlMode, TrajectorySetpoint, VehicleCommand, VehicleStatus
 from rclpy.action import ActionClient
 from rclpy.node import Node
@@ -39,6 +38,21 @@ APPLICATION_NODES = {'vehicle_control', 'mission_planner', 'mission_execution'}
 FORBIDDEN_MODE = VehicleStatus.NAVIGATION_STATE_AUTO_MISSION
 UNSUPPORTED = {'GPS-08', 'GPS-09'}
 POSE_LOG = ARTIFACTS / 'console' / 'independent-pose.log'
+
+
+def ros_value_to_json(value: object) -> object:
+    """Convert a generated ROS message or scalar to JSON-compatible values."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [ros_value_to_json(item) for item in value]
+    fields_method: object = getattr(value, 'get_fields_and_field_types', None)
+    if callable(fields_method):
+        fields: dict[str, str] = cast(dict[str, str], fields_method())
+        return {field_name: ros_value_to_json(getattr(value, field_name)) for field_name in fields}
+    return str(value)
 
 
 class SitlObserver(Node):

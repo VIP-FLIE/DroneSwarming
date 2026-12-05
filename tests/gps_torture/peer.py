@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import heapq
 import json
 import math
 import os
-import random
 import signal
 import subprocess
 import sys
@@ -39,28 +37,11 @@ from rclpy.node import Node
 from rclpy.publisher import Publisher
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.task import Future
-from swarm_interfaces.action import (
-    ExecuteFlightPlan,
-    ExecuteWaypointMission,
-    FollowTrajectory,
-    Land,
-    NavigateTo,
-    OrbitPoint,
-    Takeoff,
-)
+from swarm_interfaces.action import ExecuteFlightPlan
 from swarm_interfaces.msg import VehicleState
 from swarm_interfaces.srv import PlanFlight
 
 type JsonValue = None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]
-type Goal = (
-    Takeoff.Goal
-    | NavigateTo.Goal
-    | FollowTrajectory.Goal
-    | OrbitPoint.Goal
-    | Land.Goal
-    | ExecuteWaypointMission.Goal
-    | ExecuteFlightPlan.Goal
-)
 type InputMessage = (
     VehicleLocalPosition
     | VehicleGlobalPosition
@@ -69,16 +50,6 @@ type InputMessage = (
     | BatteryStatus
     | VehicleCommandAck
 )
-type Action = (
-    type[Takeoff]
-    | type[NavigateTo]
-    | type[FollowTrajectory]
-    | type[OrbitPoint]
-    | type[Land]
-    | type[ExecuteWaypointMission]
-    | type[ExecuteFlightPlan]
-)
-
 ResultT = TypeVar('ResultT')
 POLL_SEC: float = 0.01
 TELEMETRY_TIMEOUT_SEC: float = 0.6
@@ -91,36 +62,18 @@ PAD_LONGITUDE_DEG: float = 8.546
 PAD_ALTITUDE_AMSL_M: float = 0.0
 EARTH_RADIUS_M: float = 6_371_000.0
 SAMPLE_PERIOD_SEC: float = 0.05
-
-
-class RosMessage(Protocol):
-    """Describe the generated ROS serialization boundary used by diagnostic logging."""
-
-    def get_fields_and_field_types(self) -> dict[str, str]: ...
+MISSION_ACTION = 'mission_execution/execute_flight_plan'
 
 
 class FeedbackEnvelope(Protocol):
-    feedback: RosMessage
-
-
-class ActionResult(Protocol):
-    success: bool
-    message: str
-
-
-class ActionResponse(Protocol):
-    status: int
-    result: ActionResult
+    feedback: object
 
 
 @dataclass
 class LinkFault:
-    """Configure bounded delivery impairment on one synthetic telemetry or ACK stream."""
+    """Configure missing, frozen, or reordered samples on one synthetic stream."""
 
     paused: bool = False
-    drop_probability: float = 0.0
-    delay_sec: float = 0.0
-    jitter_sec: float = 0.0
     freeze_timestamp: bool = False
     timestamp_offset_us: int = 0
 
@@ -134,18 +87,14 @@ class Peer(Node):
         self.namespace: str = '/torture_' + uuid.uuid4().hex
         self.prefix: str = self.namespace + '/fmu'
         super().__init__('fault_peer', namespace=self.namespace)
-        self.random = random.Random(seed)
         self.events: TextIO = (directory / 'events.jsonl').open('w', encoding='utf-8')
         self.event_count: int = 0
-        self.recent: deque[dict[str, JsonValue]] = deque(maxlen=40)
         self.processes: dict[str, subprocess.Popen[bytes]] = {}
         self.expected_dead: set[str] = set()
         self.cleanup_errors: list[str] = []
-        self.action_clients: dict[str, ActionClient] = {}
+        self.mission_client = ActionClient(self, ExecuteFlightPlan, MISSION_ACTION)
         self.counts: Counter[str] = Counter()
         self.commands: deque[VehicleCommand] = deque(maxlen=512)
-        self.setpoints: deque[TrajectorySetpoint] = deque(maxlen=512)
-        self.heartbeat_times: deque[float] = deque(maxlen=4096)
         self.latest_state: VehicleState | None = None
         self.mission_feedback: deque[ExecuteFlightPlan.Feedback] = deque(maxlen=1024)
         self.position = VehicleLocalPosition()
@@ -171,15 +120,9 @@ class Peer(Node):
         self.battery = BatteryStatus()
         self.battery.remaining = 0.9
         self.follow_setpoints: bool = False
-        self.apply_commands: bool = True
-        self.ack_result: int = VehicleCommandAck.VEHICLE_CMD_RESULT_ACCEPTED
-        self.command_results: dict[int, int] = {}
-        self.ack_noise: bool = False
-        self.ack_target_system: int = 255
         self.landing_complete_at: float | None = None
         self.restore_offboard_after_landing = False
-        self.delivery_sequence: int = 0
-        self.pending: list[tuple[float, int, str, InputMessage]] = []
+        self.pending: list[tuple[str, InputMessage]] = []
         self.links: dict[str, LinkFault] = {
             name: LinkFault() for name in ('position', 'geography', 'status', 'land', 'battery', 'ack')
         }
@@ -222,14 +165,13 @@ class Peer(Node):
         )
         self.create_subscription(
             ExecuteFlightPlan.Impl.FeedbackMessage,
-            'mission_execution/execute_flight_plan/_action/feedback',
+            f'{MISSION_ACTION}/_action/feedback',
             self.on_mission_feedback,
             20,
         )
         self.create_subscription(VehicleState, 'vehicle_state', self.on_state, 10)
         self.create_timer(SAMPLE_PERIOD_SEC, self.tick)
         self.resource_sample_at: float = 0.0
-        self.peak_rss_kib: Counter[str] = Counter()
         self.event(
             'configuration',
             seed=seed,
@@ -252,7 +194,6 @@ class Peer(Node):
         }
         self.events.write(json.dumps(record, allow_nan=False) + '\n')
         self.events.flush()
-        self.recent.append(record)
         self.event_count += 1
         if kind in ('fault', 'process_fault', 'check', 'deadline_exceeded', 'phase'):
             self.get_logger().info(json.dumps(record, allow_nan=False))
@@ -263,7 +204,7 @@ class Peer(Node):
         if not condition:
             raise AssertionError(f'{contract}: actual={actual!r}, expected={expected!r}')
 
-    def message(self, kind: str, message: RosMessage) -> None:
+    def message(self, kind: str, message: object) -> None:
         """Record the generated ROS representation, including non-finite values."""
         self.counts[kind] += 1
         self.event(kind, ros_type=type(message).__name__, payload=repr(message))
@@ -282,7 +223,7 @@ class Peer(Node):
         self.position.z = 0.0
         self.event('ground_state')
 
-    def start(self, enabled: bool = True, planner: bool = True) -> None:
+    def start(self, enabled: bool = True) -> None:
         """Launch existing executables with per-case topics and explicit startup parameters."""
         settings: dict[str, dict[str, bool | int | float | str]] = {
             'vehicle_control': {
@@ -293,8 +234,6 @@ class Peer(Node):
                 'telemetry_timeout_sec': TELEMETRY_TIMEOUT_SEC,
                 'command_ack_timeout_sec': 0.2,
                 'transition_timeout_sec': 0.5,
-                'takeoff_timeout_sec': 30.0,
-                'default_navigation_timeout_sec': 3.0,
             },
             'mission_execution': {
                 'vehicle_id': 'uav_1',
@@ -303,12 +242,9 @@ class Peer(Node):
                 'starting_position_timeout_sec': 1.0,
             },
         }
-        if planner:
-            settings['mission_planner'] = {'vehicle_id': 'uav_1'}
+        settings['mission_planner'] = {'vehicle_id': 'uav_1'}
         for package, parameters in settings.items():
-            executable: str = (
-                'mission_planner_node' if package == 'mission_planner' else package + '_node'
-            )
+            executable: str = package + '_node'
             binary: Path = Path(get_package_prefix(package)) / 'lib' / package / executable
             parameter_file: Path = self.directory / (package + '-parameters.json')
             parameter_file.write_text(
@@ -367,15 +303,14 @@ class Peer(Node):
             'initial valid application state',
             3.0,
         )
-        self.client('navigate_to', NavigateTo)
+        self.wait(self.mission_client.server_is_ready, MISSION_ACTION + ' discovery', RESPONSE_TIMEOUT_SEC)
         self.wait(
             lambda: self.count_subscribers('vehicle_state') >= 2,
             'observer and mission state subscriptions',
             3.0,
         )
-        if planner:
-            planning_client = self.create_client(PlanFlight, 'mission_planner/plan_flight')
-            self.wait(planning_client.service_is_ready, 'planner initialization', 6.0)
+        planning_client = self.create_client(PlanFlight, 'mission_planner/plan_flight')
+        self.wait(planning_client.service_is_ready, 'planner initialization', 6.0)
         self.wait(
             lambda: (
                 self.latest_state is not None
@@ -393,23 +328,16 @@ class Peer(Node):
         self.event('phase', name='ready_for_fault_injection')
 
     def schedule(self, stream: str, message: InputMessage) -> None:
-        """Queue a copy so delays, jitter, and replay do not mutate earlier samples."""
-        fault: LinkFault = self.links[stream]
-        if fault.paused or self.random.random() < fault.drop_probability:
+        """Copy each transmitted sample for delivery on the next simulator tick."""
+        if self.links[stream].paused:
             self.counts['dropped_' + stream] += 1
             self.event('sample_dropped', stream=stream, source_timestamp_us=message.timestamp)
             return
-        delay_sec: float = max(
-            0.0, fault.delay_sec + self.random.uniform(-fault.jitter_sec, fault.jitter_sec)
-        )
-        self.delivery_sequence += 1
-        heapq.heappush(
-            self.pending,
-            (time.monotonic() + delay_sec, self.delivery_sequence, stream, copy.deepcopy(message)),
-        )
+        self.pending.append((stream, copy.deepcopy(message)))
 
     def tick(self) -> None:
         """Advance the protocol peer; this peer does not model vehicle physics or PX4 failsafes."""
+        ready, self.pending = self.pending, []
         now: float = time.monotonic()
         if self.landing_complete_at is not None and now >= self.landing_complete_at:
             self.land.landed = True
@@ -439,54 +367,40 @@ class Peer(Node):
                 if isinstance(message, (VehicleLocalPosition, VehicleGlobalPosition)):
                     message.timestamp_sample = message.timestamp
             self.schedule(stream, message)
-        while self.pending and self.pending[0][0] <= now:
-            _, _, stream, message = heapq.heappop(self.pending)
+        for stream, message in ready:
             self.telemetry_publishers[stream].publish(message)
             self.message('injected_' + stream, message)
 
     def on_command(self, command: VehicleCommand) -> None:
-        """Record commands and optionally supply a protocol-level transition and ACK."""
+        """Record commands and simulate their protocol-level transition and acknowledgment."""
         self.commands.append(command)
         self.counts['command'] += 1
         self.message('command', command)
-        result: int = self.command_results.get(command.command, self.ack_result)
-        if self.apply_commands and result == VehicleCommandAck.VEHICLE_CMD_RESULT_ACCEPTED:
-            if command.command == VehicleCommand.VEHICLE_CMD_DO_SET_MODE:
-                self.status.nav_state = (
-                    VehicleStatus.NAVIGATION_STATE_OFFBOARD
-                    if command.param2 == 6.0
-                    else VehicleStatus.NAVIGATION_STATE_AUTO_LOITER
-                )
-            elif command.command == VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM:
-                self.status.arming_state = (
-                    VehicleStatus.ARMING_STATE_ARMED
-                    if command.param1 > 0.0
-                    else VehicleStatus.ARMING_STATE_DISARMED
-                )
-            elif command.command == VehicleCommand.VEHICLE_CMD_NAV_LAND:
-                self.status.nav_state = VehicleStatus.NAVIGATION_STATE_AUTO_LAND
-                self.landing_complete_at = time.monotonic() + 0.25
-            elif command.command == VehicleCommand.VEHICLE_CMD_DO_ORBIT:
-                self.status.nav_state = VehicleStatus.NAVIGATION_STATE_ORBIT
+        if command.command == VehicleCommand.VEHICLE_CMD_DO_SET_MODE:
+            self.status.nav_state = (
+                VehicleStatus.NAVIGATION_STATE_OFFBOARD
+                if command.param2 == 6.0
+                else VehicleStatus.NAVIGATION_STATE_AUTO_LOITER
+            )
+        elif command.command == VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM:
+            self.status.arming_state = (
+                VehicleStatus.ARMING_STATE_ARMED
+                if command.param1 > 0.0
+                else VehicleStatus.ARMING_STATE_DISARMED
+            )
+        elif command.command == VehicleCommand.VEHICLE_CMD_NAV_LAND:
+            self.status.nav_state = VehicleStatus.NAVIGATION_STATE_AUTO_LAND
+            self.landing_complete_at = time.monotonic() + 0.25
         acknowledgement = VehicleCommandAck()
         acknowledgement.timestamp = time.monotonic_ns() // 1000
         acknowledgement.command = command.command
-        acknowledgement.result = result
-        acknowledgement.target_system = self.ack_target_system
+        acknowledgement.result = VehicleCommandAck.VEHICLE_CMD_RESULT_ACCEPTED
+        acknowledgement.target_system = 255
         acknowledgement.target_component = 1
         self.schedule('ack', acknowledgement)
-        if self.ack_noise:
-            unrelated: VehicleCommandAck = copy.deepcopy(acknowledgement)
-            unrelated.command = (
-                VehicleCommand.VEHICLE_CMD_NAV_LAND
-                if command.command != VehicleCommand.VEHICLE_CMD_NAV_LAND
-                else VehicleCommand.VEHICLE_CMD_DO_SET_MODE
-            )
-            self.schedule('ack', unrelated)
 
     def on_setpoint(self, setpoint: TrajectorySetpoint) -> None:
         """Observe requested motion without treating a setpoint as measured flight performance."""
-        self.setpoints.append(setpoint)
         self.counts['setpoint'] += 1
         self.message('setpoint', setpoint)
         if all(math.isfinite(value) for value in setpoint.position):
@@ -509,7 +423,6 @@ class Peer(Node):
                 self.land.landed = self.land.ground_contact = self.land.maybe_landed = False
 
     def on_heartbeat(self, message: OffboardControlMode) -> None:
-        self.heartbeat_times.append(time.monotonic())
         self.counts['heartbeat'] += 1
         self.message('heartbeat', message)
 
@@ -552,9 +465,6 @@ class Peer(Node):
                     'cpu_time_sec': (int(cpu_fields[11]) + int(cpu_fields[12]))
                     / os.sysconf('SC_CLK_TCK'),
                 }
-                self.peak_rss_kib[name] = max(
-                    self.peak_rss_kib[name], int(fields.get('VmRSS', '0 kB').split()[0])
-                )
             except FileNotFoundError:
                 result[name] = {'pid': process.pid, 'exit_code': process.poll()}
         return result
@@ -577,29 +487,16 @@ class Peer(Node):
             raise RuntimeError(f'{description} returned no value')
         return result
 
-    def client(self, operation: str, action: Action, internal: bool = False) -> ActionClient:
-        name: str = ('vehicle_control/' if internal else 'mission_execution/') + operation
-        if operation == 'execute_waypoint_mission':
-            name = operation
-        if name not in self.action_clients:
-            self.action_clients[name] = ActionClient(self, action, name)
-        client: ActionClient = self.action_clients[name]
-        self.wait(client.server_is_ready, name + ' discovery', RESPONSE_TIMEOUT_SEC)
-        return client
-
-    def send(
-        self, operation: str, action: Action, goal: Goal, internal: bool = False
-    ) -> ClientGoalHandle:
-        self.message('goal_' + operation, goal)
+    def send(self, goal: ExecuteFlightPlan.Goal) -> ClientGoalHandle:
+        """Submit one geographic plan and record its admission response."""
+        self.message('goal_execute_flight_plan', goal)
         handle: ClientGoalHandle = self.resolve(
-            self.client(operation, action, internal).send_goal_async(
-                goal, feedback_callback=self.on_feedback
-            ),
-            operation + ' acceptance',
+            self.mission_client.send_goal_async(goal, feedback_callback=self.on_feedback),
+            'execute_flight_plan acceptance',
         )
         self.event(
             'goal_response',
-            operation=operation,
+            operation='execute_flight_plan',
             accepted=handle.accepted,
             goal_id=[int(value) for value in handle.goal_id.uuid],
         )
@@ -616,8 +513,9 @@ class Peer(Node):
 
     def outcome(
         self, handle: ClientGoalHandle, timeout_sec: float = RESPONSE_TIMEOUT_SEC
-    ) -> ActionResponse:
-        response: ActionResponse = self.resolve(
+    ) -> ExecuteFlightPlan.Impl.GetResultService.Response:
+        """Record the geographic plan's terminal result."""
+        response: ExecuteFlightPlan.Impl.GetResultService.Response = self.resolve(
             handle.get_result_async(), 'terminal action result', timeout_sec
         )
         self.event(
@@ -627,15 +525,6 @@ class Peer(Node):
             message=response.result.message,
         )
         return response
-
-    def cancel(self, handle: ClientGoalHandle) -> ActionResponse:
-        cancellation = self.resolve(handle.cancel_goal_async(), 'cancellation response')
-        self.event(
-            'cancel_response',
-            return_code=cancellation.return_code,
-            goals_canceling=len(cancellation.goals_canceling),
-        )
-        return self.outcome(handle)
 
     def stop_process(self, name: str, stop_signal: signal.Signals = signal.SIGKILL) -> None:
         self.event('process_fault', package=name, signal=stop_signal.name)

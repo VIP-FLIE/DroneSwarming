@@ -1,10 +1,6 @@
 # Architecture diagrams
 
-The Graphviz sources in this directory describe the active single-vehicle system and the planned swarm capabilities.
-
-Read the [codebase tour](CODEBASE-TOUR.md) for a source-linked walkthrough of the ROS 2 nodes, action flows, PX4 adapter, coordinate conversion, and vehicle-control state flow.
-
-The [mission admission and arbitration draft](MISSION-ADMISSION-AND-ARBITRATION.md) records the proposed handling of future swarm, operator, and perception requests. It compares actions, a separate admission service, and intent topics, with open decisions for source permissions, priority, preemption, and validation. The proposal is unimplemented.
+The [codebase tour](CODEBASE-TOUR.md) links the ROS 2 nodes, action flows, and PX4 adapter to their source files.
 
 | Diagram | Source | Description |
 | --- | --- | --- |
@@ -43,44 +39,23 @@ Both diagrams use charcoal backgrounds, bright node fills, and high-contrast lab
 
 ## Diagram status
 
-`current-system.dot` shows implemented ROS application nodes and the external processes used in the single-vehicle simulation. It includes external mission callers, flight-test intent, and the runner's read-only telemetry path. It omits the empty `swarm_coordination` scaffold. `future-system.dot` shows the multi-vehicle search-and-rescue objective, including search-region assignment, peer health and failure monitoring, unfinished-task reassignment, and victim detection/reporting. It labels future behavior and leaves coordination topology and protocols unspecified where the repository does not define them.
-
+The future diagram leaves peer coordination topology and protocols open.
 
 ## Active command ownership
 
-External mission callers and the flight-test runner submit every motion request to `mission_execution`.
-It consumes `VehicleState`, checks freshness and validity, reserves one ordinary command, and selects
-vehicle operations. Only this application node creates clients for `vehicle_control/*` actions.
-The public operation API reuses the existing action types to retain trajectory fields, orbit
-progress, navigation cancellation, measured results, and feedback. `execute_waypoint_mission`
-retains its public contract and derives all offsets from one mission-start position.
+The file client sends geographic mission requests to `mission_execution`. The node serializes requests, handles explicit landing preemption, and dispatches to `vehicle_control`. Endpoint scoping expresses application ownership. The deployment's DDS security configuration governs access for external ROS participants. [Command contracts](../../src/mission_execution/README.md)
 
-An explicit `mission_execution/land` request interrupts ordinary work, cancels its active child,
-and waits for a terminal result before dispatching landing. A missing child terminal result blocks
-further dispatch and produces a bounded failure. Endpoint scoping documents ownership; it does
-not enforce DDS access control against external ROS participants.
-
-`vehicle_control` validates and executes the selected operation through its PX4 adapter and publishes
-vehicle state. The flight-test runner also reads that state for measurements. Any resulting test
-intent reenters mission execution. The adapter owns all PX4 messages, topics, and ENU/NED conversion.
-PX4 retains low-level control, preflight checks, and failsafes. Flight commands default to disabled.
+For file requests, `mission_execution` asks the planner to validate the sole matching assignment, then sequences the typed geographic steps. `vehicle_control` projects targets at the setpoint boundary. [GeoJSON handoff](JSON-FLIGHT-PLANS.md)
 
 ## Planned inputs and arbitration
 
-File callers submit GeoJSON content to `mission_execution/execute_flight_plan`. The planner validates the sole matching assignment and returns typed geographic steps. The executor owns action dispatch and progress. The controller projects each fixed geographic target into the estimator frame at the setpoint boundary. [GeoJSON handoff](JSON-FLIGHT-PLANS.md) · [Schema guide](../../src/mission_planner/README.md)
+Dynamic pathing requires an in-flight route replacement contract at mission admission. Admit a replacement against fresh vehicle state, validate the changed geographic route and its recovery path, and confirm that the active child has stopped before dispatching the replacement. The planner owns route validation. The executor owns the transition between routes.
 
-Swarm workload rebalances, operator special instructions, and perception/detection results that affect flight are planned inputs to mission execution. Their runtime arbitration is unimplemented.
-
-The planned priority order is:
+The draft for swarm, operator, and perception inputs proposes this priority order.
 
 1. Safety conditions that require landing.
 2. Urgent special goals or instructions, including a swarm workload rebalance, an operator request,
    or a future detection result requesting a circle around a located person.
 3. The normal planned flight path.
 
-Mission execution is the planned arbitration point. Vehicle control will execute the selected
-operation. PX4 will retain low-level control and failsafes. The current explicit-landing preemption
-implements only the present command contract. It does not implement a future safety classifier or
-urgent-input arbitration.
-
-Plan replacement, equal-priority ordering, source authorization, instruction expiry, detection confidence, interrupted-route resume, and response to conflicting future inputs remain undefined. These policies belong at mission admission before those sources are implemented. Geographic commands require fresh telemetry, coherent geometry, and valid flight authority. Swarm protocols and perception nodes remain unimplemented.
+The draft leaves transport, source authorization, instruction expiry, detection confidence, equal-priority ordering, conflict resolution, and interrupted-route resume open. [Mission admission and arbitration draft](MISSION-ADMISSION-AND-ARBITRATION.md)

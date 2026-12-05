@@ -10,7 +10,6 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/GeographicPosition.msg"
   "msg/GeographicStep.msg"
   "msg/VehicleState.msg"
-  "msg/TrajectoryPoint.msg"
   "msg/SearchRegion.msg"
   "msg/TaskAssignment.msg"
   "msg/VictimReport.msg"
@@ -18,9 +17,6 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "action/NavigateTo.action"
   "action/Land.action"
   "action/HoldGeographic.action"
-  "action/OrbitPoint.action"
-  "action/ExecuteWaypointMission.action"
-  "action/FollowTrajectory.action"
   "action/ExecuteFlightPlan.action"
   "srv/PlanFlight.srv"
   DEPENDENCIES geometry_msgs std_msgs

@@ -10,7 +10,6 @@ import subprocess
 import unittest
 from collections.abc import Callable
 from pathlib import Path
-from typing import cast
 
 import rclpy
 from action_msgs.msg import GoalStatus
@@ -68,14 +67,14 @@ class GpsCases(unittest.TestCase):
     def submit(self, encoded: str) -> ClientGoalHandle:
         """Submit file content through the public mission action."""
         goal = ExecuteFlightPlan.Goal(plan_json=encoded)
-        handle = self.peer.send('execute_flight_plan', ExecuteFlightPlan, goal)
+        handle = self.peer.send(goal)
         self.assertTrue(handle.accepted)
         return handle
 
     def mission_result(self, handle: ClientGoalHandle) -> tuple[int, ExecuteFlightPlan.Result]:
         """Retain the terminal mission status and the typed application verdict."""
         result = self.peer.outcome(handle, RESULT_TIMEOUT_SEC)
-        payload = cast(ExecuteFlightPlan.Result, result.result)
+        payload = result.result
         self.peer.message('mission_result', payload)
         return result.status, payload
 

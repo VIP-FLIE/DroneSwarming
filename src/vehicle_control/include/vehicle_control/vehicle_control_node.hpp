@@ -14,15 +14,12 @@
 #include <thread>
 
 #include "vehicle_control/px4_adapter.hpp"
-#include "vehicle_control/trajectory.hpp"
 
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <swarm_interfaces/action/land.hpp>
 #include <swarm_interfaces/action/hold_geographic.hpp>
-#include <swarm_interfaces/action/follow_trajectory.hpp>
 #include <swarm_interfaces/action/navigate_to.hpp>
-#include <swarm_interfaces/action/orbit_point.hpp>
 #include <swarm_interfaces/action/takeoff.hpp>
 #include <swarm_interfaces/msg/vehicle_state.hpp>
 
@@ -41,31 +38,23 @@ public:
 private:
   using Takeoff = swarm_interfaces::action::Takeoff;
   using NavigateTo = swarm_interfaces::action::NavigateTo;
-  using FollowTrajectory = swarm_interfaces::action::FollowTrajectory;
-  using OrbitPoint = swarm_interfaces::action::OrbitPoint;
   using HoldGeographic = swarm_interfaces::action::HoldGeographic;
   using Land = swarm_interfaces::action::Land;
   using TakeoffHandle = rclcpp_action::ServerGoalHandle<Takeoff>;
   using NavigateHandle = rclcpp_action::ServerGoalHandle<NavigateTo>;
-  using FollowTrajectoryHandle = rclcpp_action::ServerGoalHandle<FollowTrajectory>;
-  using OrbitHandle = rclcpp_action::ServerGoalHandle<OrbitPoint>;
   using HoldHandle = rclcpp_action::ServerGoalHandle<HoldGeographic>;
   using LandHandle = rclcpp_action::ServerGoalHandle<Land>;
 
   enum class GoalKind : std::uint8_t
   {
-    None,
     Takeoff,
     Navigate,
-    FollowTrajectory,
-    Orbit,
     Hold,
     Land
   };
 
-  /// Reserves a validated flight goal and optionally requires valid yaw telemetry.
-  bool reserve_goal(
-    GoalKind kind, bool require_yaw = false, std::optional<GlobalPosition> target = std::nullopt);
+  /// Reserves a geographic goal or an explicit landing under exclusive action ownership.
+  bool reserve_goal(GoalKind kind, std::optional<GlobalPosition> target = std::nullopt);
   /// Applies position, pad, cruise, and authority constraints before geographic reservation.
   bool can_reserve_geographic(
     GoalKind kind, const GlobalPosition & target, const VehicleTelemetry & telemetry) const;
@@ -147,8 +136,6 @@ private:
     const std::chrono::steady_clock::time_point & deadline,
     const std::function<bool()> & is_cancelled,
     std::string & failure_message);
-  /// Sets the active target to the latest finite vehicle position.
-  void hold_current_position();
   /// Publishes vehicle state with local ENU coordinates and freshness flags.
   void publish_state();
   /// Captures matching action evidence and state topic data from one telemetry observation.
@@ -161,47 +148,19 @@ private:
   void enqueue(std::function<void()> job);
   /// Runs queued flight-action jobs until the node shuts down.
   void worker_loop();
-  /// Runs takeoff through Offboard entry, arming, and reaching the target altitude.
-  void execute_takeoff(const std::shared_ptr<TakeoffHandle> & goal_handle);
-  /// Tracks navigation progress and holds position when navigation ends.
-  void execute_navigation(const std::shared_ptr<NavigateHandle> & goal_handle);
-  /// Interpolates timed ENU position and yaw setpoints while monitoring telemetry.
-  void execute_follow_trajectory(
-    const std::shared_ptr<FollowTrajectoryHandle> & goal_handle);
-  /// Lands through PX4 Auto Land, disarms, and confirms Auto Loiter hold.
+  /// Lands through PX4 Auto Land and confirms disarmed Auto Loiter.
   void execute_land(const std::shared_ptr<LandHandle> & goal_handle);
-  /// Commands PX4 Orbit, measures completed revolutions, and restores Offboard hold.
-  void execute_orbit(const std::shared_ptr<OrbitHandle> & goal_handle);
-  /// Returns whether the local-position reference matches the snapshot.
-  bool has_same_local_reference(
-    const VehicleTelemetry & current, const VehicleTelemetry & reference) const;
-  /// Restores Offboard position hold after PX4 exits Orbit under this action's control.
-  bool restore_offboard_after_orbit(std::string & failure_message);
 
   std::shared_ptr<Px4Adapter> px4_adapter_;
   bool enable_flight_commands_{false};
   double setpoint_rate_hz_{20.0};
   double telemetry_timeout_sec_{1.0};
-  double default_navigation_timeout_sec_{30.0};
-  double default_position_tolerance_m_{0.5};
-  double default_yaw_tolerance_rad_{0.2};
-  double max_orbit_radius_m_{20.0};
-  double max_orbit_speed_mps_{3.0};
-  double max_orbit_center_distance_m_{100.0};
   double command_ack_timeout_sec_{2.0};
   double transition_timeout_sec_{5.0};
-  double takeoff_timeout_sec_{30.0};
   std::uint8_t px4_system_id_{1};
   std::string vehicle_id_;
   std::optional<GeographicMotion> geographic_motion_;
   std::uint64_t reserved_source_epoch_{0};
-  std::uint64_t stream_source_epoch_{0};
-  Position reserved_start_position_{};
-  double reserved_start_yaw_rad_{0.0};
-  Position target_position_{};
-  std::optional<Position> look_at_position_enu_;
-  std::optional<double> target_yaw_rad_;
-  std::chrono::steady_clock::time_point look_at_setpoint_updated_at_{};
   bool goal_active_{false};
   bool landing_command_started_{false};
   bool stream_requested_{false};
@@ -219,8 +178,6 @@ private:
   rclcpp::TimerBase::SharedPtr state_timer_;
   rclcpp_action::Server<Takeoff>::SharedPtr takeoff_server_;
   rclcpp_action::Server<NavigateTo>::SharedPtr navigation_server_;
-  rclcpp_action::Server<FollowTrajectory>::SharedPtr follow_trajectory_server_;
-  rclcpp_action::Server<OrbitPoint>::SharedPtr orbit_server_;
   rclcpp_action::Server<HoldGeographic>::SharedPtr hold_server_;
   rclcpp_action::Server<Land>::SharedPtr land_server_;
 };

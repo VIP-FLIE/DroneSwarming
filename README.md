@@ -26,7 +26,7 @@ The [solo GPS usage guide](docs/usage/SOLO-GPS.md) covers the workspace build, p
 
 The [reference route](tests/fixtures/gps_mission/solo.geojson) uses `uav_1` and the `vip_windy_solo_v1` simulated site. Its five steps are takeoff, outbound navigation, settled hold, return, and guarded landing. The [dual fixture](tests/fixtures/gps_mission/dual.geojson) is valid for offline schema checks and fails execution with no actuation. [Author and submit a plan](docs/usage/SOLO-GPS.md#read-and-adapt-a-mission-file)
 
-The installed file client completed the route against the synthetic DDS peer. Stock DDS-only PX4 SITL passed passive startup and assignment rejection. Physical motion in SITL remains blocked by the GCS-dependent stock preflight check. [Verification record](docs/implementation/GPS-SOLO-INTEGRATION.md)
+The installed file client completed the route against the synthetic DDS peer. Stock Gazebo X500 passed passive startup and assignment rejection over DDS. Its preflight checks require a GCS connection. PX4 software SIH supports active DDS-only runs with variable qualification outcomes. [Verification record](docs/implementation/GPS-SOLO-INTEGRATION.md)
 
 ## Architecture
 
@@ -38,22 +38,21 @@ One application instance launches the planner, executor, and controller for one 
 | `swarm_geometry` | Geographic projection and the installed solo site profile. |
 | `mission_planner` | Validates the complete GeoJSON route and returns typed geographic steps. |
 | `vehicle_control` | PX4 adapter, state publication, frame conversion, and execution of internal vehicle operations. |
-| `mission_execution` | Sole application command authority. Admits intent, checks state, serializes operations, preempts for landing, and executes waypoint missions. |
-| `flight_test` | Sends all flight-test intent through mission execution and records read-only vehicle telemetry. |
+| `mission_execution` | Sole application command authority. Validates and executes geographic missions and handles landing preemption. |
 | `swarm_coordination` | Empty scaffold for future peer health and task coordination. |
 | `drone_bringup` | Launches the application nodes with separate application namespace and PX4 topic-prefix settings. |
 
 PX4 retains low-level flight control, preflight checks, and failsafes. `vehicle_control` sends position setpoints in Offboard mode. `mission_execution` uses ROS 2 actions and does not depend on PX4 messages.
 
 - File clients submit to `/mission_execution/execute_flight_plan` under the application namespace. The executor validates and sequences geographic actions. [File contract](src/mission_planner/README.md)
-- Standalone clients use `/execute_waypoint_mission` or `/mission_execution/{takeoff,navigate_to,follow_trajectory,orbit_point,land}`. The executor owns the internal `vehicle_control/*` actions. [Action contracts](src/mission_execution/README.md)
-- Local actions and telemetry use ENU in meters. The PX4 adapter maps east, north, up to north, east, down. The PX4 topic prefix and application namespace are independent. [Architecture](docs/architecture/README.md)
+- Operators can request explicit landing through `/mission_execution/land` under the application namespace. The executor owns the internal `vehicle_control/*` actions. [Action contracts](src/mission_execution/README.md)
+- Local telemetry uses ENU in meters. The PX4 adapter maps east, north, up to north, east, down. The PX4 topic prefix and application namespace are independent. [Architecture](docs/architecture/README.md)
 
 ## Run logs
 
 Each simulation run uses `run-logs/<UTC timestamp>/` on the host. The simulation container mounts this directory at `/workspace/run-logs`, so `scripts/sim down` and container recreation preserve the files.
 
-The run directory contains `run-info.txt`, host terminal transcripts in `console/`, ROS log files in `ros/`, PX4 ULog files in `px4/log/`, and per-case flight test artifacts in `flight-tests/`. The `scripts/tmux-session` panes share one run ID. `scripts/sim-shell` creates a new run ID when `DRONE_RUN_ID` is unset.
+The run directory contains `run-info.txt`, host terminal transcripts in `console/`, ROS log files in `ros/`, and PX4 ULog files in `px4/log/`. The headless and synthetic DDS test wrappers write their own run directories. The `scripts/tmux-session` panes share one run ID. `scripts/sim-shell` creates a new run ID when `DRONE_RUN_ID` is unset.
 
 To use one run ID across separate host terminals, create it once and copy the printed export command into each terminal:
 
@@ -83,7 +82,7 @@ The v1.17 Offboard topic and timestamp behavior follows the [PX4 v1.17 ROS 2 Off
 - [Linux and Docker setup](docs/setup/LINUX.md)
 - [Simulation architecture](docs/simulation/HOW-IT-WORKS.md)
 - [Simulation fidelity](docs/simulation/SIMULATION-FIDELITY.md)
-- [Individual flight tests](docs/testing/README.md)
+- [Test workflows](docs/testing/README.md)
 - [Gazebo world resources](worlds/README.md)
 - [Swarm development stages](docs/swarm/SWARM.md)
 - [Neovim LSP setup](docs/development/NEOVIM.md)

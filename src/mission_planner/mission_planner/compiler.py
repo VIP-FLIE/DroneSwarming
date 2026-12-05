@@ -1,5 +1,5 @@
 # Portions Copyright (c) 2026, vijaymanbajracharya. See LICENSE.sar-drone.
-"""Compile explicit fleet assignments into one vehicle's mission-origin offsets."""
+"""Read legacy assignments for offline conversion to geographic flight plans."""
 
 import math
 import re
@@ -8,7 +8,6 @@ from typing import Literal, cast
 
 from swarm_geometry.geography import (
     GeographicOrigin,
-    enu_to_geographic,
     geographic_to_enu,
 )
 
@@ -16,7 +15,6 @@ from .flight_plan import (
     MAXIMUM_ACCEPTANCE_RADIUS_M,
     CircleOrbit,
     JsonValue,
-    decode_document,
     expand_path,
     finite_number,
     object_fields,
@@ -27,63 +25,8 @@ from .lawnmower import MAXIMUM_MISSION_WAYPOINTS, Point
 MAXIMUM_ASSIGNMENTS: int = 64
 HARD_MAXIMUM_ALTITUDE_M: float = 120.0
 HARD_MAXIMUM_DISTANCE_M: float = 1000.0
-MAXIMUM_ORBIT_TIMEOUT_SEC: float = 600.0
-MINIMUM_ORBIT_TIMEOUT_SEC: float = 60.0
-ORBIT_APPROACH_MARGIN_SEC: float = 30.0
-MAXIMUM_ORBIT_ACCELERATION_MPS2: float = 2.0
 VEHICLE_ID_PATTERN: re.Pattern[str] = re.compile(r'[A-Za-z][A-Za-z0-9_-]{0,63}\Z')
 Frame = Literal['local_enu', 'relative_enu', 'relative_body', 'shared_enu', 'wgs84']
-
-
-@dataclass(frozen=True)
-class PlanningLimits:
-    """Bound each vehicle's flight and retain the execution boundary's orbit limits."""
-
-    maximum_altitude_m: float = 30.0
-    maximum_distance_m: float = 100.0
-    maximum_orbit_radius_m: float = 20.0
-    maximum_orbit_speed_mps: float = 3.0
-    maximum_orbit_center_distance_m: float = 100.0
-
-    def __post_init__(self) -> None:
-        """Reject non-finite limits and values beyond the inherited hard bounds."""
-        limits: tuple[tuple[float, float], ...] = (
-            (self.maximum_altitude_m, HARD_MAXIMUM_ALTITUDE_M),
-            (self.maximum_distance_m, HARD_MAXIMUM_DISTANCE_M),
-            (self.maximum_orbit_radius_m, HARD_MAXIMUM_DISTANCE_M),
-            (self.maximum_orbit_speed_mps, 10.0),
-            (self.maximum_orbit_center_distance_m, HARD_MAXIMUM_DISTANCE_M),
-        )
-        if any(not math.isfinite(value) or not 0.0 < value <= maximum for value, maximum in limits):
-            raise ValueError('invalid planner altitude, distance, radius, or speed limit')
-
-
-@dataclass(frozen=True)
-class StartingPosition:
-    """Capture local coordinates and an optional validated geographic frame reference."""
-
-    east_m: float
-    north_m: float
-    up_m: float
-    reference: GeographicOrigin | None = None
-
-    def __post_init__(self) -> None:
-        """Reject unavailable or non-finite local coordinates before compiling a plan."""
-        if not all(math.isfinite(value) for value in (self.east_m, self.north_m, self.up_m)):
-            raise ValueError('starting local_enu position must be finite')
-
-
-@dataclass(frozen=True)
-class MissionInstructions:
-    """Describe only selected high-level operations, with offsets from one start position."""
-
-    takeoff_altitude_m: float
-    waypoint_offsets: tuple[tuple[float, float, float], ...]
-    position_tolerance_m: float
-    orbit_center_offset: tuple[float, float, float] | None
-    orbit_radius_m: float = 0.0
-    orbit_speed_mps: float = 0.0
-    orbit_timeout_sec: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -263,78 +206,3 @@ def select_intent(
     if selected is None:
         raise ValueError(f'no mission assignment for vehicle {vehicle_id}')
     return selected
-
-
-def compile_plan(
-    plan_json: str,
-    vehicle_id: str,
-    start: StartingPosition,
-    limits: PlanningLimits = PlanningLimits(),
-) -> MissionInstructions:
-    """Translate the selected intent into offsets from this vehicle's captured mission start."""
-    intent: FlightIntent = select_intent(decode_document(plan_json), vehicle_id)
-    if intent.frame == 'relative_body':
-        raise ValueError('body-relative geometry requires offline conversion with a heading sample')
-    if intent.origin is not None and start.reference is None:
-        raise ValueError('GPS or shared-origin flight requires a valid geographic reference')
-    takeoff_climb_m: float = intent.takeoff_altitude_m
-    if intent.frame == 'local_enu':
-        takeoff_climb_m -= start.up_m
-    if not 0.0 < takeoff_climb_m <= limits.maximum_altitude_m:
-        raise ValueError('takeoff climb exceeds the configured altitude limit')
-
-    def offset(point: Point) -> tuple[float, float, float]:
-        """Convert a canonical path point into the captured vehicle-start coordinate contract."""
-        if intent.origin is not None and start.reference is not None:
-            height_m: float = 0.0 if intent.frame == 'wgs84' else intent.takeoff_altitude_m
-            geographic: GeographicOrigin = enu_to_geographic(*point, height_m, intent.origin)
-            east_m, north_m, up_m = geographic_to_enu(geographic, start.reference)
-            return east_m - start.east_m, north_m - start.north_m, up_m - start.up_m
-        if intent.frame == 'relative_enu':
-            return point.east_m, point.north_m, intent.takeoff_altitude_m
-        return point.east_m - start.east_m, point.north_m - start.north_m, takeoff_climb_m
-
-    def validate_offset(position: tuple[float, float, float], radius_m: float = 0.0) -> None:
-        """Check the entire selected path envelope before mission execution can take off."""
-        if not all(math.isfinite(value) for value in position):
-            raise ValueError('translated coordinates must be finite')
-        if math.hypot(position[0], position[1]) + radius_m > limits.maximum_distance_m:
-            raise ValueError('path exceeds the configured horizontal distance from mission start')
-        if not 0.0 < position[2] <= limits.maximum_altitude_m:
-            raise ValueError(
-                'path altitude must be above mission start and within the configured limit'
-            )
-
-    offsets: tuple[tuple[float, float, float], ...] = tuple(
-        offset(point) for point in intent.waypoints
-    )
-    for position in offsets:
-        validate_offset(position)
-    if intent.orbit is None:
-        return MissionInstructions(takeoff_climb_m, offsets, intent.acceptance_radius_m, None)
-    orbit: CircleOrbit = intent.orbit
-    center: tuple[float, float, float] = offset(orbit.center)
-    validate_offset(center, orbit.radius_m)
-    if (
-        math.hypot(center[0] + start.east_m, center[1] + start.north_m)
-        > limits.maximum_orbit_center_distance_m
-    ):
-        raise ValueError('orbit center exceeds the vehicle-control local-origin distance limit')
-    if (
-        orbit.radius_m > limits.maximum_orbit_radius_m
-        or orbit.speed_m_s > limits.maximum_orbit_speed_mps
-        or orbit.speed_m_s**2 / orbit.radius_m >= MAXIMUM_ORBIT_ACCELERATION_MPS2
-    ):
-        raise ValueError('orbit exceeds configured radius, speed, or acceleration limits')
-    timeout_sec: float = math.tau * orbit.radius_m / orbit.speed_m_s + ORBIT_APPROACH_MARGIN_SEC
-    if not math.isfinite(timeout_sec) or timeout_sec > MAXIMUM_ORBIT_TIMEOUT_SEC:
-        raise ValueError('orbit duration exceeds the 600 second planning limit')
-    return MissionInstructions(
-        takeoff_climb_m,
-        offsets,
-        intent.acceptance_radius_m,
-        center,
-        orbit.radius_m,
-        orbit.speed_m_s,
-        max(MINIMUM_ORBIT_TIMEOUT_SEC, timeout_sec),
-    )

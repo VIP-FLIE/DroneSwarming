@@ -1,7 +1,7 @@
 # Request PX4's controlled landing procedure. Zero selects the configured default.
 # timeout_sec is measured in seconds. Cancellation is rejected after the PX4 land command is sent.
 float32 timeout_sec
-# False selects the original standalone behavior.
+# True selects the pad guard. False selects explicit landing outside geographic authority.
 bool use_geographic_target
 swarm_interfaces/GeographicPosition geographic_target
 ---

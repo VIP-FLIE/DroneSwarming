@@ -81,7 +81,7 @@ Minimality does not permit skipping validation, error handling, or required test
 
 ## ROS 2 and PX4 boundaries
 
-- Store and dispatch GPS mission targets as WGS84 latitude/longitude and explicitly named AMSL altitude. Keep `local_enu` for estimator telemetry, legacy standalone actions, and conversion at the adapter boundary. X is east, Y is north, and Z is up.
+- Store and dispatch GPS mission targets as WGS84 latitude/longitude and explicitly named AMSL altitude. Keep `local_enu` for estimator telemetry and conversion at the adapter boundary. X is east, Y is north, and Z is up.
 - Keep PX4-specific message types and DDS topic handling inside `vehicle_control`.
 - Keep PX4-to-application frame conversion inside the `vehicle_control` PX4 adapter. Convert application `(east, north, up)` positions to PX4 `(north, east, down)` at that boundary.
 - Keep `vehicle_control` as the only application package that depends on `px4_msgs`.

@@ -8,7 +8,7 @@ Use these prompts on local branches descended from `codex/gps-solo-rebuild`. The
 | [Planner and offline migration](01-PLANNER.md) | `src/mission_planner/` | Reviewed contract |
 | [Mission executor](02-EXECUTOR.md) | `src/mission_execution/` | Reviewed contract and stub child interfaces |
 | [DDS vehicle control](03-VEHICLE-CONTROL.md) | `src/vehicle_control/` and `src/drone_bringup/launch/single_vehicle.launch.py` | Reviewed contract |
-| [Torture tests and SITL](04-QUALIFICATION.md) | `src/flight_test/`, bringup test files, `tests/` outside shared fixtures, test wrappers and testing docs | Historical extraction can begin now. API migration starts at the contract. Integrated runs require the application workstreams. |
+| [Torture tests and SITL](04-QUALIFICATION.md) | Bringup test files, `tests/` outside shared fixtures, test wrappers and testing docs | Historical extraction can begin now. API migration starts at the contract. Integrated runs require the application workstreams. |
 | [Raspberry Pi image](05-PI-IMAGE.md) | `deploy/pi/`, Pi smoke script and Pi deployment doc | Packaging can begin now. The final smoke check needs the merged application and launch dependency closure. |
 
 Create a separate local branch and worktree per parallel lane from the exact reviewed contract commit. Build one merged interface revision in every overlay. Each agent records its starting SHA, touched files, test commands and outcomes, unresolved decisions and any proposed shared contract change. Route shared-file patches through the integration lead. If common interfaces change, land one updated contract and rebase or merge it into each local workstream before further integration.

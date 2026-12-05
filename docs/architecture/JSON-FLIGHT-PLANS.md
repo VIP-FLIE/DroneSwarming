@@ -26,6 +26,6 @@ The planner checks site association, containment, coordinate bounds, feasible ti
 
 The executor sends one geographic child at a time and receives completion evidence for each step. The controller projects the requested WGS84 target into the current estimator ENU frame and converts ENU to PX4 NED for DDS setpoints. Takeoff checks the pad and planned climb. Landing checks the approach and the touchdown observation. PX4 retains preflight, low-level control and failsafes.
 
-Legacy relative documents can be converted offline using labeled context. Standalone typed local actions retain the `local_enu` convention with east, north and up in meters. The application mission path uses ROS 2 and PX4 DDS Offboard.
+Legacy relative documents can be converted offline using labeled context. Local telemetry retains the `local_enu` convention with east, north, and up in meters. The application mission path uses ROS 2 and PX4 DDS Offboard.
 
 [Wire fields and endpoints](../../src/swarm_interfaces/README.md) · [Solo and dual fixtures](../../tests/fixtures/gps_mission)

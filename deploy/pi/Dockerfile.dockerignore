@@ -1,7 +1,6 @@
 **
 !src/
 !src/**
-src/flight_test
 src/swarm_coordination
 src/**/test
 src/**/__pycache__

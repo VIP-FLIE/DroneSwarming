@@ -16,13 +16,10 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
-#include <swarm_interfaces/action/execute_waypoint_mission.hpp>
 #include <swarm_interfaces/action/execute_flight_plan.hpp>
-#include <swarm_interfaces/action/follow_trajectory.hpp>
 #include <swarm_interfaces/action/hold_geographic.hpp>
 #include <swarm_interfaces/action/land.hpp>
 #include <swarm_interfaces/action/navigate_to.hpp>
-#include <swarm_interfaces/action/orbit_point.hpp>
 #include <swarm_interfaces/action/takeoff.hpp>
 #include <swarm_interfaces/msg/geographic_step.hpp>
 #include <swarm_interfaces/msg/vehicle_state.hpp>
@@ -41,8 +38,6 @@ public:
   ~MissionExecutionNode() override;
 
 private:
-  using Mission = swarm_interfaces::action::ExecuteWaypointMission;
-  using MissionHandle = rclcpp_action::ServerGoalHandle<Mission>;
   using FlightPlan = swarm_interfaces::action::ExecuteFlightPlan;
   using FlightPlanHandle = rclcpp_action::ServerGoalHandle<FlightPlan>;
   using PlanFlight = swarm_interfaces::srv::PlanFlight;
@@ -50,6 +45,7 @@ private:
   using GeographicStep = swarm_interfaces::msg::GeographicStep;
   using SteadyClock = std::chrono::steady_clock;
   using Land = swarm_interfaces::action::Land;
+  using LandHandle = rclcpp_action::ServerGoalHandle<Land>;
 
   /// Carries the observed terminal state and cause after a geographic action.
   struct GeographicStageOutcome
@@ -61,15 +57,11 @@ private:
   };
 
   /// Reserves one command or schedules landing ahead of the interrupted command.
-  bool reserve_command(
-    bool is_goal_valid, bool is_landing = false, bool is_geographic_mission = false);
+  bool reserve_command(bool is_goal_valid, bool is_landing = false);
   /// Reports shutdown or a pending landing that interrupts ordinary flight work.
   bool command_is_interrupted();
-  /// Returns a diagnostic when state cannot support the selected operation.
-  std::string state_error(bool is_takeoff, bool is_landing, bool requires_yaw);
-  /// Captures one finite position after waiting for fresh application telemetry.
-  swarm_interfaces::msg::VehicleState starting_state(
-    const std::function<bool()> & is_interrupted);
+  /// Requires fresh local position before explicit landing outside geographic authority.
+  std::string landing_state_error();
   /// Keeps geographic receive age tied to a current, advancing source sample.
   void receive_state(const VehicleState & message);
   /// Returns the latest coherent position within the monotonic freshness budget.
@@ -91,31 +83,16 @@ private:
   /// Resolves an explicit landing queued during geographic authority using the pad guard.
   bool execute_priority_geographic_landing(
     const std::shared_ptr<rclcpp_action::ServerGoalHandle<Land>> & goal_handle);
-  /// Creates a public operation endpoint with shared command admission.
-  template<typename ActionT>
-  typename rclcpp_action::Server<ActionT>::SharedPtr create_operation_server(
-    const std::string & name,
-    const typename rclcpp_action::Client<ActionT>::SharedPtr & client,
-    bool is_landing = false);
-  /// Checks state, dispatches one operation, and preserves child feedback and result fields.
-  template<typename ActionT>
-  void execute_operation(
-    const std::shared_ptr<rclcpp_action::ServerGoalHandle<ActionT>> & goal_handle,
-    const typename rclcpp_action::Client<ActionT>::SharedPtr & client, bool is_landing);
+  /// Routes explicit landing through the geographic guard when a plan owns flight authority.
+  void execute_landing(const std::shared_ptr<LandHandle> & goal_handle);
   /// Queues admitted command work for execution outside ROS callbacks.
   void enqueue(std::function<void()> job, bool is_landing = false);
   /// Runs queued command jobs until the node shuts down.
   void worker_loop();
-  /// Executes takeoff, mission-origin waypoint navigation, and optional landing.
-  void execute_mission(
-    const std::shared_ptr<MissionHandle> & goal_handle,
-    const std::shared_ptr<const Mission::Goal> & goal);
-
   double telemetry_timeout_sec_{1.0};
   double starting_position_timeout_sec_{10.0};
   double action_server_timeout_sec_{10.0};
   double child_result_timeout_sec_{90.0};
-  double default_waypoint_timeout_sec_{30.0};
   double maximum_plan_altitude_m_{30.0};
   double maximum_plan_distance_m_{100.0};
   std::string vehicle_id_;
@@ -130,7 +107,6 @@ private:
   std::shared_ptr<std::atomic<bool>> child_pending_{std::make_shared<std::atomic<bool>>(false)};
   std::mutex command_mutex_;
   std::mutex state_mutex_;
-  std::condition_variable state_condition_;
   swarm_interfaces::msg::VehicleState latest_vehicle_state_;
   bool has_vehicle_state_{false};
   SteadyClock::time_point vehicle_state_received_{};
@@ -144,18 +120,11 @@ private:
   bool worker_stopping_{false};
   std::thread worker_thread_;
 
-  rclcpp_action::Server<Mission>::SharedPtr mission_server_;
   rclcpp_action::Server<FlightPlan>::SharedPtr flight_plan_server_;
   rclcpp::Client<PlanFlight>::SharedPtr planner_client_;
-  rclcpp_action::Server<swarm_interfaces::action::Takeoff>::SharedPtr takeoff_server_;
-  rclcpp_action::Server<swarm_interfaces::action::NavigateTo>::SharedPtr navigation_server_;
-  rclcpp_action::Server<swarm_interfaces::action::FollowTrajectory>::SharedPtr trajectory_server_;
-  rclcpp_action::Server<swarm_interfaces::action::OrbitPoint>::SharedPtr orbit_server_;
   rclcpp_action::Server<swarm_interfaces::action::Land>::SharedPtr land_server_;
   rclcpp_action::Client<swarm_interfaces::action::Takeoff>::SharedPtr takeoff_client_;
   rclcpp_action::Client<swarm_interfaces::action::NavigateTo>::SharedPtr navigation_client_;
-  rclcpp_action::Client<swarm_interfaces::action::FollowTrajectory>::SharedPtr trajectory_client_;
-  rclcpp_action::Client<swarm_interfaces::action::OrbitPoint>::SharedPtr orbit_client_;
   rclcpp_action::Client<Land>::SharedPtr land_client_;
   rclcpp_action::Client<swarm_interfaces::action::HoldGeographic>::SharedPtr hold_client_;
   rclcpp::Subscription<swarm_interfaces::msg::VehicleState>::SharedPtr state_subscription_;

@@ -21,7 +21,8 @@ startup="$px4_build/etc/init.d-posix/rcS"
 runtime="$(mktemp -d /tmp/drone-gps-sitl-XXXXXX)"
 export ROS_LOG_DIR=/artifacts/ros
 mkdir -p -- "$ROS_LOG_DIR" /artifacts/{console,px4-log}
-cp -- "$repository_root"/tests/fixtures/gps_mission/* /artifacts/
+cp -- "$repository_root"/tests/fixtures/gps_mission/* \
+    "$repository_root/src/swarm_geometry/swarm_geometry/vip_windy_solo_v1.json" /artifacts/
 simulator_inputs=()
 export PX4_PARAM_SDLOG_MODE=2
 if [[ "$profile" == sih ]]; then

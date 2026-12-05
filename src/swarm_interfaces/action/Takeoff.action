@@ -1,6 +1,6 @@
-# Vertical climb in meters above the position captured when this goal is accepted.
+# Reserved legacy field. Geographic takeoff uses the AMSL target altitude.
 float32 altitude_m
-# False selects the original standalone behavior.
+# Geographic takeoff requires true.
 bool use_geographic_target
 swarm_interfaces/GeographicPosition geographic_target
 float32 timeout_sec

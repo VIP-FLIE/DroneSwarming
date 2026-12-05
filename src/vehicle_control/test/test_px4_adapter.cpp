@@ -21,12 +21,12 @@
 namespace vehicle_control
 {
 
-TEST(Px4Adapter, PublishesCompleteOrbitCommandParameters)
+TEST(Px4Adapter, PublishesCurrentPositionLandingCommand)
 {
   rclcpp::init(0, nullptr);
   {
     const std::shared_ptr<rclcpp::Node> node = std::make_shared<rclcpp::Node>(
-      "px4_orbit_command_test");
+      "px4_landing_command_test");
     Px4Adapter adapter(*node, "/fmu", 7);
     std::vector<px4_msgs::msg::VehicleCommand> published_commands;
     const rclcpp::QoS command_qos =
@@ -50,9 +50,7 @@ TEST(Px4Adapter, PublishesCompleteOrbitCommandParameters)
     }
     ASSERT_EQ(1U, command_subscription->get_publisher_count());
 
-    const GlobalPosition center{42.1, -71.2, 125.5};
-    const std::uint64_t generation = adapter.publish_orbit_command(-6.0, 1.25F, 0, center, 9876);
-    static_cast<void>(generation);
+    adapter.publish_land_command(9876);
     const std::chrono::steady_clock::time_point message_deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (published_commands.empty() && std::chrono::steady_clock::now() < message_deadline) {
@@ -62,14 +60,14 @@ TEST(Px4Adapter, PublishesCompleteOrbitCommandParameters)
 
     ASSERT_EQ(1U, published_commands.size());
     const px4_msgs::msg::VehicleCommand & command = published_commands.front();
-    EXPECT_EQ(px4_msgs::msg::VehicleCommand::VEHICLE_CMD_DO_ORBIT, command.command);
-    EXPECT_FLOAT_EQ(-6.0F, command.param1);
-    EXPECT_FLOAT_EQ(1.25F, command.param2);
+    EXPECT_EQ(px4_msgs::msg::VehicleCommand::VEHICLE_CMD_NAV_LAND, command.command);
+    EXPECT_FLOAT_EQ(0.0F, command.param1);
+    EXPECT_FLOAT_EQ(0.0F, command.param2);
     EXPECT_FLOAT_EQ(0.0F, command.param3);
     EXPECT_TRUE(std::isnan(command.param4));
-    EXPECT_DOUBLE_EQ(center.latitude_deg, command.param5);
-    EXPECT_DOUBLE_EQ(center.longitude_deg, command.param6);
-    EXPECT_FLOAT_EQ(static_cast<float>(center.altitude_amsl_m), command.param7);
+    EXPECT_TRUE(std::isnan(command.param5));
+    EXPECT_TRUE(std::isnan(command.param6));
+    EXPECT_TRUE(std::isnan(command.param7));
     EXPECT_EQ(7U, command.target_system);
     executor.remove_node(node);
   }

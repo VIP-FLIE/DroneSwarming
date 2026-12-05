@@ -50,7 +50,6 @@ digraph CurrentSystem {
 
   file [label="Solo GeoJSON + submission CLI", fillcolor="#ffd166"];
   caller [label="External mission callers", fillcolor="#ffd166"];
-  tests [label="flight_test\nintent + read-only metrics", fillcolor="#f0abfc"];
 
   agent [label="Micro XRCE-DDS Agent", fillcolor="#a7f3d0"];
   px4 [label="PX4 SITL\nOffboard + failsafes", fillcolor="#bbf7d0"];
@@ -60,9 +59,7 @@ digraph CurrentSystem {
   mission -> planner [label="GeoJSON + identity + start state"];
   planner -> mission [label="typed geographic steps"];
   bringup -> planner [label="launches", style=dashed, color="#94a3b8"];
-  caller -> mission [label="public command actions"];
-  tests -> mission [label="public command actions"];
-  control -> tests [label="read-only vehicle state"];
+  caller -> mission [label="explicit landing"];
   mission -> control [label="vehicle_control/* actions"];
   control -> mission [label="vehicle state"];
   bringup -> mission [label="launches", style=dashed, color="#94a3b8"];

@@ -31,6 +31,10 @@ class FlightPlanTests(unittest.TestCase):
         )
         self.assertEqual(points, ((0, 0), (6, 0), (3, 5), (0, 0)))
 
+    def test_rejects_consecutive_waypoints_at_the_same_position(self) -> None:
+        with self.assertRaisesRegex(ValueError, 'consecutive waypoints must differ'):
+            self._parse({'type': 'waypoints', 'points': [[0.0, 1], [-0.0, 1]]})
+
     def test_circle_is_planned_as_a_px4_orbit(self) -> None:
         plan_json: str = json.dumps(
             self.base_plan

@@ -25,8 +25,6 @@ class CommandEndpoints(unittest.TestCase):
         operations: dict[str, str] = {
             'takeoff': 'Takeoff',
             'navigate_to': 'NavigateTo',
-            'follow_trajectory': 'FollowTrajectory',
-            'orbit_point': 'OrbitPoint',
             'land': 'Land',
         }
         expected_internal: dict[str, list[str]] = {
@@ -36,16 +34,12 @@ class CommandEndpoints(unittest.TestCase):
         expected_internal[f'{namespace}/vehicle_control/hold_geographic'] = [
             'swarm_interfaces/action/HoldGeographic'
         ]
-        expected_public: dict[str, list[str]] = {
-            f'{namespace}/mission_execution/{name}': [f'swarm_interfaces/action/{action}']
-            for name, action in operations.items()
+        expected_public = {
+            f'{namespace}/mission_execution/execute_flight_plan': [
+                'swarm_interfaces/action/ExecuteFlightPlan'
+            ],
+            f'{namespace}/mission_execution/land': ['swarm_interfaces/action/Land'],
         }
-        expected_public[f'{namespace}/mission_execution/execute_flight_plan'] = [
-            'swarm_interfaces/action/ExecuteFlightPlan'
-        ]
-        expected_public[f'{namespace}/execute_waypoint_mission'] = [
-            'swarm_interfaces/action/ExecuteWaypointMission'
-        ]
         with tempfile.TemporaryFile(mode='w+') as launch_log:
             process = subprocess.Popen(
                 [

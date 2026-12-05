@@ -14,7 +14,6 @@
   <exec_depend>mission_planner</exec_depend>
   <test_depend>action_msgs</test_depend>
   <test_depend>ament_index_python</test_depend>
-  <test_depend>geometry_msgs</test_depend>
   <test_depend>rclpy</test_depend>
   <test_depend>swarm_interfaces</test_depend>
   <export>

@@ -15,9 +15,7 @@ find_package(swarm_geometry REQUIRED)
 add_library(vehicle_control_core
   src/coordinates.cpp
   src/geographic_flight.cpp
-  src/orbit_progress.cpp
   src/px4_adapter.cpp
-  src/trajectory.cpp
   src/vehicle_control_node.cpp
 )
 target_include_directories(vehicle_control_core PUBLIC include)
@@ -47,17 +45,6 @@ if(BUILD_TESTING)
   target_compile_features(test_coordinates PRIVATE cxx_std_17)
   enable_project_cpp_diagnostics(test_coordinates)
   target_link_libraries(test_coordinates vehicle_control_core)
-
-  ament_add_gtest(test_orbit_progress test/test_orbit_progress.cpp)
-  target_compile_features(test_orbit_progress PRIVATE cxx_std_17)
-  enable_project_cpp_diagnostics(test_orbit_progress)
-  target_link_libraries(test_orbit_progress vehicle_control_core)
-
-  ament_add_gtest(test_trajectory test/test_trajectory.cpp)
-  target_compile_features(test_trajectory PRIVATE cxx_std_17)
-  enable_project_cpp_diagnostics(test_trajectory)
-  ament_target_dependencies(test_trajectory SYSTEM swarm_interfaces)
-  target_link_libraries(test_trajectory vehicle_control_core)
 
   ament_add_gtest(test_px4_adapter test/test_px4_adapter.cpp)
   target_compile_features(test_px4_adapter PRIVATE cxx_std_17)

@@ -8,7 +8,7 @@ string site_profile
 ---
 bool success
 string message
-# Every offset uses the request's single starting position in local_enu meters.
+# Reserved legacy response fields. Geographic plans use steps below.
 float32 takeoff_altitude_m
 geometry_msgs/Point[] waypoint_offsets
 float32 position_tolerance_m

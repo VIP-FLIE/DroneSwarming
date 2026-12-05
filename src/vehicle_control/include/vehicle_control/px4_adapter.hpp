@@ -81,10 +81,6 @@ public:
   void publish_position_setpoint(
     const Position & position_enu, std::int64_t timestamp_us,
     std::optional<double> yaw_enu_rad = std::nullopt);
-  /// Publishes a PX4 orbit command with its center expressed in WGS84.
-  std::uint64_t publish_orbit_command(
-    double signed_radius_m, float tangential_speed_mps, std::uint8_t yaw_behavior,
-    const GlobalPosition & center, std::int64_t timestamp_us);
   /// Requests PX4's current-position descent at the confirmed landing approach.
   std::uint64_t publish_land_command(std::int64_t timestamp_us);
   /// Publishes a PX4 command and returns the preceding acknowledgment generation.
