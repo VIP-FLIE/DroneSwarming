@@ -18,8 +18,8 @@ The [solo GPS usage guide](docs/usage/SOLO-GPS.md) covers the workspace build, p
 | Desktop Gazebo and tmux | [Linux setup](docs/setup/LINUX.md) and [tmux panes](docs/development/TMUX.md) |
 | Software-in-the-loop and synthetic DDS tests | [Qualification runner](docs/testing/GPS-SOLO-RUNNER.md) |
 | Raspberry Pi with desktop simulation | [Pi companion and desktop SITL](docs/setup/pi-desktop-sim.md) |
-| Raspberry Pi hardware-in-the-loop | [Pi HITL setup](docs/setup/HITL-PI-SETUP.md) |
-| Raspberry Pi container | [Pi image and passive smoke](docs/setup/PI-DOCKER-DEPLOYMENT.md) |
+| Pixhawk 6X running PX4 v1.17.0 with simulated sensors | [Pi HITL and Ethernet setup](docs/setup/HITL-PI-SETUP.md#commission-a-true-hitl-bench) |
+| Raspberry Pi container | [Native arm64 image, startup and torture tests](docs/setup/PI-DOCKER-DEPLOYMENT.md) |
 | Physical flight | [Commissioning and qualification](docs/setup/PHYSICAL-FLIGHT.md) |
 
 ## Solo GeoJSON mission

@@ -31,7 +31,9 @@ Panes 2 and 3 also work without PX4 or Gazebo running. The application namespace
 ## Select the desktop world and model
 
 ```bash
-PX4_GZ_WORLD=default PX4_GZ_MODEL=x500 ./scripts/tmux-session start
+read -r -p 'Gazebo world [vip_windy]: ' world
+read -r -p 'Gazebo model [vip_x500]: ' model
+PX4_GZ_WORLD="${world:-vip_windy}" PX4_GZ_MODEL="${model:-vip_x500}" ./scripts/tmux-session start
 ```
 
 Put environment assignments before the command to apply them to that invocation. Use the same form with `./scripts/px4-sitl` in a manual pane.

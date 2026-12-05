@@ -6,44 +6,54 @@ In this topology, desktop PX4 SITL and Gazebo Harmonic simulate the controller, 
 | --- | --- |
 | DDS-only regression and SITL qualification | Run the [local qualification wrappers](../testing/GPS-SOLO-RUNNER.md) on the desktop. The runner uses one isolated container and its own loopback agent. |
 | Passive application startup and inspection | Use the [Pi native build](HITL-PI-SETUP.md#build-and-start-the-application) or [arm64 image smoke](PI-DOCKER-DEPLOYMENT.md#check-passive-startup) on the Pi. |
-| Remote desktop PX4 client to a Pi agent | Commission the separate desktop-to-Pi test link, PX4 profile, and observer configuration before using this topology for qualification. |
+| Remote desktop PX4 client to a Pi agent | Use the [passive link procedure](#connect-desktop-px4-to-the-pi-agent). |
 | PX4 on a physical controller with simulated sensors | Follow the [HITL bench prerequisites](HITL-PI-SETUP.md#commission-a-true-hitl-bench). |
+
+The recorded Pi tests passed passive Gazebo telemetry and a five-step SIH software flight through guarded touchdown. Both tests used a private relay between isolated containers. [Companion test evidence](../implementation/GPS-SOLO-INTEGRATION.md#pi-companion-with-desktop-px4)
 
 ## Run the current passive checks
 
-On the desktop, run from the repository root.
+On the desktop, run from the repository root. On the Pi, run the [image startup check](PI-DOCKER-DEPLOYMENT.md#check-passive-startup).
 
 ```bash
 scripts/test-workspace sitl passive
 ```
 
-On the Pi, build and start the application with `enable_flight_commands:=false`. The passive Pi startup requires only the installed overlays or image. No PX4 process or external network connection is required. Check the three namespaced nodes, disabled flight parameter, and zero setpoint count using the native guide or the image smoke wrapper.
+The headless runner uses its own loopback agent and application. For interactive desktop shells, use the [tmux workflow](../development/TMUX.md). [Integration results](../implementation/GPS-SOLO-INTEGRATION.md#dds-only-px4-sitl)
 
-The desktop runner removes the stock simulator link startups that are outside the DDS qualification and preserves PX4 preflight checks and failsafes. The current stock profile blocks active DDS-only flight at its GCS preflight requirement. The standard GUI simulator and tmux wrappers are separate desktop workflows. The qualification runner starts its own PX4, Gazebo, XRCE-DDS Agent and application together. [Integration results](../implementation/GPS-SOLO-INTEGRATION.md#dds-only-px4-sitl)
-
-## Inspect a separately commissioned desktop-to-Pi link
+## Connect desktop PX4 to the Pi agent
 
 ```bash
 ip -4 -br addr
-peer_ip=192.168.50.2
+read -r -p 'Peer IPv4 address on the bench link: ' peer_ip
 ip route get "$peer_ip"
 ping -c 3 "$peer_ip"
 ```
 
-Use the Pi's assigned link address for `peer_ip` on the desktop and the desktop's assigned link address on the Pi. Example addresses on an unused direct Ethernet subnet are desktop `192.168.50.1/24` and Pi `192.168.50.2/24`. The direct link needs no default gateway.
+Use the Pi address as the peer on the desktop and the desktop address as the peer on the Pi. A direct link uses distinct addresses on the same subnet and needs no default gateway.
 
-- Point the PX4 client at the Pi address and commissioned agent UDP port. The simulator default is `8888`.
-- Run `ss -lun` on the Pi and confirm the client session in the agent logs. Restrict this listener to the test interface and desktop peer.
-- Match the ROS domain to the DDS participant's domain. Use the PX4 participant setting and `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` for companion-local discovery.
+Start the [Pi UDP agent](HITL-PI-SETUP.md#start-the-pi-udp-agent) and [passive application](HITL-PI-SETUP.md#inspect-ethernet-telemetry-from-the-container). Run `ss -lun` on the Pi and check its port. Restrict UDP access to the bench link and desktop peer.
 
-[PX4 v1.17 uXRCE-DDS configuration](https://docs.px4.io/v1.17/en/middleware/uxrce_dds)
+In the desktop PX4 shell, restart the client with the Pi address. Use the same DDS domain as the Pi. The route to the Pi must be available inside the desktop simulator's network namespace.
 
-With the Pi overlays sourced, run `ros2 topic list` to find the PX4 topics. The full path ending in `/fmu` is the `px4_topic_prefix`. For the unnamespaced PX4 publisher, the status example is:
+For the interactive desktop container, open `./scripts/tmux-session` and run `./scripts/px4-sitl` in the PX4 pane. Use that pane for the PX4 shell commands. [Desktop tmux session](../development/TMUX.md)
 
-```bash
-ros2 topic echo --once --qos-reliability best_effort /fmu/out/vehicle_status_v1
+```text
+uxrce_dds_client stop
+uxrce_dds_client start -t udp -h PI_IP -p AGENT_PORT
+uxrce_dds_client status
 ```
 
-Use the observed `system_id` as `px4_system_id`. Use `namespace` to place the application endpoints and `vehicle_id` to set the stable application identity. For example, the default PX4 prefix `/fmu` and application namespace `/uav_1` produce the application state topic `/uav_1/vehicle_state`. These two prefixes are independent. [Bringup arguments](../../src/drone_bringup/README.md)
+Replace `PI_IP` with the Pi address and `AGENT_PORT` with the configured port, usually `8888`. Omit a local XRCE-DDS Agent on the desktop for this check. [PX4 v1.17 uXRCE-DDS configuration](https://docs.px4.io/v1.17/en/middleware/uxrce_dds)
 
-Keep commands disabled for inspection. Record the PX4 topic names, controller identity, advancing position/status samples, and matching application state. The isolated qualification wrapper uses its local agent and cannot exercise this remote link. A working remote session establishes connectivity for that setup.
+With the Pi overlays sourced, inspect PX4 and application state.
+
+```bash
+ros2 topic list
+read -r -p 'PX4 topic prefix [/fmu]: ' px4_prefix
+read -r -p 'Application namespace [/uav_1]: ' app_ns
+ros2 topic echo --once --qos-reliability best_effort "${px4_prefix:-/fmu}/out/vehicle_status_v1"
+ros2 topic echo --once "${app_ns:-/uav_1}/vehicle_state"
+```
+
+Record the agent session, observed `system_id`, advancing position and status timestamps, and matching application state. Leave flight commands disabled. [Bringup arguments](../../src/drone_bringup/README.md)

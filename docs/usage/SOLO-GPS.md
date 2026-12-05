@@ -83,8 +83,9 @@ Copy the [reference route](../../tests/fixtures/gps_mission/solo.geojson) and va
 
 ```bash
 fixtures=/workspace/tests/fixtures/gps_mission
-plan=/tmp/practice-route.geojson
-cp "$fixtures/solo.geojson" "$plan"
+read -r -p 'New GeoJSON path [/tmp/practice-route.geojson]: ' plan
+plan=${plan:-/tmp/practice-route.geojson}
+cp -i -- "$fixtures/solo.geojson" "$plan"
 ros2 run mission_planner validate_flight_plan "$plan"
 ros2 run mission_planner validate_flight_plan "$fixtures/dual.geojson"
 ```
@@ -98,17 +99,18 @@ Start by changing `drone_swarming.mission_id` to a new identifier such as `pract
 
 The dual fixture is valid for offline schema checks. The execution service returns `MULTI_VEHICLE_UNSUPPORTED` for it with zero dispatched flight stages. [Schema and legacy conversion](../../src/mission_planner/README.md)
 
-## Run the supported simulation checks
+## Run simulation checks
 
 Use the host terminal at the repository root for these commands. The headless runner uses the same project image and a disposable loopback-only container. It builds the current checkout and writes a new evidence directory. [Build the image](../setup/LINUX.md#build-the-image)
 
 ```bash
 ./scripts/test-workspace sitl passive
 ./scripts/test-workspace sitl dual
+./scripts/test-workspace sitl GPS-10 sih
 ./scripts/test-torture --case normal_file_cli
 ```
 
-- `test-workspace sitl` takes a case name and an optional `calm` or `windy` profile. Passive and dual exercise real PX4 DDS with zero actuation.
+- `test-workspace sitl` takes a case name and a `calm`, `windy`, or `sih` profile. Passive and dual exercise real PX4 DDS with zero actuation. The `sih` profile runs the PX4 quadrotor simulator without Gazebo or a flight controller.
 - `test-torture` accepts `--list` and repeatable `--case` options. `normal_file_cli` observes five completed steps and guarded landing against the synthetic peer.
 
 [Runner commands and verdicts](../testing/GPS-SOLO-RUNNER.md)
@@ -118,9 +120,10 @@ The stock DDS-only x500 profile currently blocks active flight at preflight beca
 An active run requires a commissioned simulation profile, a confirmed pad datum, fresh landed and disarmed telemetry, and PX4 preflight readiness. Use a separate, flight-enabled launch in that qualified simulation environment. The same namespace must appear in the launch settings and the file client command.
 
 ```bash
-app_ns=/solo_demo
-plan=/workspace/tests/fixtures/gps_mission/solo.geojson
-ros2 run mission_planner submit_flight_plan "$plan" --namespace "$app_ns"
+read -r -p 'Application namespace [/solo_demo]: ' app_ns
+read -r -p 'GeoJSON path [/workspace/tests/fixtures/gps_mission/solo.geojson]: ' plan
+ros2 run mission_planner submit_flight_plan \
+  "${plan:-/workspace/tests/fixtures/gps_mission/solo.geojson}" --namespace "${app_ns:-/solo_demo}"
 ```
 
 Read the run ID, completed-step count and result codes from the final client line. The solo success result reports `completed=5` and `outcome=0`. During an active submission, Ctrl-C requests action cancellation and waits for the terminal result. [Integrated evidence and preflight result](../implementation/GPS-SOLO-INTEGRATION.md)

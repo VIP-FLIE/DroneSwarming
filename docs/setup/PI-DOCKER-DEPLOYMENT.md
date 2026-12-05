@@ -4,21 +4,45 @@
 
 The XRCE-DDS agent and PX4 run outside the image.
 
-The arm64 dependency and stripped ROS probes passed. The full emulated image build was stopped during PX4 message generation. Full arm64 application startup remains pending. [Verification handoff](../implementation/agents/06-PI-STARTUP-VERIFICATION.md)
+## Build on the Pi from a workstation
 
-## Build
-
-Build from the repository root at the reviewed integration commit. Choose one image tag and reuse it for the build, startup test and metadata commands. `--platform` selects the output architecture, `--load` imports the result into local Docker, and `APP_REVISION` identifies the input checkout.
-
-Docker Buildx needs access to Ubuntu Ports, the Jazzy apt repository, and the pinned ROS apt-source and `px4_msgs` sources. An amd64 builder needs arm64 emulation.
+Run these commands in Bash on a Linux workstation with Docker Buildx and SSH access to a 64-bit Pi running Docker. The SSH account needs permission to use Docker on the Pi.
 
 ```bash
+read -r -p 'Path to the DroneSwarming checkout: ' repo_dir
+cd -- "$repo_dir"
 git status --short --branch
-image=drone-swarming-pi:local
-docker buildx build --platform linux/arm64 --load \
-  --build-arg APP_REVISION="$(git rev-parse HEAD)" \
-  -f deploy/pi/Dockerfile -t "$image" .
+read -r -p 'Pi SSH target (user@hostname): ' pi_ssh
+read -r -p 'New Docker context name [pi-arm64]: ' pi_context
+pi_context=${pi_context:-pi-arm64}
+docker context create "$pi_context" --docker "host=ssh://$pi_ssh"
+docker --context "$pi_context" version --format '{{.Server.Arch}}'
 ```
+
+Reuse an existing context by setting `pi_context` to its name. Expect `arm64` from the last command. The workstation reads the build context. The Pi runs the build and stores the resulting image. [Docker contexts](https://docs.docker.com/engine/manage-resources/contexts/) · [Docker over SSH](https://docs.docker.com/engine/security/protect-access/)
+
+```bash
+read -r -p 'Local image tag on the Pi [drone-swarming-pi:local]: ' image
+image=${image:-drone-swarming-pi:local}
+revision=$(git rev-parse HEAD)
+test -z "$(git status --porcelain -- src deploy/pi)" &&
+  docker --context "$pi_context" buildx build --builder "$pi_context" --platform linux/arm64 --load \
+    --build-arg "APP_REVISION=$revision" -f deploy/pi/Dockerfile -t "$image" .
+```
+
+| Argument | How to choose it |
+| --- | --- |
+| `--context` | Selects the Pi Docker engine. To use the current engine and its selected builder, omit both `--context` and `--builder`. |
+| `--builder` | Selects the builder for that context, independent of the workstation's previous Buildx selection. |
+| `--platform` | Use `linux/arm64` for the Pi image. An amd64 builder uses emulation. |
+| `--load` | Loads the built image into the selected Docker engine. |
+| `APP_REVISION` | Use the commit for a clean checkout. The test wrapper retrieves the image's source snapshot from Git. |
+| `-t` | Assigns the tag used in later commands. |
+| `.` | Sends the current checkout as the build context. |
+
+## Build inputs
+
+The builder needs Ubuntu Ports, the Jazzy apt repository, and access to the pinned ROS apt-source and `px4_msgs` sources.
 
 | Input | Pin or evidence |
 | --- | --- |
@@ -37,23 +61,39 @@ The build copies the selected ROS shared libraries, launch commands, Python modu
 
 ## Check passive startup
 
-Run the smoke check outside image construction. It starts one container on an isolated network namespace with loopback DDS discovery. The probe checks the arm64 platform, exact node set, non-root runtime, disabled flight commands, requested identity and DDS prefix, passive state samples, zero observed flight output, package manifest, ELF dependencies and SIGTERM exit. It prints the image ID, size, labels and layers.
-
-An arm64 host tests startup without emulation. An amd64 host with emulation tests packaging compatibility.
-
 ```bash
-./scripts/test-pi-startup "$image"
+DOCKER_CONTEXT="$pi_context" ./scripts/test-pi-startup "$image"
+DOCKER_CONTEXT="$pi_context" ./scripts/test-pi-torture "$image" --case normal_file_cli
+DOCKER_CONTEXT="$pi_context" ./scripts/test-pi-torture "$image"
 ```
+
+Omit `DOCKER_CONTEXT=...` to use the current Docker engine. Run the checks outside image construction and normal startup.
+
+- Startup checks the three nodes, non-root execution, identity, disabled flight, zero actuation, runtime manifests, and clean SIGTERM shutdown.
+- Torture uses the installed runtime and a synthetic DDS peer in a disposable loopback-only container. Omit `--case` for all scenarios. Repeat `--case` to select more than one.
+- The torture wrapper uses the committed tests from the current checkout. Check `test-revision.txt` and `cases/replay.json` for the test and image source commits. Read `console.log` and `cases/results.json` for outcomes.
+- The native Pi covers execution on arm64. An amd64 host with emulation covers packaging compatibility.
 
 Extract build metadata without starting ROS.
 
 ```bash
-docker run --rm --network none --platform linux/arm64 \
+docker --context "$pi_context" run --rm --network none --platform linux/arm64 \
   --entrypoint cat "$image" \
   /usr/share/drone-swarming/build/{compiler.txt,px4-msgs.tsv,source-packages.tsv,builder-packages.tsv,runtime-packages.tsv,ros-runtime-packages.tsv,ros-files.sha256}
 ```
 
 ## Startup configuration
+
+On the Pi, select the loaded image and run a passive instance with no controller connection.
+
+```bash
+read -r -p 'Loaded Pi image tag [drone-swarming-pi:local]: ' image
+image=${image:-drone-swarming-pi:local}
+docker run --rm --init --network none \
+  -e DRONE_NAMESPACE=/bench -e DRONE_VEHICLE_ID=uav_1 "$image"
+```
+
+Press Ctrl+C to stop the foreground launch. Set each option as `-e NAME=value` before the image tag.
 
 | Environment variable | Default |
 | --- | --- |
@@ -62,4 +102,4 @@ docker run --rm --network none --platform linux/arm64 \
 | `DRONE_PX4_TOPIC_PREFIX` | `/fmu` |
 | `DRONE_PX4_SYSTEM_ID` | `1` |
 
-The entrypoint keeps flight commands disabled for every value of these variables. Startup needs no PX4 telemetry, hardware mounts or host network provisioning. An Ethernet UDP XRCE-DDS link requires separate flight-controller and bridge commissioning. [PX4 XRCE-DDS](https://docs.px4.io/v1.17/en/middleware/uxrce_dds)
+The entrypoint keeps flight commands disabled for every value of these variables. For telemetry from a Pi-hosted agent, use the [passive Ethernet bench launch](HITL-PI-SETUP.md#inspect-ethernet-telemetry-from-the-container).

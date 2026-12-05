@@ -1,22 +1,36 @@
 # Physical-flight commissioning
 
-DroneSwarming installs one geographic site profile, `vip_windy_solo_v1`. Its pad coordinates, 0 m AMSL elevation, flight volume, and landing disk describe the simulator fixture. Keep flight commands disabled on a physical controller with this revision. A physical flight requires a separately implemented, surveyed and reviewed profile and airframe-specific qualification. [Profile definition](../../src/swarm_geometry/swarm_geometry/vip_windy_solo_v1.json) · [Current qualification evidence](../implementation/GPS-SOLO-INTEGRATION.md)
+Keep flight commands disabled on a physical airframe. The installed `vip_windy_solo_v1` profile describes the simulator pad, altitude datum, flight volume, and landing disk. Physical flight requires a surveyed site profile and airframe-specific qualification. [Profile definition](../../src/swarm_geometry/swarm_geometry/vip_windy_solo_v1.json) · [Qualification evidence](../implementation/GPS-SOLO-INTEGRATION.md)
 
 ## Passive controller bench
 
-After launching the passive application on a commissioned bench, select its namespace and inspect the state.
+Remove the propellers and isolate propulsion power. Start the [passive Pi container](HITL-PI-SETUP.md#inspect-ethernet-telemetry-from-the-container) with the PX4 controller running its real-sensor airframe configuration. Confirm that the controller is disarmed.
 
 ```bash
-app_ns=/uav_1
+read -r -p 'Application namespace [/uav_1]: ' app_ns
+app_ns=${app_ns:-/uav_1}
+read -r -p 'PX4 topic prefix [/fmu]: ' px4_prefix
+px4_prefix=${px4_prefix:-/fmu}
 ros2 param get "$app_ns/vehicle_control" enable_flight_commands
 ros2 topic echo --once "$app_ns/vehicle_state"
+ros2 topic echo --once --qos-reliability best_effort "$px4_prefix/out/vehicle_status_v1"
 ```
 
-Use a propeller-free bench with propulsion isolated. Record the airframe and board, firmware revision, sensor and actuator configuration, Pi image or source revision, and the configured PX4 system ID. PX4 owns flight control, health checks, and failsafes. Complete the board and airframe setup using the PX4 v1.17 guidance. [PX4 standard configuration](https://docs.px4.io/v1.17/en/config/)
+Use `namespace` to select the app and `px4_prefix` to select the controller. Record the airframe, board, firmware revision, sensor and actuator configuration, Pi image or source revision, and PX4 system ID. [PX4 standard configuration](https://docs.px4.io/v1.17/en/config/)
 
-Use the [native Pi startup](HITL-PI-SETUP.md#build-and-start-the-application) or the [Pi image startup](PI-DOCKER-DEPLOYMENT.md#startup-configuration) with flight commands disabled. A commissioned PX4 v1.17 controller uses a dedicated serial or supported Ethernet link to the external XRCE-DDS Agent. Verify the configured controller ID and versioned topic names under the actual PX4 prefix. Keep the bridge participant and ROS discovery scoped to the companion. [PX4 v1.17 uXRCE-DDS](https://docs.px4.io/v1.17/en/middleware/uxrce_dds)
+Read the configured controller settings in the PX4 shell. Compare the effective values to the commissioned airframe configuration.
 
-Record a single matching controller, valid advancing position and status samples, correct geographic coordinates and altitude datum, and zero outgoing application commands, Offboard heartbeats, and position setpoints. Record what happens when the link drops and reconnects while the application is passive. Use the [HITL bench guide](HITL-PI-SETUP.md#commission-a-true-hitl-bench) when PX4 is running on hardware with simulated sensors.
+```text
+ver all
+param show SYS_AUTOSTART
+param show MAV_SYS_ID
+param show NAV_DLL_ACT
+param show COM_OF_LOSS_T
+param show COM_OBL_RC_ACT
+uxrce_dds_client status
+```
+
+Record the app's disabled flight parameter, advancing position and status samples, correct coordinates and altitude datum, and zero outgoing flight commands, heartbeats, and setpoints. Repeat after a passive link disconnect and reconnect. Use the [SIH bench guide](HITL-PI-SETUP.md#commission-a-true-hitl-bench) for simulated sensors.
 
 ## Evidence required for a future flight decision
 

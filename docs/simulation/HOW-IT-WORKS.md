@@ -5,6 +5,7 @@ The pinned Linux development image runs Ubuntu 24.04, ROS 2 Jazzy, PX4 SITL v1.1
 ```bash
 docker compose build development
 ./scripts/test-workspace sitl passive
+./scripts/test-workspace sitl GPS-10 sih
 ```
 
 See the [solo GPS guide](../usage/SOLO-GPS.md) for mission file validation and submission. Use the [standalone flight test workflow](../testing/README.md#standalone-actions-in-interactive-sitl) for legacy ROS actions in a desktop simulation.
@@ -26,7 +27,7 @@ The application launches with flight commands disabled by default. Geographic ru
 
 ## World and preflight
 
-The headless runner uses the `vip_windy` world and project-owned X500 model. The default `windy` variant uses 5 m/s wind. Pass `calm` as the second scenario argument to set wind to zero. The runner records its generated world and fixed spawn pose. [Gazebo world resources](../../worlds/README.md)
+Pass `windy` for the project X500 in the `vip_windy` Gazebo world with 5 m/s wind or `calm` for zero wind. Pass `sih` for PX4's software quadrotor simulator at the same pad. Gazebo records world poses. SIH records simulated local position in the PX4 ULog. [Gazebo world resources](../../worlds/README.md)
 
 The DDS-only PX4 startup omits the stock MAVLink link startup. The stock X500 profile still requires GCS readiness when `NAV_DLL_ACT=2`. The recorded DDS-only flights stopped at this preflight check. Passive startup and separate assignment rejection checks completed. [SITL evidence and status codes](../testing/GPS-SOLO-RUNNER.md#stock-firmware-readiness)
 
