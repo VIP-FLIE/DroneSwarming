@@ -1,0 +1,14 @@
+**
+!src/
+!src/**
+src/flight_test
+src/swarm_coordination
+src/**/test
+src/**/__pycache__
+src/**/.pytest_cache
+src/**/.ruff_cache
+!deploy/
+!deploy/pi/
+!deploy/pi/entrypoint
+!deploy/pi/stage_ros_runtime.py
+!deploy/pi/*-runtime-packages.tsv

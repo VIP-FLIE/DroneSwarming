@@ -25,6 +25,8 @@ struct VehicleTelemetry
   bool velocity_valid{false};
   bool yaw_valid{false};
   bool armed{false};
+  bool failsafe{false};
+  bool preflight_checks_pass{false};
   bool offboard{false};
   bool in_transition_mode{false};
   std::uint8_t vehicle_type{0};
@@ -35,6 +37,10 @@ struct VehicleTelemetry
   double reference_longitude_deg{0.0};
   double reference_altitude_amsl_m{0.0};
   std::uint64_t reference_timestamp{0};
+  std::uint64_t source_epoch{0};
+  std::uint64_t source_sample_time_usec{0};
+  std::uint64_t status_source_time_usec{0};
+  std::uint64_t land_source_time_usec{0};
   std::uint8_t xy_reset_counter{0};
   std::uint8_t z_reset_counter{0};
   std::uint64_t local_frame_revision{0};
@@ -65,7 +71,9 @@ class Px4Adapter
 {
 public:
   /// Creates PX4 topic endpoints under topic_prefix for system_id.
-  Px4Adapter(rclcpp::Node & node, std::string topic_prefix, std::uint8_t system_id);
+  Px4Adapter(
+    rclcpp::Node & node, std::string topic_prefix, std::uint8_t system_id,
+    std::chrono::duration<double> telemetry_timeout = std::chrono::seconds(1));
 
   /// Returns a synchronized snapshot of the latest decoded telemetry.
   VehicleTelemetry telemetry() const;
@@ -77,6 +85,8 @@ public:
   std::uint64_t publish_orbit_command(
     double signed_radius_m, float tangential_speed_mps, std::uint8_t yaw_behavior,
     const GlobalPosition & center, std::int64_t timestamp_us);
+  /// Requests PX4's current-position descent at the confirmed landing approach.
+  std::uint64_t publish_land_command(std::int64_t timestamp_us);
   /// Publishes a PX4 command and returns the preceding acknowledgment generation.
   std::uint64_t publish_vehicle_command(
     std::uint32_t command, float parameter_1, float parameter_2, std::int64_t timestamp_us);
@@ -93,6 +103,14 @@ private:
   struct Implementation;
   std::shared_ptr<Implementation> implementation_;
 };
+
+/// Checks the WGS84 reference of one coherent estimator observation.
+std::optional<GlobalPosition> geographic_reference(const VehicleTelemetry & telemetry) noexcept;
+/// Inverts the observation's current local position about its WGS84 reference.
+std::optional<GlobalPosition> geographic_position(const VehicleTelemetry & telemetry) noexcept;
+/// Projects a fixed geographic target into the current PX4 local ENU frame.
+std::optional<Position> project_geographic_target(
+  const GlobalPosition & target, const VehicleTelemetry & telemetry) noexcept;
 
 /// Validates a PX4 topic prefix and normalizes it to one leading slash.
 std::string normalize_px4_topic_prefix(const std::string & topic_prefix);

@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 EARTH_RADIUS_M: float = 6_371_000.0
 PROJECTION_TOLERANCE_RAD: float = 1e-12
+MAXIMUM_AMSL_ALTITUDE_M: float = 3.4028234663852886e38
+POSITION_COMPARISON_TOLERANCE_M: float = 0.001
 
 
 @dataclass(frozen=True)
@@ -24,6 +26,7 @@ class GeographicOrigin:
             and math.isfinite(self.longitude_deg)
             and -180.0 <= self.longitude_deg <= 180.0
             and math.isfinite(self.altitude_amsl_m)
+            and abs(self.altitude_amsl_m) <= MAXIMUM_AMSL_ALTITUDE_M
         ):
             raise ValueError('invalid WGS84 reference or altitude AMSL')
 
@@ -66,6 +69,8 @@ def enu_to_geographic(
     north_rad: float = north_m / EARTH_RADIUS_M
     east_rad: float = east_m / EARTH_RADIUS_M
     distance_rad: float = math.hypot(north_rad, east_rad)
+    if not math.isfinite(distance_rad) or distance_rad >= math.pi:
+        raise ValueError('ENU displacement exceeds the unique local projection')
     latitude_rad: float = math.radians(reference.latitude_deg)
     longitude_rad: float = math.radians(reference.longitude_deg)
     if distance_rad > 0.0:

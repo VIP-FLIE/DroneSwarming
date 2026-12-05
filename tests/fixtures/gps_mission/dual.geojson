@@ -1,0 +1,56 @@
+{
+  "type": "FeatureCollection",
+  "drone_swarming": {
+    "schema_version": 1,
+    "mission_id": "future_dual_lanes",
+    "site_profile": "vip_windy_dual_v1",
+    "mission_timeout_sec": 150
+  },
+  "features": [
+    {
+      "type": "Feature", "id": "west_takeoff",
+      "geometry": {"type": "Point", "coordinates": [8.546000, 47.397950]},
+      "properties": {"vehicle_id": "uav_1", "sequence": 1, "action": "takeoff", "altitude_amsl_m": 3, "timeout_sec": 30}
+    },
+    {
+      "type": "Feature", "id": "west_north",
+      "geometry": {"type": "Point", "coordinates": [8.546000, 47.398010]},
+      "properties": {"vehicle_id": "uav_1", "sequence": 2, "action": "goto", "altitude_amsl_m": 3, "timeout_sec": 20}
+    },
+    {
+      "type": "Feature", "id": "west_hold",
+      "geometry": {"type": "Point", "coordinates": [8.546000, 47.398010]},
+      "properties": {"vehicle_id": "uav_1", "sequence": 3, "action": "hold", "altitude_amsl_m": 3, "timeout_sec": 10, "duration_sec": 5}
+    },
+    {
+      "type": "Feature", "id": "west_return",
+      "geometry": {"type": "Point", "coordinates": [8.546000, 47.397950]},
+      "properties": {"vehicle_id": "uav_1", "sequence": 4, "action": "goto", "altitude_amsl_m": 3, "timeout_sec": 20}
+    },
+    {
+      "type": "Feature", "id": "west_land",
+      "geometry": {"type": "Point", "coordinates": [8.546000, 47.397950]},
+      "properties": {"vehicle_id": "uav_1", "sequence": 5, "action": "land", "altitude_amsl_m": 0, "timeout_sec": 30}
+    },
+    {
+      "type": "Feature", "id": "east_takeoff",
+      "geometry": {"type": "Point", "coordinates": [8.546320, 47.397950]},
+      "properties": {"vehicle_id": "uav_2", "sequence": 1, "action": "takeoff", "altitude_amsl_m": 3, "timeout_sec": 30}
+    },
+    {
+      "type": "Feature", "id": "east_north",
+      "geometry": {"type": "Point", "coordinates": [8.546320, 47.398010]},
+      "properties": {"vehicle_id": "uav_2", "sequence": 2, "action": "goto", "altitude_amsl_m": 3, "timeout_sec": 20}
+    },
+    {
+      "type": "Feature", "id": "east_return",
+      "geometry": {"type": "Point", "coordinates": [8.546320, 47.397950]},
+      "properties": {"vehicle_id": "uav_2", "sequence": 3, "action": "goto", "altitude_amsl_m": 3, "timeout_sec": 20}
+    },
+    {
+      "type": "Feature", "id": "east_land",
+      "geometry": {"type": "Point", "coordinates": [8.546320, 47.397950]},
+      "properties": {"vehicle_id": "uav_2", "sequence": 4, "action": "land", "altitude_amsl_m": 0, "timeout_sec": 30}
+    }
+  ]
+}

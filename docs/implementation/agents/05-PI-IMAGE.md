@@ -1,0 +1,7 @@
+# Agent prompt 05. Raspberry Pi runtime image
+
+Read the repository instructions, the [Pi design](../GPS-SWARM-REBUILD.md#raspberry-pi-container), [history audit](../GPS-SWARM-HISTORY.md), and [agent handoffs](README.md). Own `deploy/pi/`, the Pi smoke script and Pi deployment documentation. Start packaging work independently. Verify the final package closure against the combined application and launch branch.
+
+Extract the arm64 Ubuntu 24.04/Jazzy multistage packaging and source pins from `docker-pi` at `d44e42c`. Build `px4_msgs` v1.17.0 and the solo bringup dependency closure in a separate builder. Copy only runtime dependencies and ROS overlays. Launch one application instance as a non-root user with flight disabled. Leave the DDS bridge and flight controller outside the Pi image. Exclude flight tests, MAVLink/MAVSDK, hardware mounts, serial and network setup. Preserve Ethernet XRCE-DDS as a future transport candidate.
+
+Build with `docker buildx build --platform linux/arm64 --load`. Run the external startup smoke with no network, no hardware and no flight commands. Verify image architecture, package manifests, library resolution, lack of MAVLink dependencies and passive start and exit. Record image digest, size, toolchain pins and evidence. Distinguish a cross-build from a native arm64 startup smoke. Request needed shared launch or CMake adjustments through the relevant owner.

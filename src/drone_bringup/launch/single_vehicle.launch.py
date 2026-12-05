@@ -12,6 +12,8 @@ def generate_launch_description() -> LaunchDescription:
     namespace = LaunchConfiguration('namespace')
     px4_topic_prefix = LaunchConfiguration('px4_topic_prefix')
     log_level = LaunchConfiguration('log_level')
+    vehicle_id = ParameterValue(LaunchConfiguration('vehicle_id'), value_type=str)
+    site_profile = ParameterValue(LaunchConfiguration('site_profile'), value_type=str)
 
     launch_arguments = [
         DeclareLaunchArgument(
@@ -22,6 +24,7 @@ def generate_launch_description() -> LaunchDescription:
             default_value='',
             description='Plan assignment ID; empty derives it from the namespace',
         ),
+        DeclareLaunchArgument('site_profile', default_value='vip_windy_solo_v1'),
         DeclareLaunchArgument('maximum_plan_altitude_m', default_value='30.0'),
         DeclareLaunchArgument('maximum_plan_distance_m', default_value='100.0'),
         DeclareLaunchArgument(
@@ -33,7 +36,9 @@ def generate_launch_description() -> LaunchDescription:
             description='Runtime ROS log threshold for all application nodes',
         ),
         DeclareLaunchArgument(
-            'px4_system_id', default_value='1', description='PX4 MAVLink system ID'
+            'px4_system_id',
+            default_value='1',
+            description='PX4 system ID used for DDS commands and status',
         ),
         DeclareLaunchArgument(
             'enable_flight_commands',
@@ -66,6 +71,8 @@ def generate_launch_description() -> LaunchDescription:
         parameters=[
             {
                 'px4_topic_prefix': px4_topic_prefix,
+                'vehicle_id': vehicle_id,
+                'site_profile': site_profile,
                 'px4_system_id': ParameterValue(
                     LaunchConfiguration('px4_system_id'), value_type=int
                 ),
@@ -113,25 +120,7 @@ def generate_launch_description() -> LaunchDescription:
         namespace=namespace,
         output='screen',
         arguments=['--ros-args', '--log-level', log_level],
-        parameters=[
-            {
-                'maximum_altitude_m': ParameterValue(
-                    LaunchConfiguration('maximum_plan_altitude_m'), value_type=float
-                ),
-                'maximum_horizontal_distance_m': ParameterValue(
-                    LaunchConfiguration('maximum_plan_distance_m'), value_type=float
-                ),
-                'max_orbit_radius_m': ParameterValue(
-                    LaunchConfiguration('max_orbit_radius_m'), value_type=float
-                ),
-                'max_orbit_speed_mps': ParameterValue(
-                    LaunchConfiguration('max_orbit_speed_mps'), value_type=float
-                ),
-                'max_orbit_center_distance_m': ParameterValue(
-                    LaunchConfiguration('max_orbit_center_distance_m'), value_type=float
-                ),
-            }
-        ],
+        parameters=[{'site_profile': site_profile}],
     )
 
     mission_execution = Node(
@@ -146,7 +135,8 @@ def generate_launch_description() -> LaunchDescription:
                 'telemetry_timeout_sec': ParameterValue(
                     LaunchConfiguration('telemetry_timeout_sec'), value_type=float
                 ),
-                'vehicle_id': LaunchConfiguration('vehicle_id'),
+                'vehicle_id': vehicle_id,
+                'site_profile': site_profile,
                 'maximum_plan_altitude_m': ParameterValue(
                     LaunchConfiguration('maximum_plan_altitude_m'), value_type=float
                 ),

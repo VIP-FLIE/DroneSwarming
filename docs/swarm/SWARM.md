@@ -4,11 +4,11 @@ The current vertical slice supports one PX4 vehicle. `swarm_coordination` is an 
 
 ## Initial vehicle
 
-Use `drone_bringup` to start `vehicle_control`, `mission_execution`, and `mission_planner`. Flight commands default to disabled. See the root [simulation flight procedure](../../README.md#simulation-flight-procedure) for PX4 SITL commands and the example square mission.
+Use `drone_bringup` to start `vehicle_control`, `mission_execution`, and `mission_planner`. Flight commands default to disabled. Set a stable `vehicle_id` and choose a ROS namespace for the application endpoints. [Solo GPS usage](../usage/SOLO-GPS.md)
 
-## Fleet plan input
+## Future fleet plans
 
-Version 2 [JSON plans](../../src/mission_planner/README.md) contain explicit per-vehicle assignments. Submit the same document to each executor namespace. Relative paths use each vehicle's captured start; shared-origin and GPS paths use geographic anchors and AMSL heights. The planner performs no discovery, automatic allocation, synchronized start, or collision avoidance. Two-namespace ROS integration tests exercise assignment selection and coordinate translation with simulated action backends. Multi-vehicle PX4 flight validation remains required.
+GeoJSON schema validation accepts multiple explicit assignments. The running solo application requires a single assignment matching its vehicle ID. The dual example exercises the schema and is rejected before flight output. [Solo and dual fixtures](../../tests/fixtures/gps_mission) · [Mission formats](../../src/mission_planner/README.md)
 
 ## Planned development order
 

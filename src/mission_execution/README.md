@@ -4,7 +4,7 @@
 
 | Public endpoint | Action type | Behavior |
 | --- | --- | --- |
-| `mission_execution/execute_flight_plan` | `ExecuteFlightPlan` | Decode JSON through the planner, then execute the selected vehicle assignment and land |
+| `mission_execution/execute_flight_plan` | `ExecuteFlightPlan` | Validate and execute one geographic assignment through guarded landing |
 | `execute_waypoint_mission` | `ExecuteWaypointMission` | Takeoff, mission-origin waypoints, optional orbit, optional landing |
 | `mission_execution/takeoff` | `Takeoff` | Select a vertical climb from a landed, disarmed state |
 | `mission_execution/navigate_to` | `NavigateTo` | Select absolute `local_enu` navigation from airborne Offboard hold |
@@ -21,7 +21,7 @@ ros2 action send_goal /mission_execution/land swarm_interfaces/action/Land \
   "{timeout_sec: 60.0}" --feedback
 ```
 
-Only one ordinary command is admitted at a time. Conflicting ordinary requests and duplicate landing requests are rejected, with a ROS rejection diagnostic. Invalid landing goals cannot interrupt a route. An accepted landing interrupts the active ordinary request, requests child cancellation, and waits for its terminal result before dispatching `Land`. The interrupted request returns aborted unless its caller also canceled it. A landing is committed when accepted by mission execution; its public cancel requests are rejected.
+Only one ordinary command is admitted at a time. Conflicting ordinary requests and duplicate landing requests are rejected, with a ROS rejection diagnostic. Invalid landing goals cannot interrupt a route. An accepted landing interrupts the active ordinary request and waits for the active child to reach a terminal result. During a geographic mission it uses the geographic recovery guard and confirms touchdown through the same landing path. The interrupted request returns aborted unless its caller also canceled it. A landing is committed when accepted by mission execution; its public cancel requests are rejected.
 
 Ordinary cancellation propagates to the active child. Navigation cancellation leaves vehicle control streaming a hold at the latest valid position. Orbit cancellation waits for vehicle control to restore and confirm Offboard hold. A confirmed canceled child ends its canceled parent with `success=false`. A child failure during cancellation returns aborted and retains its failure diagnostic, including an orbit hold-recovery failure. Child rejection, failure, missing result, unavailable server, and invalid or stale state return unsuccessful results with diagnostic text. Measured child result fields and operation feedback are retained.
 
@@ -39,8 +39,14 @@ The action server runs mission work on a worker thread and uses asynchronous act
 
 Mission lifecycle events use ROS logging. The action feedback stream reports waypoint progress and OrbitPoint progress without logging each control setpoint.
 
-JSON plans enter this node as content in `ExecuteFlightPlan.plan_json`. The executor captures a single valid start state, sends the content and `vehicle_id` to `mission_planner/plan_flight`, validates the translated response, and uses the existing mission sequencer with that captured origin. JSON is limited to 65,536 bytes. The planner service deadline uses `action_server_timeout_sec`. Cancellation and explicit landing also interrupt planning; late responses cannot execute.
+## Geographic file execution
 
-`vehicle_id` defaults to the application namespace with slashes replaced by underscores, or `uav_1` at root. `maximum_plan_altitude_m` and `maximum_plan_distance_m` default to 30 and 100 meters. Translation is invalidated if the local-frame revision changes or position becomes unavailable. JSON missions start landed and disarmed and land after a successful path. See the [schema](../mission_planner/README.md) and [handoff](../../docs/architecture/JSON-FLIGHT-PLANS.md).
+Submit GeoJSON content in `ExecuteFlightPlan.plan_json`. The executor sends up to 65,536 bytes and the configured identity, profile, and one captured `VehicleState` to `mission_planner/plan_flight`. The planner assigns the route to one vehicle. The executor checks the response against the SHA-256 of the input bytes, validates every typed stage, and checks the fresh settled pad state before dispatch.
+
+The worker sequences geographic Takeoff, NavigateTo, HoldGeographic, and Land children. The mission clock uses elapsed steady time from admission. Each child has a stage deadline capped by the mission deadline. Progress requires a correlated successful result with an advancing sample and a corroborating fresh `vehicle_state` observation from the same source epoch. Flight plan feedback and results carry run and step identity. `completed_steps` counts all confirmed stages. `completed_waypoints` counts confirmed NavigateTo stages.
+
+On cancellation or failure, the executor drains the active child within its cancellation budget. Recovery uses a separate steady deadline and accepts landed, disarmed confirmation from the commissioned pad. Guarded Land requires fresh Offboard authority and continuously settled observations inside the approved approach. A hold outside that approach returns unconfirmed touchdown. The command gate fences ordinary dispatch until confirmed grounded state releases the reservation. The controller retains authority over flight enablement, motion limits, and PX4 preflight checks.
+
+`vehicle_id` defaults to the application namespace with slashes replaced by underscores, or `uav_1` at root. `site_profile` defaults to `vip_windy_solo_v1`. The maximum plan altitude and distance defaults are 30 meters above the pad and 100 meters horizontally from the pad. The installed site geometry sets the tighter operational bounds. [Geographic mission handoff](../../docs/architecture/JSON-FLIGHT-PLANS.md) · [File schema and CLI](../mission_planner/README.md)
 
 Swarm or operator special instructions and perception results that affect flight will enter through this node. Their runtime implementations and arbitration policy remain deferred. The planned priority order and unresolved policies are in the [architecture guide](../../docs/architecture/README.md).

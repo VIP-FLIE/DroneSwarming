@@ -1,0 +1,7 @@
+# Agent prompt 04. Torture tests and solo SITL
+
+Read the repository instructions, [qualification plan](../GPS-SWARM-QUALIFICATION.md), [history audit](../GPS-SWARM-HISTORY.md), and [agent handoffs](README.md). Own `src/flight_test/`, `src/drone_bringup/test/`, project test scripts and `tests/` outside the shared fixture directory. Coordinate control package test wiring with its owner. Historical extraction can start from the baseline. Complete API migration against the common contract SHA.
+
+Use `4473456` for the pre-upload torture suite and `feeef9e` and `4f1bc9b` for selected independent assertions and runner isolation. Keep the positive controls, bounded faults, teardown reporting, and replay provenance. Update strict parser, late reply, timestamp/order, stale and dropout telemetry, admission and no-output cases. Keep the future dual fixture as a passive rejection case. Rebuild the headless flight runner for one PX4 instance using DDS only. Run the solo mission and cases for delayed position, missed target, controlled cancellation, and controller or application loss. Use simulated motion and independent evidence for physics and firmware recovery.
+
+Run the historical-compatible runner controls and scoped package tests in isolation. With merged application branches, run the qualification matrix and archive exact inputs, pose and action timelines, PX4 modes, ULogs, verdicts and unsupported injections. Preserve PX4 preflight checks and failsafes. Report missing infrastructure and unverified cases explicitly.

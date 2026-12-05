@@ -1,0 +1,78 @@
+{
+  "mission_id": "solo_lane_smoke",
+  "vehicle_id": "uav_1",
+  "site_profile": "vip_windy_solo_v1",
+  "mission_timeout_sec": 150,
+  "steps": [
+    {
+      "feature_id": "solo_takeoff",
+      "sequence": 1,
+      "action": 1,
+      "target": {
+        "latitude_deg": 47.39795,
+        "longitude_deg": 8.546,
+        "altitude_amsl_m": 3
+      },
+      "timeout_sec": 30,
+      "hold_duration_sec": 0
+    },
+    {
+      "feature_id": "solo_north",
+      "sequence": 2,
+      "action": 2,
+      "target": {
+        "latitude_deg": 47.39801,
+        "longitude_deg": 8.546,
+        "altitude_amsl_m": 3
+      },
+      "timeout_sec": 20,
+      "hold_duration_sec": 0
+    },
+    {
+      "feature_id": "solo_hold",
+      "sequence": 3,
+      "action": 3,
+      "target": {
+        "latitude_deg": 47.39801,
+        "longitude_deg": 8.546,
+        "altitude_amsl_m": 3
+      },
+      "timeout_sec": 10,
+      "hold_duration_sec": 5
+    },
+    {
+      "feature_id": "solo_return",
+      "sequence": 4,
+      "action": 2,
+      "target": {
+        "latitude_deg": 47.39795,
+        "longitude_deg": 8.546,
+        "altitude_amsl_m": 3
+      },
+      "timeout_sec": 20,
+      "hold_duration_sec": 0
+    },
+    {
+      "feature_id": "solo_land",
+      "sequence": 5,
+      "action": 4,
+      "target": {
+        "latitude_deg": 47.39795,
+        "longitude_deg": 8.546,
+        "altitude_amsl_m": 0
+      },
+      "timeout_sec": 30,
+      "hold_duration_sec": 0
+    }
+  ],
+  "north_leg_m": 6.671696,
+  "projection_tolerance_m": 0.001,
+  "rejections": {
+    "dual_fixture": "MULTI_VEHICLE_UNSUPPORTED",
+    "different_vehicle_id": "WRONG_VEHICLE",
+    "global_position_invalid": "START_UNAVAILABLE",
+    "source_sample_not_advancing": "START_UNAVAILABLE",
+    "outbound_coordinate_transposed": "OUTSIDE_VOLUME",
+    "outbound_timeout_1_second": "INFEASIBLE_TIMING"
+  }
+}

@@ -1,5 +1,5 @@
 # JSON document content, read from a file by the submitting client.
-# The configured vehicle_id selects one assignment from a version 2 fleet plan.
+# Geographic execution requires one assignment matching the configured vehicle_id.
 string plan_json
 ---
 bool success
@@ -7,6 +7,28 @@ uint32 completed_waypoints
 # True only when the orbit and Offboard hold both completed successfully.
 bool orbit_completed
 string message
+uint8 SUCCEEDED=0
+uint8 PLAN_REJECTED=1
+uint8 STATE_UNAVAILABLE=2
+uint8 PLANNER_UNAVAILABLE=3
+uint8 INVALID_PLANNER_RESPONSE=4
+uint8 CHILD_FAILED=5
+uint8 DEADLINE_EXCEEDED=6
+uint8 CANCELED=7
+uint8 AUTHORITY_LOST=8
+uint8 RECOVERY_NOT_REQUIRED=0
+uint8 RECOVERY_LANDED=1
+uint8 RECOVERY_UNCONFIRMED=2
+uint8 outcome_code
+# PlanFlight validation_code. Zero when no planner diagnostic applies.
+uint8 validation_code
+uint8 recovery_code
+string vehicle_id
+string mission_id
+# Server action goal UUID as lowercase hexadecimal.
+string run_id
+string failed_step_id
+uint32 completed_steps
 ---
 uint32 current_waypoint
 uint32 completed_waypoints
@@ -14,3 +36,8 @@ float32 distance_to_target_m
 # Orbit progress in complete revolutions; zero when the mission is not orbiting.
 float32 orbit_completed_revolutions
 string status
+string vehicle_id
+string mission_id
+string run_id
+string current_step_id
+uint32 completed_steps

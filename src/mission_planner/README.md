@@ -1,90 +1,98 @@
 # mission_planner
 
-`mission_planner` compiles high-level JSON flight intent into bounded mission-start offsets for one vehicle. It creates no flight-action clients. `mission_execution` accepts JSON through `mission_execution/execute_flight_plan`, captures fresh vehicle state, calls `mission_planner/plan_flight`, validates the response, and executes takeoff, navigation or orbit, and landing through `vehicle_control`.
+The planner validates a solo GeoJSON route and returns typed geographic steps to `mission_execution`. It exposes the namespaced `mission_planner/plan_flight` service. The executor supplies the document, one captured start snapshot, the vehicle ID, and the site profile. The planner creates zero flight-action clients.
 
-## Submit a file
+## Submit a solo mission
 
-Build and source the workspace. Start the [controlled simulation](../../README.md#simulation-flight-procedure), including the flight-enabled application. Submit the file through mission execution:
+Build and source the workspace. Use `ros2 run mission_planner submit_flight_plan --help` for the file-client arguments. The filename is positional. Set `--namespace` to the namespace used in `single_vehicle.launch.py`. The configured `vehicle_id` must match the file's one assignment, independently of the namespace. [Complete Docker and command walkthrough](../../docs/usage/SOLO-GPS.md)
 
-```bash
-ros2 run mission_planner submit_flight_plan \
-  /workspace/src/mission_planner/examples/relative-fleet.json
-```
-
-The root application selects `uav_1` by default. A namespaced application derives its `vehicle_id` from its namespace, replacing nested slashes with underscores. Set the launch argument `vehicle_id` for an explicit stable identifier. Submit the same fleet document separately to each vehicle's application namespace:
+After flight readiness in a commissioned simulation, use the following form.
 
 ```bash
-ros2 run mission_planner submit_flight_plan fleet.json --namespace /uav_1
-ros2 run mission_planner submit_flight_plan fleet.json --namespace /uav_2
+plan=/workspace/tests/fixtures/gps_mission/solo.geojson
+app_ns=/uav_1
+ros2 run mission_planner submit_flight_plan "$plan" --namespace "$app_ns"
 ```
 
-Each command waits for that vehicle's terminal mission result. Run the commands in separate terminals for concurrent submission. The file contents travel in the action goal; the executor does not read a caller-supplied server path. Ctrl-C requests mission cancellation and waits for the result. Cancellation drains the active child and leaves navigation in hold. Use `mission_execution/land` for an explicit recovery landing.
+The client reads at most 65,536 UTF-8 bytes and sends the exact file contents to `mission_execution/execute_flight_plan`. The result includes run and step identity and confirmed progress. Ctrl-C requests cancellation and waits for the terminal result.
 
-## Version 2 fleet schema
+## GeoJSON validation
+
+Use the offline validator to check syntax and route structure without a running planner or controller.
+
+```bash
+ros2 run mission_planner validate_flight_plan /workspace/tests/fixtures/gps_mission/solo.geojson
+ros2 run mission_planner validate_flight_plan /workspace/tests/fixtures/gps_mission/dual.geojson
+```
+
+Each feature is a two-dimensional WGS84 Point with `[longitude_deg, latitude_deg]` coordinates. Its properties contain vehicle ID, sequence, action, altitude in meters AMSL, and timeout in seconds. Holds also specify a duration. The schema caps documents at 16 nested containers, 1,024 features, 64 assignments, and 256 steps per vehicle.
+
+Duplicate keys, duplicate feature IDs, unknown fields, nonfinite numbers, booleans in numeric fields, and invalid sequences fail validation. [File format and action semantics](../../docs/implementation/GPS-SWARM-REBUILD.md#mission-file-contract)
+
+The planner service accepts only one matching assignment at the installed `vip_windy_solo_v1` site. The start snapshot requires coherent local and geographic coordinates, a known source epoch and sample time, and a landed, disarmed vehicle within the surveyed pad bounds.
+
+The executor owns freshness checks. The planner validates all stage targets and segments in the inset site volume. Takeoff and landing use the surveyed pad. The preceding airborne step must target the approved landing approach. The planner checks every stage budget against rest-to-rest travel time, settling, hold duration, and the site's stage and mission limits.
+
+A successful response carries the ordered geographic steps and the SHA-256 of the submitted UTF-8 bytes. A dual assignment fails with `MULTI_VEHICLE_UNSUPPORTED` before telemetry checks. [Wire contract](../swarm_interfaces/README.md#geographic-mission-contract)
+
+## Convert legacy files offline
+
+Supply a JSON context labeled with the surveyed site's altitude datum. The start is the captured vehicle geography. Version 1 additionally requires the estimator reference in the same datum.
 
 ```json
 {
-  "version": 2,
-  "missions": [
-    {
-      "vehicle_ids": ["uav_1"],
-      "frame_id": "relative_enu",
-      "takeoff_altitude_m": 3.0,
-      "waypoint_acceptance_radius_m": 0.5,
-      "path": {"type": "waypoints", "points": [[3, 0], [3, 3], [0, 0]]}
-    }
-  ]
+  "vehicle_id": "uav_1",
+  "altitude_datum": "vip_windy_sitl_amsl",
+  "start_position": {
+    "latitude_deg": 47.39795,
+    "longitude_deg": 8.546,
+    "altitude_amsl_m": 0.0
+  },
+  "estimator_reference": {
+    "latitude_deg": 47.39795,
+    "longitude_deg": 8.546,
+    "altitude_amsl_m": 0.0
+  }
 }
 ```
 
-The root contains only `version` and `missions`. Each assignment contains the five fields shown above. Coordinate-specific fields are listed below. Vehicle IDs contain 1 to 64 ASCII letters, digits, underscores, or hyphens and begin with a letter. Each ID occurs exactly once in the file. Unknown vehicles, duplicate assignments, unknown fields, and wildcard IDs fail validation. One assignment can name several IDs when the same intent is deliberate.
+```bash
+ros2 run mission_planner convert_flight_plan legacy.json \
+  --context origin.json --mission-id converted_route > converted.geojson
+```
 
-| Frame | Point order | Path altitude | Additional fields |
-| --- | --- | --- | --- |
-| `relative_enu` | `[east_m, north_m]` | `takeoff_altitude_m` above the captured vehicle start | None |
-| `relative_enu` with shared origin | `[east_m, north_m]` from a fixed geographic anchor | `takeoff_altitude_m` above the anchor's AMSL altitude | `origin`: `latitude_deg`, `longitude_deg`, `altitude_amsl_m` |
-| `wgs84` | `[latitude_deg, longitude_deg]` | Constant `altitude_amsl_m` | Required `altitude_amsl_m` |
-
-GPS pairs use latitude first. This differs from GeoJSON. Altitudes are meters above mean sea level (AMSL), matching the estimator's published reference. Ellipsoid height and terrain-relative altitude are unsupported.
-
-Version 2 `takeoff_altitude_m` always requests a vertical climb from that vehicle's captured starting position. Shared-origin and GPS path altitude can differ from the takeoff height. Vehicles launching at different elevations require their own climb values if the vertical departure must reach the same AMSL height. Every path destination must remain above that vehicle's mission-start altitude and within its configured envelope.
-
-Relative coordinates without an origin translate with each vehicle's own starting position. Shared-origin and GPS routes require valid geographic-reference telemetry. They map to the same geographic positions even when vehicle estimator origins differ. GPS lawnmower geometry is expanded around a path-derived geographic anchor before conversion to each vehicle's local frame.
-
-## Path types
-
-All frames accept these path objects. Substitute GPS pairs for ENU pairs in `wgs84` paths. Distances, radii, spacing, and speed retain meter-based units.
-
-| Type | Fields | Execution |
+| Legacy frame | Point interpretation | Context |
 | --- | --- | --- |
-| `waypoints` | `points`: ordered coordinate pairs | Navigate to each point at constant path altitude |
-| `circle` | `center`, `radius_m`; optional `speed_m_s` (default 1) | One counterclockwise native orbit, then landing |
-| `lawnmower` | `area`, `stripe_gap_m`; optional `stripe_heading_deg` | Expand alternating stripes into waypoints |
+| Version 1 `local_enu` | Absolute east and north from the estimator origin. The route altitude is the absolute local up coordinate. | `estimator_reference` and `start_position` provide the origin and starting height. |
+| Version 2 `relative_enu` | East, north and route height relative to the captured start. A legacy `origin` field supplies a fixed anchor when present. | `start_position`. |
+| Version 2 `relative_body` | Forward and left in the gravity-level start frame. The converter rotates these by the start heading. | `start_position`, its positive `sample_time_usec`, and a `heading` object. |
+| Version 2 `shared_enu` | East, north and route height relative to the document's `origin`. | `start_position` for takeoff. |
+| Version 2 `wgs84` | Latitude first. `altitude_amsl_m` supplies one path altitude. | `start_position` for takeoff. |
 
-Lawnmower `area` is either `{"type":"polygon","vertices":[...]}` for a convex polygon, or `{"type":"circle","center":[...],"radius_m":...}`. Stripe heading is counterclockwise from east. Polygon heading defaults to the first polygon edge; circular-area heading defaults to east. Circle paths accept legacy `point_spacing_m` for compatibility; native orbit execution does not use it. Circle paths require geographic-reference telemetry at the vehicle-control boundary, including relative circles.
+### Work through a relative ENU conversion
 
-The examples directory contains [relative fleet](examples/relative-fleet.json), [GPS fleet](examples/gps-fleet.json), [shared origin](examples/shared-origin.json), [lawnmower](examples/lawnmower.json), and [legacy SAR triangle](examples/legacy-triangle.json). Replace geographic coordinates and AMSL heights with values for the actual launch site before submission.
+In the sourced Docker shell, create a small legacy route and its start context. This example places the first waypoint one meter north of the captured pad, then adds one meter east for the second waypoint. The converter creates a return approach and applies the profile's altitude and timing limits.
 
-## Validation and execution bounds
+```bash
+cat > /tmp/legacy-solo.json <<'JSON'
+{"version":2,"missions":[{"vehicle_ids":["uav_1"],"frame_id":"relative_enu","takeoff_altitude_m":3,"waypoint_acceptance_radius_m":0.5,"path":{"type":"waypoints","points":[[0,1],[1,1]]}}]}
+JSON
+cat > /tmp/solo-origin.json <<'JSON'
+{"vehicle_id":"uav_1","altitude_datum":"vip_windy_sitl_amsl","start_position":{"latitude_deg":47.39795,"longitude_deg":8.546,"altitude_amsl_m":0}}
+JSON
+ros2 run mission_planner convert_flight_plan /tmp/legacy-solo.json \
+  --context /tmp/solo-origin.json --mission-id converted_practice > /tmp/converted-solo.geojson
+ros2 run mission_planner validate_flight_plan /tmp/converted-solo.geojson
+```
 
-- JSON is UTF-8, at most 65,536 bytes. Duplicate keys, non-finite numbers, booleans in numeric fields, unknown versions, and malformed structures are rejected.
-- Version 2 allows 1 to 64 assignments with 1 to 64 IDs each. Each route contains at most 256 generated waypoints; polygon areas contain at most 512 vertices.
-- Default selected-vehicle bounds are 30 meters above mission start and 100 meters horizontally from mission start. The entire circle must fit the envelope. Hard configuration bounds are 120 meters vertically and 1,000 meters horizontally.
-- Acceptance radius is positive and at most 10 meters. Circle radius is at least 1 meter, defaults to a maximum of 20 meters, and uses a default maximum speed of 3 meters per second. Centripetal acceleration must remain below 2 meters per second squared. Orbit centers also obey vehicle control's local-origin distance limit, default 100 meters.
-- Orbit timeout is one revolution's nominal duration plus 30 seconds, with a minimum of 60 seconds and maximum of 600 seconds. Waypoint stages use the existing mission execution timeout defaults.
-- Every assignment's schema and geometry is validated. Geographic-reference availability and the selected vehicle's envelope are checked for its own assignment.
-- Compilation completes before takeoff. Mission execution independently validates translated instructions. Planner failure, unavailable service, timeout, invalid output, cancellation, and landing preemption cannot dispatch a late planning response.
-- A changed local-frame revision or stale/invalid position aborts a translated mission and drains its active child. Route recovery requires a new plan submission after the vehicle state is usable.
-- JSON missions start landed and disarmed and land after successful path completion. Failed or canceled paths retain the existing explicit recovery-landing contract.
+The positional filename selects the input, `--context` supplies its datum and start pose, and `--mission-id` sets the output document ID. Choose a new output filename for a new conversion. Inspect the generated takeoff, approach, and landing points before using a converted route.
 
-The launch passes `maximum_plan_altitude_m` and `maximum_plan_distance_m` to both planner and executor. Orbit limits are shared with vehicle control. The executor owns admission, cancellation, landing priority, and all vehicle-action clients. The planner service performs computation without flight side effects.
+The heading object carries `frame_id: "local_enu"`, `valid: true`, `yaw_deg` in `[-180, 180]` counterclockwise from east, and `sample_time_usec` from the same clock as the start sample. Its timestamp must be within the site's sample-gap limit of the start timestamp. Only the frozen geographic targets appear in the output.
 
-## Version 1 compatibility
+The converter expands waypoint and lawnmower paths, adds a pad approach when required, applies the installed arrival tolerances, and generates stage budgets. It writes GeoJSON only after schema and site validation succeed.
 
-SAR files use root fields `version: 1`, `frame_id: "local_enu"`, `takeoff_altitude_m`, `waypoint_acceptance_radius_m`, and `path`. Coordinate pairs are absolute east/north positions from the estimator's local origin. `takeoff_altitude_m` is the absolute local Z for the path, so the executor's climb is that altitude minus its captured starting Z. The compiler preserves these meanings when producing mission-start offsets. Version 1 contains no vehicle assignment. Use version 2 for fleet files.
+Native orbit, ROI and timed flight behavior cause an unmapped-behavior diagnostic and require operator review. Legacy examples include routes outside the simulated site and fleet assignments. Conversion requires one matching assignment and all targets within the installed solo operating volume.
 
-## Source and swarm scope
+## Source attribution
 
-The parser, lawnmower geometry, CLI behavior, legacy example, and focused tests are adapted from `sar-drone` commit `6be553d`, from `src/sar_drone/sar_drone/{flight_plan,lawnmower,flight_plan_cli}.py` and its tests. The retained BSD license is [LICENSE.sar-drone](LICENSE.sar-drone). The SAR planner's direct mission submission, hardcoded `/sar` endpoints, and PX4 dependencies are replaced by the executor-owned handoff.
-
-Fleet assignments are explicit. Automatic area partitioning, fleet broadcast, synchronized starts, inter-vehicle collision avoidance, peer health, allocation, and interrupted-route replanning are unimplemented. Sending overlapping geographic routes to several IDs does not provide separation. The [JSON architecture plan](../../docs/architecture/JSON-FLIGHT-PLANS.md) defines the implemented boundary and extension requirements.
+The parser, lawnmower geometry, CLI behavior, legacy example, and focused tests are adapted from `sar-drone` commit `6be553d` under `src/sar_drone/sar_drone/`. The retained BSD license is [LICENSE.sar-drone](LICENSE.sar-drone).

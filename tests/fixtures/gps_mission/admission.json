@@ -1,0 +1,62 @@
+{
+  "vehicle_id": "uav_1",
+  "site_profile": "vip_windy_solo_v1",
+  "start": {
+    "vehicle_id": "uav_1",
+    "header": {"frame_id": "local_enu"},
+    "local_frame_revision": 1,
+    "source_epoch": 1,
+    "source_sample_time_usec": 1000000,
+    "global_position_valid": true,
+    "position_valid": true,
+    "velocity_valid": true,
+    "global_reference_valid": true,
+    "reference_latitude_deg": 47.39795,
+    "reference_longitude_deg": 8.546,
+    "reference_altitude_amsl_m": 0.0,
+    "position": {"x": 0.0, "y": 0.0, "z": 0.0},
+    "velocity": {"x": 0.0, "y": 0.0, "z": 0.0},
+    "armed": false,
+    "offboard": false,
+    "landed": true,
+    "global_position": {
+      "latitude_deg": 47.39795,
+      "longitude_deg": 8.546,
+      "altitude_amsl_m": 0.0
+    }
+  },
+  "rejected": [
+    {
+      "name": "wrong_vehicle",
+      "request_vehicle_id": "other_vehicle",
+      "validation_code": 3
+    },
+    {
+      "name": "dual_assignment",
+      "document": "dual.geojson",
+      "validation_code": 2
+    },
+    {
+      "name": "missing_geography",
+      "start_overrides": {"global_position_valid": false},
+      "validation_code": 5
+    },
+    {
+      "name": "missing_source_time",
+      "start_overrides": {"source_sample_time_usec": 0},
+      "validation_code": 5
+    },
+    {
+      "name": "out_of_volume",
+      "feature_id": "solo_north",
+      "coordinates": [47.39801, 8.546],
+      "validation_code": 6
+    },
+    {
+      "name": "impossible_leg",
+      "feature_id": "solo_north",
+      "timeout_sec": 1,
+      "validation_code": 7
+    }
+  ]
+}

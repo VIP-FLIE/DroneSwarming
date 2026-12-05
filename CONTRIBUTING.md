@@ -4,6 +4,8 @@ These rules apply to application code, tests, launch files, ROS interfaces, and 
 
 ## Branch workflow and release approval
 
+The GPS rebuild uses `codex/gps-solo-rebuild`, rooted at `77468b6c8bebfc4613257e7e6ddfcae28b16ecc1`, as its local integration branch. Start implementation worktrees from its reviewed shared contract commit. Use the [agent handoffs](docs/implementation/agents/README.md) for merge order. The normal `dev` and `main` release workflow below applies to regular releases. Rebuild work stays local until the user authorizes a remote action.
+
 - Use `dev` as the shared integration branch. Keep `main` as the latest fully validated release.
 - Create each feature or fix branch from the current `dev` branch.
 - Push changes to the feature or fix branch, then open a pull request targeting `dev`.
@@ -79,12 +81,14 @@ Minimality does not permit skipping validation, error handling, or required test
 
 ## ROS 2 and PX4 boundaries
 
-- Keep application position contracts in `local_enu`, measured in meters. X is east, Y is north, and Z is up.
+- Store and dispatch GPS mission targets as WGS84 latitude/longitude and explicitly named AMSL altitude. Keep `local_enu` for estimator telemetry, legacy standalone actions, and conversion at the adapter boundary. X is east, Y is north, and Z is up.
 - Keep PX4-specific message types and DDS topic handling inside `vehicle_control`.
 - Keep PX4-to-application frame conversion inside the `vehicle_control` PX4 adapter. Convert application `(east, north, up)` positions to PX4 `(north, east, down)` at that boundary.
 - Keep `vehicle_control` as the only application package that depends on `px4_msgs`.
 - Use application ROS actions for takeoff, navigation, landing, and mission execution. Keep higher-level mission logic independent of PX4 message types and topics.
-- Derive every mission waypoint offset from the single position captured at mission start. Do not change this behavior without updating the mission interface documentation and tests.
+- Resolve legacy relative mission inputs once from an explicit start snapshot during conversion. Preserve compiled geographic waypoints across estimator frame changes.
+- Execute the waypoint sequence in the application using ROS 2 and PX4 DDS. Exclude MAVLink libraries, clients and links, and PX4 Mission mode and upload from the rebuild.
+- Launch and qualify one vehicle application instance. Keep explicit vehicle identity and namespaced application interfaces for later decentralized deployments. Defer peer coordination and multi-vehicle flight.
 - Keep `drone_bringup` responsible for launching application nodes and configuring the application namespace and PX4 topic prefix. It does not start PX4, Gazebo, a DDS agent, or a mission.
 - Keep PX4 responsible for low-level flight control, preflight checks, and failsafes.
 - Keep the supported ROS 2 Jazzy and PX4/`px4_msgs` v1.17.0 versions aligned across the Docker image, dependencies, and documentation. Version changes require an explicit compatibility update.

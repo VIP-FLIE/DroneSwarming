@@ -2,6 +2,8 @@
 
 ## Branches
 
+The [GPS rebuild](implementation/GPS-SWARM-REBUILD.md) uses `codex/gps-solo-rebuild` at the pre-upload base for local integration. Its workstreams start from the reviewed contract on that branch. The regular release branches follow the rules below.
+
 - `main` contains the latest fully validated release and serves as the demo-ready version of the project.
 - `dev` contains changes merged from feature and fix pull requests for the next release.
 - Create each feature or fix branch from the current `dev` branch.

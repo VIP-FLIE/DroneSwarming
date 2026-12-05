@@ -4,6 +4,7 @@
 import json
 import math
 from dataclasses import dataclass
+from pathlib import Path
 from typing import NoReturn, cast
 
 from .lawnmower import (
@@ -20,6 +21,7 @@ PLAN_VERSION = 1
 LOCAL_FRAME_ID = 'local_enu'
 MAXIMUM_ACCEPTANCE_RADIUS_M = 10.0
 MAXIMUM_PLAN_JSON_LENGTH = 65_536
+MAXIMUM_JSON_CONTAINER_DEPTH = 16
 MINIMUM_ORBIT_RADIUS_M = 1.0
 MAXIMUM_ORBIT_RADIUS_M = 1000.0
 MAXIMUM_ORBIT_SPEED_M_S = 10.0
@@ -184,6 +186,15 @@ def expand_path(
     raise ValueError('path type must be waypoints, circle, or lawnmower')
 
 
+def read_document(path: Path) -> str:
+    """Read at most one bounded UTF-8 plan from disk."""
+    with path.open('rb') as plan_file:
+        encoded: bytes = plan_file.read(MAXIMUM_PLAN_JSON_LENGTH + 1)
+    if len(encoded) > MAXIMUM_PLAN_JSON_LENGTH:
+        raise ValueError('flight plan JSON exceeds 65536 bytes')
+    return encoded.decode('utf-8')
+
+
 def decode_document(plan_json: str) -> dict[str, JsonValue]:
     """Read bounded UTF-8 JSON and reject duplicate fields and non-finite constants."""
     if (
@@ -203,6 +214,13 @@ def decode_document(plan_json: str) -> dict[str, JsonValue]:
         raise ValueError(f'invalid flight plan JSON: {error}') from error
     if not isinstance(decoded, dict):
         raise ValueError('flight plan must be a JSON object')
+    pending: list[tuple[dict[str, JsonValue] | list[JsonValue], int]] = [(decoded, 1)]
+    while pending:
+        container, depth = pending.pop()
+        if depth > MAXIMUM_JSON_CONTAINER_DEPTH:
+            raise ValueError('flight plan exceeds 16 nested JSON containers')
+        values = container.values() if isinstance(container, dict) else container
+        pending.extend((value, depth + 1) for value in values if isinstance(value, (dict, list)))
     return decoded
 
 

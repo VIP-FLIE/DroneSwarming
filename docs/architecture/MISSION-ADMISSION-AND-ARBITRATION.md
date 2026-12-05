@@ -184,7 +184,7 @@ Retries require deduplication rules before fleet delivery is automated. A lost r
 | A coordinator retries an assignment after losing contact | Request retries cannot silently repeat completed work. | Deduplication retention and status reconciliation after restart. |
 | Several vehicles receive a fleet revision | Each local executor retains admission authority and reports its own result. | Fleet rollback, partial acceptance, synchronization, and reassignment ownership. |
 
-Per-vehicle admission does not establish collision avoidance or coordinated fleet commitment. Those behaviors require the separate work listed in the [JSON flight-plan extension requirements](JSON-FLIGHT-PLANS.md#extension-requirements).
+Fleet commitment and collision avoidance require future multi-vehicle coordination and qualification. [Swarm development stages](../swarm/SWARM.md#planned-development-order)
 
 ## Evaluation and implementation gates
 

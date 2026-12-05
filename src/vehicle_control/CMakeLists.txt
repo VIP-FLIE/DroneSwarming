@@ -5,15 +5,16 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/ProjectWarnings.cmake")
 include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/ProjectLogging.cmake")
 
 find_package(ament_cmake REQUIRED)
-find_package(ament_cmake_gtest REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(px4_msgs REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
 find_package(swarm_interfaces REQUIRED)
+find_package(swarm_geometry REQUIRED)
 
 add_library(vehicle_control_core
   src/coordinates.cpp
+  src/geographic_flight.cpp
   src/orbit_progress.cpp
   src/px4_adapter.cpp
   src/trajectory.cpp
@@ -26,7 +27,7 @@ enable_project_cpp_logging(vehicle_control_core)
 ament_target_dependencies(vehicle_control_core SYSTEM
   geometry_msgs px4_msgs rclcpp rclcpp_action swarm_interfaces
 )
-target_link_libraries(vehicle_control_core ${px4_msgs_TARGETS})
+target_link_libraries(vehicle_control_core ${px4_msgs_TARGETS} swarm_geometry::swarm_geometry)
 
 add_executable(vehicle_control_node src/main.cpp)
 target_compile_features(vehicle_control_node PRIVATE cxx_std_17)
@@ -41,6 +42,7 @@ install(TARGETS vehicle_control_core vehicle_control_node
 install(DIRECTORY include/ DESTINATION include)
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_coordinates test/test_coordinates.cpp)
   target_compile_features(test_coordinates PRIVATE cxx_std_17)
   enable_project_cpp_diagnostics(test_coordinates)

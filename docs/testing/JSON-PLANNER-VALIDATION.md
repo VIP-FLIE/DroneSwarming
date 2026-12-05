@@ -1,5 +1,7 @@
 # JSON planner validation
 
+This historical record describes the pre-rebuild implementation. [Current solo GPS verification](../implementation/GPS-SOLO-INTEGRATION.md)
+
 Validation date: November 9, 2026, local time; artifacts use November 10 UTC. Branch: `learn`. Changes remain local.
 
 ## Implementation
@@ -8,7 +10,7 @@ The parser, lawnmower geometry, legacy file format, file CLI behavior, and focus
 
 JSON content enters `mission_execution/execute_flight_plan`. The executor captures one fresh `VehicleState`, calls `mission_planner/plan_flight` with its stable vehicle ID, validates the translated response, and sequences existing vehicle-control actions. The planner has no flight-action clients. Flight commands remain disabled by default.
 
-Version 1 retains SAR absolute local-origin positions and altitude. Version 2 adds explicit fleet assignments, per-vehicle relative ENU, shared geographic origins, and GPS latitude/longitude with AMSL altitude. Geographic translation uses validity-gated application telemetry and aborts when the captured local-frame revision changes. See the [schema guide](../../src/mission_planner/README.md) and [extension plan](../architecture/JSON-FLIGHT-PLANS.md).
+Version 1 retains SAR absolute local-origin positions and altitude. Version 2 adds explicit fleet assignments, per-vehicle relative ENU, shared geographic origins, and GPS latitude/longitude with AMSL altitude. Geographic translation uses validity-gated application telemetry and aborts when the captured local-frame revision changes. The current runtime uses a [separate GeoJSON contract](../architecture/JSON-FLIGHT-PLANS.md). Legacy files use the [offline converter](../../src/mission_planner/README.md#convert-legacy-files-offline).
 
 ## Automated checks
 

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+repository_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+for argument in "$@"; do
+    case "$argument" in
+        -h|--help|--list|--control|--control=*)
+            exec python3 -B "$repository_root/tests/gps_torture/run.py" "$@" ;;
+    esac
+done
+exec "$repository_root/scripts/test-workspace" torture "$@"

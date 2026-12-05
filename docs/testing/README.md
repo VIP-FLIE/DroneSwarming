@@ -1,168 +1,70 @@
-# Run individual flight tests
+# Test workflows
 
-Each flight test sends ROS actions through `mission_execution` to `vehicle_control` in the normal PX4 SITL session. The flight
-command runs one case and records its telemetry, action results, and assertions. The existing
-simulation session runs Gazebo, PX4, the XRCE-DDS Agent, and the application. QGroundControl runs
-on the host.
-
-The [command architecture validation record](COMMAND-ARCHITECTURE-VALIDATION.md) records command routing, automated checks, SITL results, and unresolved flight validation issues.
-
-The [JSON planner validation record](JSON-PLANNER-VALIDATION.md) covers file submission, fleet assignment translation, frame invalidation, and JSON SITL missions.
-
-## Start the simulation
-
-Start QGroundControl on the host with UDP auto-connect enabled. Start the normal simulation
-session:
+Run these commands from the repository root on a host with Docker Engine and the Docker Compose plugin. Build the pinned development image once if the local tag is missing.
 
 ```bash
-./scripts/tmux-session
+docker compose build development
 ```
 
-Creating the session builds every workspace package, including `flight_test`, before opening the
-four sourced container shells.
+| Check | Command | Evidence |
+| --- | --- | --- |
+| Workspace build and package tests | `./scripts/test-workspace packages` | Clean build, colcon test logs, and verbose test results |
+| Synthetic DDS route and rejection cases | `./scripts/test-torture --case normal_file_cli --case dual_rejected` | Real application nodes, synthetic PX4 traffic, ordered action results, and zero-actuation checks |
+| Headless PX4 and Gazebo | `./scripts/test-workspace sitl passive` | Real firmware telemetry, DDS traffic, independent Gazebo model poses, and clean shutdown |
+| Standalone ROS actions in a running SITL session | `./scripts/test-flights --case FT-00` from the sourced simulation container | Local position, action outcomes, and landing state for one legacy case |
 
-In pane 0, start the XRCE-DDS Agent:
+`test-workspace` creates a fresh overlay and prints the host artifact directory under `run-logs/`. The `packages` tier takes no additional arguments. Check `build.log`, `test.log`, `test-result.log`, and the command exit status. Use the [headless qualification guide](GPS-SOLO-RUNNER.md) for case discovery, replay flags, preflight checks, and evidence files. The [solo GPS guide](../usage/SOLO-GPS.md) covers mission file authoring and submission.
+
+## Standalone actions in interactive SITL
+
+The `flight_test` package exercises the existing standalone interfaces in an already running simulator. It uses absolute ROS action names and subscribes to `/vehicle_state`. Use one application instance at the root namespace for these cases. Use the headless runner for geographic file qualification.
+
+Open the desktop simulation session from a host terminal with the [interactive Linux setup](../setup/LINUX.md). The `start` argument starts the DDS agent and PX4 automatically. [tmux pane controls](../development/TMUX.md)
 
 ```bash
-./scripts/xrce-agent
+./scripts/tmux-session start
 ```
 
-In pane 1, start PX4 SITL with Gazebo:
+Confirm the simulator shows one X500, PX4 is landed and disarmed, its preflight checks pass, and the session has an operator recovery path. From the **Application Launch** pane, start the root-namespace application with flight commands enabled for this controlled SITL session.
 
 ```bash
-./scripts/px4-sitl
+ros2 launch drone_bringup single_vehicle.launch.py \
+  vehicle_id:=uav_1 px4_system_id:=1 px4_topic_prefix:=/fmu enable_flight_commands:=true
 ```
 
-In the application pane, launch the flight-enabled application:
+From the **ROS 2 CLI** pane, check application telemetry and run one case.
 
 ```bash
-ros2 launch drone_bringup single_vehicle.launch.py enable_flight_commands:=true
-```
-
-Confirm that Gazebo shows the X500 and QGroundControl shows the vehicle with updating telemetry.
-The `vehicle_control` node must report that flight actions are enabled before a case starts.
-
-## Run one flight
-
-From the sourced container shell in pane 3, run one case:
-
-```bash
+ros2 topic echo /vehicle_state --once
 ./scripts/test-flights --case FT-00
 ```
 
-The script uses `DRONE_RUN_ID` from the container shell. If `flight_test` is absent from the
-container's ROS install or cannot import its dependencies, the script builds the package and its
-dependencies from the mounted source before running the case. The script leaves the simulation
-and QGroundControl running after the flight.
-
-The full workspace build installs `flight_test`. The ROS command also runs one case:
+The wrapper accepts `--case FT-00` through `--case FT-06`. It builds through `flight_test` if the package is missing or cannot import. Once the package is installed, use the ROS CLI to show its argument help or choose a new artifact directory.
 
 ```bash
+ros2 run flight_test flight_test_case --help
 ros2 run flight_test flight_test_case --case FT-00
 ```
 
-Both commands use `DRONE_RUN_DIR` supplied by `scripts/sim-shell` and create a new
-`flight-tests/FT-00-<UTC timestamp>-<suffix>/` directory for every invocation.
-
-| Case | Flight sequence |
+| Case | Standalone sequence |
 | --- | --- |
-| FT-00 | Take off, hold position, land |
-| FT-01 | Execute the four-waypoint square mission and land |
-| FT-02 | Visit an outbound point, hold it, turn, return, land |
+| FT-00 | Take off, hover, land |
+| FT-01 | Fly the typed launch-relative square, land |
+| FT-02 | Follow an outbound and return trajectory, land |
 | FT-03 | Cancel an orbit, hold, complete an orbit, land |
-| FT-04 | Fly search lanes and land |
-| FT-05 | Fly altitude steps and land |
-| FT-06 | Cancel navigation, hold position, land |
+| FT-04 | Fly position trajectories along search lanes, land |
+| FT-05 | Fly altitude steps, land |
+| FT-06 | Cancel local navigation, hold, land |
 
-FT-01 uses `/execute_waypoint_mission`. The other operations use
-`/mission_execution/{takeoff,navigate_to,follow_trajectory,orbit_point,land}` with their existing
-action types. Cancellation and recovery landing use the same mission-execution boundary.
-The runner subscribes directly to `/vehicle_state` for read-only measurements. It has no
-vehicle-control command clients.
+FT-01 calls `/execute_waypoint_mission`. The other cases use the standalone `/mission_execution/` action endpoints. The headless runner's `FT-06` scenario exercises cancellation during a geographic mission submitted from a file. The two FT-06 commands use different routes and action endpoints.
 
-The routine smoke flights are FT-00, FT-01, and FT-06. The stress flights are FT-02 through FT-05.
-Run each case with its own command. A failed case reports a nonzero exit status and attempts to
-land when the vehicle is airborne.
+Each standalone case reports an exit status and records `case-report.md`, `case-result.json`, `action-events.json`, `action-feedback.jsonl`, `vehicle-state.csv`, and trajectory setpoints when applicable. The default destination is `run-logs/<run-id>/flight-tests/FT-XX-<timestamp>-<suffix>/`. The installed ROS command accepts `--artifact-dir` for an explicit new directory. The wrapper adds a console transcript and a status file under `run-logs/<run-id>/console/`.
 
-FT-02 commands a heading change through `FollowTrajectory.control_yaw`. FT-03 requests
-center-facing yaw through `OrbitPoint.face_center`. Both cases wait up to 15 seconds after takeoff
-for valid yaw telemetry before sending the heading command. FT-04 and FT-05 command position
-trajectories with yaw control disabled. A case attempts to land if a required yaw estimate remains
-invalid.
+Wait for landed, disarmed, and outside-Offboard telemetry before starting another case. If a case fails while airborne, use the session's planned recovery procedure and confirm touchdown and disarm before resetting. The standalone command leaves the simulator running. Stop the session and restart it when a fresh PX4 instance or world is required. [Individual flight test criteria](../../src/flight_test/README.md)
 
-FT-02 passes when the trajectory action succeeds, the vehicle visits the outbound and return
-positions in order within 0.75 meters, stays within 1.5 meters of the three-dimensional path,
-remains below 5 meters per second horizontal speed, and lands. The speed ceiling detects gross
-overspeed relative to the 12-meter, 4-second outbound position schedule. Stopping time and
-deceleration are not pass or fail criteria. The case records horizontal landing offset from its
-starting position. `Land` has no target position, so this offset is diagnostic.
+## Previous validation records
 
-FT-03 records observed radial and heading errors. The orbit action enforces its requested yaw
-tolerance and completes only after the requested orbit progress. FT-05 records climb and descent
-settling durations; the case checks that the commanded altitudes were reached in order.
+These records cover older interfaces and launch paths. Use the [solo integration record](../implementation/GPS-SOLO-INTEGRATION.md) for current outcomes.
 
-After editing flight control or ROS interfaces, stop the application, rebuild the affected
-packages, source the install, and restart the application before the next case:
-
-```bash
-colcon build --symlink-install --packages-up-to flight_test vehicle_control mission_execution drone_bringup
-source /workspace/install/setup.bash
-```
-
-## Reset before the next flight
-
-Wait for the case to report landed and disarmed. If it remains airborne, land it through
-QGroundControl before resetting. From a host terminal, close the simulation tmux session and
-start a new one:
-
-```bash
-tmux kill-session -t drone-swarming
-./scripts/sim stop
-./scripts/tmux-session
-```
-
-QGroundControl stays open. Stopping the simulation container ends its PX4 and Gazebo processes.
-The new session creates a new run ID. Start the Agent and PX4 in panes 0 and 1, launch the
-flight-enabled application in pane 2, confirm QGroundControl has reconnected, then run the next
-case. The flight-test command does not reset or restart the simulation.
-
-## Read the result
-
-The run is stored under `run-logs/<run-id>/`:
-
-The simulation container bind mounts this directory from the host. New flight result directories
-have mode `0755` so the host user can read their files.
-
-- `flight-tests/FT-XX-<UTC timestamp>-<suffix>/case-report.md` records the case result and
-  assertions.
-- `flight-tests/FT-XX-<UTC timestamp>-<suffix>/case-result.json` records the action outcomes,
-  measurements, and recovery status.
-- `flight-tests/FT-XX-<UTC timestamp>-<suffix>/action-events.json` records complete action
-  results, including measured position and yaw errors when the action provides them.
-- `flight-tests/FT-XX-<UTC timestamp>-<suffix>/action-feedback.jsonl` records timestamped
-  action feedback, including trajectory tracking error and orbit radial and yaw error.
-- `flight-tests/FT-XX-<UTC timestamp>-<suffix>/vehicle-state.csv` records position, velocity,
-  yaw, armed state, Offboard state, and landed state.
-- `flight-tests/FT-XX-<UTC timestamp>-<suffix>/commanded-trajectory.csv` records trajectory
-  setpoints when the case uses them.
-- `console/` stores terminal output. `scripts/test-flights` saves a flight console log and exit
-  status file.
-- `ros/` stores ROS node logs. `px4/log/` stores PX4 ULogs.
-
-The `vehicle_control` node logs rejected goal values and telemetry freshness. Failed action
-results include measured progress, PX4 state, and applicable tolerances.
-
-PX4 may reject arming when a preflight check fails. Check the PX4 console log and QGroundControl's
-vehicle status. QGroundControl uses host UDP port `14550`; the flight command does not reserve
-that port.
-
-## Run package tests
-
-Run the ROS package tests in the simulation container:
-
-```bash
-./scripts/sim-shell bash -lc 'colcon test --packages-up-to flight_test vehicle_control mission_execution drone_bringup && colcon test-result --verbose'
-```
-
-FT-03 orbits a virtual `local_enu` point. The default `lawn` world has no building fixture or
-contact monitor. The case does not report building clearance or collision safety.
+- [Command architecture validation](COMMAND-ARCHITECTURE-VALIDATION.md)
+- [JSON planner validation](JSON-PLANNER-VALIDATION.md)

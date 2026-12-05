@@ -28,13 +28,13 @@ This glossary defines terms and abbreviations used in the repository's code and 
 ## G
 
 - **Gazebo Harmonic:** The Gazebo simulator release used by this repository's development environment. It simulates the vehicle, sensors, physics, and world.
-- **GCS (Ground Control Station):** Software used to monitor and operate a vehicle. QGroundControl is this repository's ground control station.
+- **GCS (Ground Control Station):** Software used to monitor and operate a vehicle. The stock PX4 x500 profile expects a GCS connection when its datalink failsafe is enabled.
 
 ## L
 
 - **LLM (Large Language Model):** A model that generates or transforms text and code. The repository's coding rules apply to LLM-generated changes.
 - **LSP (Language Server Protocol):** A protocol that lets an editor communicate with a language server for features such as diagnostics, completion, hover information, and code navigation.
-- **Local-position origin:** PX4's reference point for local position estimates. Application `local_enu` coordinates are measured from this point. Mission waypoint offsets are measured from the position captured when the mission starts.
+- **Local-position origin:** PX4's reference point for local position estimates. Application `local_enu` coordinates are measured from this point. Legacy waypoint-action offsets use the captured mission start. Geographic missions retain fixed WGS84 and AMSL targets.
 
 ## M
 
@@ -57,7 +57,7 @@ This glossary defines terms and abbreviations used in the repository's code and 
 
 ## Q
 
-- **QGroundControl (QGC):** A ground control application for configuring and monitoring vehicles. This repository runs it on the Linux host and connects it to PX4 over MAVLink and UDP.
+- **QGroundControl (QGC):** A ground control application for configuring and monitoring vehicles. Historical desktop workflows used QGroundControl over MAVLink. The solo DDS qualification runs without a ground station.
 - **QoS (Quality of Service):** ROS 2 communication settings that control delivery behavior, including reliability, history, and durability. Publishers and subscribers need compatible QoS settings to communicate. See the [ROS 2 QoS concepts](https://docs.ros.org/en/jazzy/Concepts/Intermediate/About-Quality-of-Service-Settings.html).
 
 ## R
@@ -79,7 +79,7 @@ This glossary defines terms and abbreviations used in the repository's code and 
 
 ## U
 
-- **UDP (User Datagram Protocol):** A network transport used by the project for XRCE-DDS communication and the QGroundControl MAVLink connection.
+- **UDP (User Datagram Protocol):** The transport used by the headless PX4 XRCE-DDS client and its loopback agent.
 - **uORB:** PX4's internal publish-subscribe message system. The XRCE-DDS client bridges selected uORB messages to ROS 2.
 - **uXRCE-DDS / Micro XRCE-DDS:** The PX4 bridge that uses eProsima's Micro XRCE-DDS implementation to connect resource-constrained clients to a DDS network. PX4 runs the client, and the companion computer runs the agent. **XRCE** refers to DDS for eXtremely Resource Constrained Environments. See the [PX4 bridge guide](https://docs.px4.io/v1.17/en/middleware/uxrce_dds) and [eProsima Micro XRCE-DDS documentation](https://micro-xrce-dds.docs.eprosima.com/en/latest/).
 
